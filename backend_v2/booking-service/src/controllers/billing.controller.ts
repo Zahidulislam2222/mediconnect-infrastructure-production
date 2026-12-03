@@ -267,6 +267,11 @@ export const pushRevenueToBigQuery = async (txData: any, region: string) => {
         const dataset = region.toUpperCase() === 'EU' ? "mediconnect_analytics_eu" : "mediconnect_analytics";
         
         const url = `https://bigquery.googleapis.com/bigquery/v2/projects/${projectId}/datasets/${dataset}/tables/analytics_revenue/insertAll`;
+        const status = txData.status || "PAID";
+        // Same ledger event → same insertId, so BigQuery's best-effort deduplication drops a repeated insert.
+        // Bill, status and amount identify the event; type is left out because producers of the same event
+        // (booking capture and the payment webhook) do not all send it.
+        const insertId = createHash('sha256').update(JSON.stringify(['revenue', txData.billId, status, txData.amount ?? null])).digest('hex');
 
         const response = await fetch(url, {
             method: "POST",
@@ -277,13 +282,14 @@ export const pushRevenueToBigQuery = async (txData: any, region: string) => {
             body: JSON.stringify({
                 kind: "bigquery#tableDataInsertAllRequest",
                 rows:[{
+                    insertId,
                     json: {
                         transaction_id: txData.billId,
                         patient_id: txData.patientId ? createHash('sha256').update(txData.patientId + HIPAA_SALT).digest('hex') : 'UNKNOWN',
                         doctor_id: txData.doctorId,
                         amount: txData.amount,
                         currency: "USD",
-                        status: txData.status || "PAID",
+                        status,
                         timestamp: new Date().toISOString()
                     }
                 }]

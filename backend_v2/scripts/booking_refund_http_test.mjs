@@ -106,7 +106,8 @@ const appointment = (overrides = {}) => ({
 });
 
 function harness({ region = 'US', appointments = [appointment()], refund = 'succeeded', stripeKey = true, failFinalize = 0,
-  bills = [], beforeFinalize = null, providerRefunds = [], commitThenFail = 0, afterStatusQuery = null, failDecrypt = false } = {}) {
+  bills = [], beforeFinalize = null, providerRefunds = [], commitThenFail = 0, afterStatusQuery = null, failDecrypt = false,
+  subscription = null, doctorSpecialty = undefined } = {}) {
   const rows = new Map();
   const key = (table, item) => `${table}|${KEYS[table].map(k => item[k]).join('|')}`;
   const put = (table, item) => rows.set(key(table, item), structuredClone(item));
@@ -119,7 +120,11 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
   for (const row of bills) put(BILLS, row);
   // The patient service stores the profile email KMS-encrypted (R5).
   put(PATIENTS, { patientId: 'test-patient', name: 'Test Patient', isIdentityVerified: true, email: 'phi:kms:patient@example.test' });
-  put(DOCTORS, { doctorId: 'test-doctor', name: 'Test Doctor', verificationStatus: 'APPROVED', consultationFee: 50 });
+  put(DOCTORS, { doctorId: 'test-doctor', name: 'Test Doctor', verificationStatus: 'APPROVED', consultationFee: 50,
+    ...(doctorSpecialty ? { specialty: doctorSpecialty } : {}) });
+  const SUBS = process.env.TABLE_SUBSCRIPTIONS;
+  if (subscription) put(SUBS, subscription);
+  const sub = () => get(SUBS, { patientId: 'test-patient' });
 
   // refunds: idempotency-key cache (Stripe may prune it after 24h); created: every refund the provider holds.
   const stripe = { refundCalls: [], refunds: new Map(), created: structuredClone(providerRefunds), captured: [], listCalls: 0 };
@@ -196,7 +201,7 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
       const writesAppointment = input.TransactItems.some(entry => Object.values(entry)[0].TableName === APPOINTMENTS);
       if (writesAppointment && finalizeFailures > 0) { finalizeFailures--; throw new Error('test database failure'); }
       // Runs once, between the claim and the final save, to model a competing writer.
-      if (writesAppointment && beforeFinalize) { const hook = beforeFinalize; beforeFinalize = null; hook({ apt: id => get(APPOINTMENTS, { appointmentId: id }) }); }
+      if (writesAppointment && beforeFinalize) { const hook = beforeFinalize; beforeFinalize = null; hook({ apt: id => get(APPOINTMENTS, { appointmentId: id }), sub }); }
       const staged = input.TransactItems.map(entry => {
         const [op, spec] = Object.entries(entry)[0];
         const k = op === 'Put' ? spec.Item : spec.Key;
@@ -223,7 +228,8 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
   const invoke = controllerHttpHarness();
   const user = (sub, extra = {}) => ({ sub, region, email: `${sub}@example.test`, ...extra });
   return {
-    stripe, notices, receipts, regions, decryptRegions, loggedErrors,
+    stripe, notices, receipts, regions, decryptRegions, loggedErrors, sub,
+    bookedAppointments: () => table(APPOINTMENTS), lockFor: timeSlot => table(LOCKS).filter(l => l.lockId.endsWith(`#${timeSlot}`)),
     put: (tableName, item) => put(tableName, item),
     apt: (id = 'test-apt') => get(APPOINTMENTS, { appointmentId: id }),
     refundRows: () => table(BILLS).filter(b => b.type === 'REFUND'),
@@ -444,6 +450,55 @@ test('booking compensation uses a deterministic key and reports a failed refund 
       assert.equal(claimsRefund(result.body.error), refund === 'succeeded', `${refund}: ${result.body.error}`);
     } finally { mock.restoreAll(); }
   }
+});
+
+// T3-3: the free GP visit is spent in the same transaction that books the appointment, never before it.
+const premium = (remaining = 1) => ({ patientId: 'test-patient', planId: 'premium', status: 'active', stripeSubscriptionId: 'sub_test', freeGpVisitsRemaining: remaining });
+
+test('a free GP visit is spent exactly once by a successful booking, without a card charge', async () => {
+  try {
+    const h = harness({ appointments: [], subscription: premium(1), doctorSpecialty: 'general_practice' });
+    const result = await h.book();
+    assert.equal(result.status, 200);
+    assert.equal(h.sub().freeGpVisitsRemaining, 0);
+    assert.deepEqual(h.stripe.captured, []);
+    const [booked] = h.bookedAppointments();
+    assert.equal(booked.isFreeGpVisit, true); assert.equal(booked.paymentStatus, 'subscription_free');
+  } finally { mock.restoreAll(); }
+});
+
+test('a free GP visit is kept when the booking transaction fails', async () => {
+  try {
+    const h = harness({ appointments: [], subscription: premium(1), doctorSpecialty: 'general_practice', failFinalize: 1 });
+    const result = await h.book();
+    assert.equal(result.status, 500);
+    assert.equal(h.sub().freeGpVisitsRemaining, 1, 'visit not lost');
+    assert.equal(h.bookedAppointments().length, 0);
+    assert.deepEqual(h.stripe.refundCalls, []);
+  } finally { mock.restoreAll(); }
+});
+
+test('a free GP visit spent by a concurrent booking is never granted twice', async () => {
+  try {
+    const h = harness({ appointments: [], subscription: premium(1), doctorSpecialty: 'general_practice',
+      beforeFinalize: ({ sub }) => { sub().freeGpVisitsRemaining = 0; } });
+    const result = await h.book();
+    assert.equal(result.status, 409);
+    assert.equal(result.body.code, 'FREE_GP_VISIT_UNAVAILABLE');
+    assert.equal(h.sub().freeGpVisitsRemaining, 0, 'never negative');
+    assert.equal(h.bookedAppointments().length, 0, 'no unpaid appointment');
+    assert.equal(h.lockFor(slot(96 * HOUR)).length, 0, 'slot released');
+  } finally { mock.restoreAll(); }
+});
+
+test('a booking that loses the slot keeps the free GP visit', async () => {
+  try {
+    const h = harness({ appointments: [], subscription: premium(1), doctorSpecialty: 'general_practice' });
+    h.put(LOCKS, { lockId: `test-doctor#${slot(96 * HOUR)}`, status: 'BOOKED', appointmentId: 'test-other' });
+    const result = await h.book();
+    assert.equal(result.status, 409);
+    assert.equal(h.sub().freeGpVisitsRemaining, 1);
+  } finally { mock.restoreAll(); }
 });
 
 test('a cancellation whose claim was taken over is never finalized over the new claimant', async () => {

@@ -158,18 +158,11 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
             if (sub.planId === PlanId.PREMIUM &&
                 sub.freeGpVisitsRemaining > 0 &&
                 isGpSpecialty(doctorSpecialty)) {
+                // The visit is spent inside the booking transaction below, so a failed or lost booking keeps it
+                // and a concurrent booking cannot use the same visit twice.
                 isFreeGpVisit = true;
                 discountApplied = 100;
                 fee = 0;
-
-                // Deduct free GP visit
-                await docClient.send(new UpdateCommand({
-                    TableName: TABLE_SUBSCRIPTIONS,
-                    Key: { patientId },
-                    UpdateExpression: 'SET freeGpVisitsRemaining = freeGpVisitsRemaining - :one, updatedAt = :now',
-                    ConditionExpression: 'freeGpVisitsRemaining > :zero',
-                    ExpressionAttributeValues: { ':one': 1, ':zero': 0, ':now': new Date().toISOString() },
-                }));
             } else {
                 // Apply percentage discount (server-calculated, loophole #2)
                 const pricing = calculateDiscountedPrice(fee, sub.planId);
@@ -213,7 +206,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
             ConditionExpression: "attribute_not_exists(lockId)"
         }));
     } catch (e) {
-        if (e instanceof ConditionalCheckFailedException) {
+        if (e instanceof ConditionalCheckFailedException || (e as { name?: string })?.name === 'ConditionalCheckFailedException') {
             return res.status(409).json({ message: "This time slot is already taken." });
         }
         throw e;
@@ -365,7 +358,17 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
                         lastVisit: normalizedTime, createdAt: timestamp
                     }
                 }
-            }
+            },
+            ...(isFreeGpVisit ? [{
+                Update: {
+                    TableName: TABLE_SUBSCRIPTIONS,
+                    Key: { patientId },
+                    UpdateExpression: 'SET freeGpVisitsRemaining = freeGpVisitsRemaining - :one, updatedAt = :now',
+                    ConditionExpression: 'freeGpVisitsRemaining > :zero AND #st = :active AND (attribute_not_exists(disputeFrozen) OR disputeFrozen = :false)',
+                    ExpressionAttributeNames: { '#st': 'status' },
+                    ExpressionAttributeValues: { ':one': 1, ':zero': 0, ':active': SubscriptionStatus.ACTIVE, ':false': false, ':now': timestamp },
+                },
+            }] : [])
         ]
         }));
 
@@ -441,6 +444,13 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
         });
 
     } catch (dbError: any) {
+        // The free visit was spent by another booking between the read and this transaction; nothing was charged
+        // or written, so release the slot and say so instead of reporting a system error.
+        const reasons: { Code?: string }[] = dbError?.CancellationReasons ?? [];
+        if (isFreeGpVisit && dbError?.name === 'TransactionCanceledException' && reasons.at(-1)?.Code === 'ConditionalCheckFailed') {
+            try { await docClient.send(new DeleteCommand({ TableName: TABLE_LOCKS, Key: { lockId: lockKey } })); } catch { logger.warn('BOOKING_COMPENSATION_FAILED'); }
+            return res.status(409).json({ code: 'FREE_GP_VISIT_UNAVAILABLE', message: 'Your free GP visit is no longer available. Please book again to pay for this visit.' });
+        }
         // ─── DB FAIL AFTER CAPTURE: Issue refund (money was already taken) ───
         // ORIGINAL: Cancelled the payment hold (which hadn't been captured yet).
         // FIX: Now that capture happens first, we must REFUND (not cancel).

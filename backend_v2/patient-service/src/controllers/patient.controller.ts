@@ -1210,7 +1210,10 @@ const erasureReviewSchema = z.object({
 
 export const reviewErasure = catchAsync(async (req: Request, res: Response) => {
     const identity = (req as any).user;
-    if (identity?.isAdmin !== true) return res.status(403).json({ error: 'Administrative review required' });
+    if (identity?.isAdmin !== true) {
+        await writeAuditLog(identity?.id || 'UNKNOWN', req.params.patientId || 'UNKNOWN', 'UNAUTHORIZED_ERASURE_REVIEW', 'Blocked non-administrator erasure review attempt', { region: identity?.region, ipAddress: req.ip, auditOutcome: '4' });
+        return res.status(403).json({ error: 'Administrative review required' });
+    }
     const body = erasureReviewSchema.safeParse(req.body);
     if (!body.success || !req.params.patientId) return res.status(400).json({ error: 'Invalid erasure review' });
     const config = getPrivacySettings();
@@ -1220,6 +1223,12 @@ export const reviewErasure = catchAsync(async (req: Request, res: Response) => {
     }
     const approval = { ...body.data, reviewedBy: identity.id, reviewedAt: new Date().toISOString() };
     const db = getRegionalClient(identity.region);
+    const decision = { decision: body.data.decision, requestId: body.data.requestId, reasonCode: body.data.reasonCode, policyVersion: body.data.policyVersion };
+    // Write-ahead audit: the decision authorises or refuses erasure, so it is durably recorded before it can take
+    // effect. If this write fails nothing is stored; an audit entry without a stored decision is followed below.
+    await writeAuditLog(identity.id, req.params.patientId, 'ERASURE_REVIEW_SUBMITTED', 'Administrator submitted an erasure review decision', {
+        region: identity.region, ipAddress: req.ip, role: 'admin', requirePersistence: true, ...decision,
+    });
     try {
     await db.send(new UpdateCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { patientId: req.params.patientId },
         UpdateExpression: 'SET erasureApproval = :approval, erasureReviews = list_append(if_not_exists(erasureReviews, :empty), :review)',
@@ -1227,6 +1236,10 @@ export const reviewErasure = catchAsync(async (req: Request, res: Response) => {
         ExpressionAttributeValues: { ':approval': approval, ':empty': [], ':review': [approval], ':request': body.data.requestId, ':false': false },
     }));
     } catch (error: any) {
+        await writeAuditLog(identity.id, req.params.patientId, 'ERASURE_REVIEW_NOT_APPLIED', 'Erasure review decision was not stored', {
+            region: identity.region, ipAddress: req.ip, role: 'admin', auditOutcome: '4', ...decision,
+            reason: error.name === 'ConditionalCheckFailedException' ? 'REQUEST_CHANGED_ACTIVE_OR_HELD' : 'STORE_FAILED',
+        });
         if (error.name === 'ConditionalCheckFailedException') return res.status(409).json({ error: 'Erasure request changed, is active, or is subject to a legal hold' });
         throw error;
     }
@@ -1530,6 +1543,15 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     catch {
         throw new Error("PRIVACY_EXPORT_INCOMPLETE");
     }
+    // Subscriptions are retained as financial records after erasure, so access/portability must include them.
+    let subscriptions: Record<string, unknown>[] = [];
+    try {
+        const r = await dynamicDb.send(new GetCommand({ TableName: setting("TABLE_SUBSCRIPTIONS"), Key: { patientId: userId }, ConsistentRead: true }));
+        subscriptions = r.Item ? [r.Item] : [];
+    }
+    catch {
+        throw new Error("PRIVACY_EXPORT_INCOMPLETE");
+    }
     let reconciliations: any[] = [];
     try {
         const r = await dynamicDb.send(new QueryCommand({ TableName: setting("TABLE_MED_RECON"), IndexName: 'PatientIndex', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
@@ -1747,7 +1769,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
 
     // Build FHIR Bundle for data portability
-    const exportBundle = createPortabilityBundle({ patient: patientData, appointments, vitals, allergies, immunizations, carePlans, prescriptions, labOrders, referrals, consentLedger, transactions, reconciliations, chatHistory, sdohAssessments, healthRecords, eligibilityChecks, priorAuths, emergencyAccessLogs, graphData, videoSessions, bluebuttonConnections, reminders, hl7Messages, mpiLinks, ecrReports, elrReports, dicomStudies, symptomLogs, bigqueryVitals });
+    const exportBundle = createPortabilityBundle({ patient: patientData, appointments, vitals, allergies, immunizations, carePlans, prescriptions, labOrders, referrals, consentLedger, transactions, subscriptions, reconciliations, chatHistory, sdohAssessments, healthRecords, eligibilityChecks, priorAuths, emergencyAccessLogs, graphData, videoSessions, bluebuttonConnections, reminders, hl7Messages, mpiLinks, ecrReports, elrReports, dicomStudies, symptomLogs, bigqueryVitals });
 await writeAuditLog(userId, userId, "GDPR_DATA_EXPORT", "Patient exported personal data", { region, ipAddress: req.ip, requirePersistence: true });
     // SOC 2 P1: Mark exported data with integrity hash
     const exportHash = createHash('sha256').update(JSON.stringify(exportBundle)).digest('hex');
