@@ -172,7 +172,8 @@ jobs:
         run: |
           TAG=${{ github.sha }}
           BUILD_ARGS=()
-          if [[ "${{ matrix.service }}" == "booking-service" || "${{ matrix.service }}" == "doctor-service" ]]; then
+          # Every Node service image builds from the workspace lockfile on the pinned Node version.
+          if [[ "${{ matrix.service }}" != "admin-service" && "${{ matrix.service }}" != "dicom-service" ]]; then
             BUILD_ARGS+=(--build-arg "NODE_VERSION=$(cat backend_v2/.node-version)")
           fi
           docker build "${BUILD_ARGS[@]}" -t local-img -f backend_v2/${{ matrix.service }}/Dockerfile .

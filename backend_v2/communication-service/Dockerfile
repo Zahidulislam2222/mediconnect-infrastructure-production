@@ -1,10 +1,12 @@
 # ==========================================
-# STAGE 1: BUILDER
+# STAGE 1: BUILDER (The Professional Skeleton)
 # ==========================================
-FROM node:20-alpine AS builder
+ARG NODE_VERSION
+FROM node:${NODE_VERSION} AS builder
 WORKDIR /app
 
-# 1. COPY MANIFESTS
+# 1. THE PROFESSIONAL FIX: Workspace Skeleton
+# We copy all manifests to ensure the NPM dependency tree is calculated correctly.
 COPY backend_v2/package.json ./
 COPY backend_v2/doctor-service/package.json ./doctor-service/
 COPY backend_v2/patient-service/package.json ./patient-service/
@@ -12,39 +14,44 @@ COPY backend_v2/booking-service/package.json ./booking-service/
 COPY backend_v2/communication-service/package.json ./communication-service/
 COPY backend_v2/staff-service/package.json ./staff-service/
 
-# 2. THE WORKING FIX: IGNORE LOCKFILES & FLAT INSTALL
-RUN rm -f package-lock.json
-RUN rm -f communication-service/package-lock.json
+# 2. THE HOISTING FIX: Force Root node_modules
+COPY backend_v2/package-lock.json ./
 
-RUN npm install
+# 3. INSTALL
+# Install the reviewed workspace dependency graph without changing its lock.
+RUN npm ci --include=dev --no-audit --no-fund
 
-# 3. COPY SOURCE CODE
+# 4. COPY CODE & BUILD
 COPY backend_v2/shared ./shared
-COPY backend_v2/communication-service ./communication-service
+COPY backend_v2/communication-service/tsconfig.json ./communication-service/
+COPY backend_v2/communication-service/src ./communication-service/src
 
-# 4. BUILD
 WORKDIR /app/communication-service
 RUN ../node_modules/.bin/tsc --project tsconfig.json
 
-# 5. PRUNE
+# 5. PRUNE (Optimization)
+FROM builder AS production-dependencies
 WORKDIR /app
-RUN npm prune --omit=dev 
+RUN npm prune --omit=dev --no-audit --no-fund
 
 # ==========================================
-# STAGE 2: RUNNER
+# STAGE 2: RUNNER (Security & Compliance)
 # ==========================================
-FROM node:20-alpine
-WORKDIR /app
+FROM node:${NODE_VERSION}
+WORKDIR /app/communication-service
 
-RUN apk add --no-cache curl
+RUN command -v curl
 
+# 6. SECURITY: Non-root user for HIPAA/GDPR compliance
 RUN chown -R node:node /app
 USER node
 
-# 6. COPY ARTIFACTS
-COPY --from=builder --chown=node:node /app/node_modules ./node_modules
-COPY --from=builder --chown=node:node /app/communication-service/dist ./dist
-COPY --from=builder --chown=node:node /app/communication-service/package*.json ./
+# 7. COPY ARTIFACTS
+# We copy from the root /app/node_modules to ensure all hoisted packages are included.
+COPY --from=production-dependencies --chown=node:node /app/node_modules /app/node_modules
+COPY --from=production-dependencies --chown=node:node /app/communication-service/node_modules ./node_modules
+COPY --from=production-dependencies --chown=node:node /app/communication-service/dist ./dist
+COPY --from=production-dependencies --chown=node:node /app/communication-service/package*.json ./
 
 ENV NODE_ENV=production
 ENV PORT=8084
