@@ -5,6 +5,8 @@
  * the payload cannot drift between them. Field order is part of the format: do not reorder.
  */
 
+import { ERASED_DOCTOR_MARKER, ERASED_MARKER } from '../../../shared/erasure';
+
 export interface IssuedPrescription {
     prescriptionId: string;
     patientName?: string;
@@ -22,7 +24,7 @@ export interface IssuedPrescription {
 export const ISSUED_PAYMENT_STATUS = 'UNPAID';
 
 /** Names written over a prescription by GDPR erasure (patient.controller.ts, doctor.controller.ts). */
-export const ERASED_NAME_MARKERS = ['ANONYMIZED_GDPR', 'ANONYMIZED_DOCTOR'];
+export const ERASED_NAME_MARKERS = [ERASED_MARKER, ERASED_DOCTOR_MARKER];
 
 /** JSON.stringify drops undefined values, exactly as it did when the controller signed its object literal. */
 export function signedPrescriptionPayload(rx: IssuedPrescription): string {
@@ -53,7 +55,9 @@ const issuedNameOptions = (decrypted: string | null | undefined): Array<string |
 /**
  * Every payload the issuance could have signed for a stored row, given its decrypted names. Throws
  * PRESCRIPTION_ERASED when GDPR erasure replaced a name (the original bytes no longer exist) and
- * PRESCRIPTION_RECORD_INCOMPLETE when the issued refill count is missing: neither case is evidence of tampering.
+ * PRESCRIPTION_RECORD_INCOMPLETE when the issued refill count is missing. Both are logged as verification failures,
+ * never as passes. Limit: the erasure marker is taken from the row itself, so a writer who also sets a marker gets
+ * "erased" instead of "tampered"; confirming erasure against the patient or doctor record is a follow-up.
  */
 export function issuedPayloadCandidates(
     item: Record<string, any>,
