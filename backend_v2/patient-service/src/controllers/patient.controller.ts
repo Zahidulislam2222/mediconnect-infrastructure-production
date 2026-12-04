@@ -1247,48 +1247,6 @@ export const reviewErasure = catchAsync(async (req: Request, res: Response) => {
 });
 
 /**
- * 6. SEARCH PATIENTS (FHIR Interoperability)
- */
-export const searchPatients = catchAsync(async (req: Request, res: Response) => {
-    const user = (req as any).user;
-    const region = extractRegion(req);
-    const dynamicDb = getRegionalClient(region);
-
-    if (!user?.isDoctor) {
-        return res.status(403).json({ error: "Access Denied: Only medical practitioners can search the directory." });
-    }
-
-    // 🟢 SECURITY FIX: Manual Verification Gate (Replaces Middleware)
-    const docCheck = await dynamicDb.send(new GetCommand({
-        TableName: setting("DYNAMO_TABLE_DOCTORS"),
-        Key: { doctorId: user.id }
-    }));
-
-    if (!docCheck.Item || docCheck.Item.verificationStatus !== 'APPROVED') {
-        await writeAuditLog(user.id, "SYSTEM", "UNVERIFIED_SEARCH_ATTEMPT", "Unapproved doctor attempted to search patients", { region, ipAddress: req.ip });
-        return res.status(403).json({ error: "Compliance Block: You must be a fully verified doctor to search patient records." });
-    }
-
-    const { name } = req.query;
-
-    const command = new ScanCommand({
-        TableName: CONFIG.DYNAMO_TABLE,
-        FilterExpression: "contains(#n, :name)",
-        ExpressionAttributeNames: { "#n": "name" },
-        ExpressionAttributeValues: { ":name": name as string },
-        ProjectionExpression: "patientId, #n, email, avatar, gender, createdAt"
-    });
-
-    const result = await dynamicDb.send(command);
-
-    await writeAuditLog(user.id, "MULTIPLE", "SEARCH_PATIENT", "Database search performed", {
-        region, ipAddress: req.ip, searchCriteria: { name: name || '' }
-    });
-
-    res.json(result.Items ||[]);
-});
-
-/**
  * 7. GET DEMOGRAPHICS (Analytics Dashboard)
  */
 export const getDemographics = catchAsync(async (req: Request, res: Response) => {

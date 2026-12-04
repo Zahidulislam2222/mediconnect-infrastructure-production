@@ -12,7 +12,6 @@ import {
     deleteProfile,
     reviewErasure,
     getPatientById,
-    searchPatients,
     exportPatientData
 } from '../controllers/patient.controller';
 import { uploadDicom } from '../modules/clinical/imaging.controller';
@@ -163,7 +162,10 @@ router.post('/privacy/erasure/:patientId/resume', requireMFA, (req, res, next) =
 router.post(['/register-patient', '/'], validate({ body: CreatePatientBody }), createPatient);
 router.post('/patients/:id/verify-identity', validate({ body: VerifyIdentityBody }), verifyIdentity);
 router.get(['/register-patient', '/me'], getProfile);
-router.get('/me/export', requireIdentityVerification, exportPatientData);
+// T8-28: access, portability and erasure requests (GDPR Art. 15/17/20) need only the authenticated account. Photo-ID
+// verification is a clinical-feature gate; it must not block a person from getting or erasing their own data.
+router.get('/me/export', exportPatientData);
+router.delete('/me', deleteProfile);
 
 // GDPR Consent Management (Art. 7)
 router.get('/me/consent', getConsent);
@@ -181,8 +183,6 @@ router.get(['/patients/:id', '/:id'], getPatientById);
 // ==========================================
 router.post('/upload-scan', requireIdentityVerification, upload.single('dicom'), uploadDicom);
 router.get('/stats/demographics', getDemographics);
-router.get('/search', searchPatients); 
-router.delete('/me', requireIdentityVerification, deleteProfile);
 router.put(['/patients/:id', '/:id'], requireIdentityVerification, validate({ body: UpdateProfileBody }), updateProfile);
 
 // ==========================================
