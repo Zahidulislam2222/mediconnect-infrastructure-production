@@ -951,7 +951,14 @@ gcp_pubsub:
 gcp_iam:
   - name: data-logger (service account)
     tf_file: environments/prod/gcp_iam.tf
-    app_files: [all Cloud Run services use this SA]
+    app_files: [all Cloud Run services use this SA, .github/workflows/deploy.yml (GCP_RUNTIME_SA)]
+    note: "Runtime only since 2026-12-04 (T8-13): bigquery.dataEditor, bigquery.jobUser, aiplatform.user"
+    status: OK
+
+  - name: mediconnect-deployer (service account)
+    tf_file: environments/prod/gcp_iam.tf
+    app_files: [.github/workflows/deploy.yml (secrets.GCP_SERVICE_ACCOUNT_EMAIL)]
+    note: "Created live 2026-12-04: run.admin, artifactregistry.writer, actAs data-logger; github-pool repository binding. Terraform import pending (owner)"
     status: OK
 
   - name: github-pool (Workload Identity)

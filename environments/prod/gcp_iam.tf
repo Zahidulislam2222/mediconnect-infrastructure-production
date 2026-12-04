@@ -11,6 +11,50 @@ resource "google_service_account" "data_logger" {
 
 # Default compute SA is auto-managed by Google — not imported
 
+# Deploy identity for GitHub Actions (T8-13, 2026-12-04). Services run as data-logger; only this identity deploys.
+resource "google_service_account" "deployer" {
+  account_id   = "mediconnect-deployer"
+  display_name = "mediconnect-deployer (CI deploys only)"
+  description  = "GitHub Actions deploy identity; Cloud Run services run as data-logger"
+  project      = var.gcp_project_id
+}
+
+# Least privilege (T8-13): the runtime identity holds only what the services call (BigQuery writes and load jobs,
+# Vertex AI generateContent). Editor, Run/Secret Manager admin, token creation and service-account use were removed.
+locals {
+  gcp_runtime_roles  = ["roles/bigquery.dataEditor", "roles/bigquery.jobUser", "roles/aiplatform.user"]
+  gcp_deployer_roles = ["roles/run.admin", "roles/artifactregistry.writer"]
+}
+
+resource "google_project_iam_member" "runtime" {
+  for_each = toset(local.gcp_runtime_roles)
+  project  = var.gcp_project_id
+  role     = each.value
+  member   = "serviceAccount:${google_service_account.data_logger.email}"
+}
+
+resource "google_project_iam_member" "deployer" {
+  for_each = toset(local.gcp_deployer_roles)
+  project  = var.gcp_project_id
+  role     = each.value
+  member   = "serviceAccount:${google_service_account.deployer.email}"
+}
+
+# The deployer may deploy services that run as data-logger.
+resource "google_service_account_iam_member" "deployer_acts_as_runtime" {
+  service_account_id = google_service_account.data_logger.name
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:${google_service_account.deployer.email}"
+}
+
+# Only this repository's workflows may sign in as the deployer (the provider also requires it).
+resource "google_service_account_iam_member" "github_deployer" {
+  service_account_id = google_service_account.deployer.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github.name}/attribute.repository/Zahidulislam2222/mediconnect-infrastructure-production"
+}
+
+
 # --- Workload Identity Pools + Providers ---
 
 # GitHub Actions → GCP (CI/CD deploys)
@@ -32,7 +76,8 @@ resource "google_iam_workload_identity_pool_provider" "github" {
     "attribute.repository" = "assertion.repository"
   }
 
-  attribute_condition = "assertion.repository_owner == 'zahidbd2'"
+  # Matches live (verified 2026-12-04); the former owner-based condition named a different account.
+  attribute_condition = "attribute.repository == 'Zahidulislam2222/mediconnect-infrastructure-production'"
 
   oidc {
     issuer_uri = "https://token.actions.githubusercontent.com"

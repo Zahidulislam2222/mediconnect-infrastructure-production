@@ -670,3 +670,9 @@ free_only_changes_20261204:
   startup_configuration:
     fixed: "MPI_SOUNDEX_GSI optional again (optionalSetting); communication model settings load on first use so unset paid model ids fail closed per call"
     gate: "scripts/startup_optional_config_test.mjs; exact-config image start with a local SSM stand-in before every Cloud Run stage"
+  least_privilege_t8_13:
+    branch: "fix/gcp-least-privilege-20261204 (stacked on fix/rx-verify-20261204)"
+    aws_live_done_20261204: "GitHubActionsRole: trust main branch only, AdministratorAccess/EKSClusterPolicy/ECR PowerUser detached, inline mediconnect-deploy-scope (ECR login + push to the 7 service repos, DescribeCluster); Azure-to-AWS-Bridge-Role AdministratorAccess detached; 7 PHI roles no longer trust the deleted EKS/AKS issuers (simulator: admin/data/secret implicitDeny)"
+    gcp_live_done_20261204: "new mediconnect-deployer (run.admin, artifactregistry.writer, actAs data-logger, github-pool repository binding); data-logger keeps bigquery.dataEditor, bigquery.jobUser, aiplatform.user only (editor, run.admin, secretmanager.admin, token creator, SA user, pubsub, firebase notifications removed); testIamPermissions as data-logger = BigQuery + Vertex only; BigQuery dry run DONE; 14/14 services health 200"
+    terraform: "gcp_iam.tf defines the deployer, runtime and deployer roles and bindings; github provider condition matched to live; import of the live objects pending (owner)"
+    pending: "after merge: set secrets.GCP_SERVICE_ACCOUNT_EMAIL to mediconnect-deployer (until then a re-enabled main workflow fails closed: data-logger cannot deploy); one runtime identity per service; delete 3 roles that trust only deleted issuers (P2)"

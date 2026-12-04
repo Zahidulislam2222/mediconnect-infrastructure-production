@@ -41,6 +41,9 @@ env:
   GCP_GAR: "us-central1-docker.pkg.dev/mediconnect-analytics/mediconnect-repo"
   # EU Cloud Run pulls from the EU repository: same-location transfer is free, us-central1 -> europe-west3 is billed.
   GCP_GAR_EU: "europe-west3-docker.pkg.dev/mediconnect-analytics/mediconnect-repo-eu"
+  # Cloud Run services run as this runtime identity (BigQuery + Vertex AI only). The workflow signs in as the separate
+  # deploy identity in secrets.GCP_SERVICE_ACCOUNT_EMAIL (mediconnect-deployer), which may act as the runtime identity.
+  GCP_RUNTIME_SA: "data-logger@mediconnect-analytics.iam.gserviceaccount.com"
   AKS_CLUSTER: "mediconnect-aks-us"
   AKS_RESOURCE_GROUP: "mediconnect-rg"
   EKS_CLUSTER: "mediconnect-eks-eu"
@@ -859,7 +862,7 @@ jobs:
           gcloud run deploy ${{ matrix.service }}-us-backup \
             --image ${{ env.GCP_GAR }}/${{ matrix.service }}:${{ github.sha }} \
             --region us-central1 \
-            --service-account="${{ secrets.GCP_SERVICE_ACCOUNT_EMAIL }}" \
+            --service-account="${{ env.GCP_RUNTIME_SA }}" \
             --port ${{ matrix.port }} \
             --memory ${{ matrix.memory }} \
             --cpu 1 \
@@ -905,7 +908,7 @@ jobs:
           gcloud run deploy ${{ matrix.service }}-eu-backup \
             --image ${{ env.GCP_GAR_EU }}/${{ matrix.service }}:${{ github.sha }} \
             --region europe-west3 \
-            --service-account="${{ secrets.GCP_SERVICE_ACCOUNT_EMAIL }}" \
+            --service-account="${{ env.GCP_RUNTIME_SA }}" \
             --port ${{ matrix.port }} \
             --memory ${{ matrix.memory }} \
             --cpu 1 \
