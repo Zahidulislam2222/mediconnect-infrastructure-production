@@ -1,13 +1,21 @@
 # Disaster Recovery Runbook
 
-> ⚠️ *Status note 2026-09-24: this runbook describes the retained cloud design (including the retired Firebase CDN). The recovery targets have not been measured, the cloud runtime is not running, and no failover drill has been recorded. Current targets and drill policy: [docs/RELIABILITY.md](../docs/RELIABILITY.md).*
+> ⚠️ *Status note 2026-12-04 (replaces the 2026-09-24 note): this runbook describes the retained multi-cloud design.
+> It is not a record of operated recovery. Verified by read-only inventory on 2026-12-04: GCP holds 14 Cloud Run
+> services; AWS holds about 50 DynamoDB tables in each of the US and EU regions; an AWS Backup vault and plan exist in
+> the US region only, and no EU backup plan appeared in the inventory. Not verified: whether any of these services
+> carries production traffic, DynamoDB point-in-time recovery settings per table, and any restore or failover drill
+> (none is recorded). The public website is served from a self-managed server, not the retired Firebase CDN shown
+> below. The procedures that follow are unexercised; treat their commands as a starting point to verify, not as a
+> tested runbook.*
 
 ## Recovery Objectives
 
-| Metric | Target | Current |
-|--------|--------|---------|
-| RPO (Recovery Point Objective) | < 1 hour | DynamoDB continuous backups, S3 versioning |
-| RTO (Recovery Time Objective) | < 30 minutes | Cloud Run auto-scaling, multi-region failover |
+Recovery targets have one owner: the tiered table in
+[docs/RELIABILITY.md — Disaster-recovery objectives](../docs/RELIABILITY.md#disaster-recovery-objectives)
+(Tier 1 at most 5 minutes of data loss and 1 hour to recover at launch). The single RPO < 1 hour / RTO < 30 minutes
+pair previously listed here is superseded and must not be quoted. No recovery point or recovery time has been measured;
+a target counts only after a restore drill records the achieved values.
 
 ## Architecture: Multi-Region Active-Active
 
@@ -118,6 +126,8 @@ kubectl apply -f backend_v2/k8s/
 | All Users | Status page | Continuous updates |
 
 ## Testing Schedule
+
+Planned cadence; none of these drills has run yet (status 2026-12-04).
 
 - **Monthly**: Automated failover test script (validates primary→backup for all services)
 - **Quarterly**: Full DR drill (simulate region outage, measure RTO/RPO)
