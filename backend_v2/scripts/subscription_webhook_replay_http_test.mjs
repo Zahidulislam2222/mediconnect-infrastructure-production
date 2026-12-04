@@ -10,6 +10,8 @@ for (const line of (await readFile(new URL('../.env.example', import.meta.url), 
   if (m) process.env[m[1]] = /^(TABLE_|DYNAMO_TABLE)/.test(m[1]) ? `test-${m[1].toLowerCase()}` : m[2] || `test-${m[1].toLowerCase()}`;
 }
 process.env.AWS_EC2_METADATA_DISABLED = 'true';
+// EU events go to the EU regional service, which verifies them with its own endpoint secret (T8-35).
+process.env.AWS_REGION = 'eu-central-1';
 const require = createRequire(new URL('../booking-service/package.json', import.meta.url));
 const express = require('express'), Stripe = require('stripe');
 const aws = require('./dist/shared/aws-config.js'), audit = require('./dist/shared/audit.js'), logger = require('./dist/shared/logger.js');
@@ -74,7 +76,9 @@ async function harness(options = {}) {
   const { handleStripeWebhook } = require('./dist/booking-service/src/controllers/webhook.controller.js');
   const app = express(); app.post('/webhook', express.raw({ type: 'application/json' }), (req, res, next) => { Promise.resolve(handleStripeWebhook(req, res)).catch(next); });
   const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
-  const invoice = { id: 'in_test', subscription: 'sub_test', billing_reason: 'subscription_cycle', period_start: 1769904000, period_end: 1772323200, amount_paid: 3900, metadata: { patientId: 'test-patient', planId: 'premium', region: 'EU' } };
+  const invoice = { id: 'in_test', subscription: 'sub_test', billing_reason: 'subscription_cycle', period_start: 1769904000, period_end: 1772323200, amount_paid: 3900, metadata: {},
+    // As Stripe sends it: the subscription's metadata (set at creation) rides on subscription_details, not on the invoice.
+    subscription_details: { metadata: { patientId: 'test-patient', planId: 'premium', region: 'EU' } } };
   async function deliver({ id = 'evt_test_invoice', type = 'invoice.paid', object = invoice, created = 1772323200 } = {}) {
     const payload = JSON.stringify({ id, created, object: 'event', type, data: { object } });
     const signature = stripe.webhooks.generateTestHeaderString({ payload, secret });

@@ -24,6 +24,7 @@ import { findPrescriptionBills } from '../../../shared/prescription-ledger';
 
 import { claimEvent, completeEvent, releaseEvent, eventClaimCondition, type EventClaim } from '../webhook-event';
 import { resolveAuthRegion } from '../../../shared/region-context';
+import { routeWebhookEvent, type WebhookRouting } from '../webhook-routing';
 
 const TABLE_PRESCRIPTIONS = setting("TABLE_PRESCRIPTIONS");
 const TABLE_APPOINTMENTS = setting("TABLE_APPOINTMENTS");
@@ -32,21 +33,23 @@ const TABLE_INVENTORY = TABLE_NAMES.inventory;
 export const handleStripeWebhook = async (req: Request, res: Response) => {
     let event: Stripe.Event;
 
-    let region: string;
+    // Each regional service has its own Stripe endpoint and signing secret (T8-35). Stripe sends every event of the
+    // account to every endpoint, so verify with this service's own secret, never one chosen by unverified payload
+    // data, and leave events of the other jurisdiction (or of other apps on a shared account) to their own receiver.
+    const ownRegion = setting('AWS_REGION');
+    let ownJurisdiction: string;
     try {
-        const unverifiedPayload = JSON.parse(req.body.toString());
-        region = unverifiedPayload.data?.object?.metadata?.region ?? setting('AWS_REGION');
-        resolveAuthRegion(region);
+        ownJurisdiction = resolveAuthRegion(ownRegion);
     } catch {
-        return res.status(400).json({ received: false });
+        safeError('[WEBHOOK] Service region is not a supported jurisdiction; delivery must retry');
+        return res.status(503).json({ received: false });
     }
-    const regionalDb = getRegionalClient(region);
     let stripe: Stripe;
     let webhookSecret: string;
     try {
         const config = getWebhookSettings();
-        const stripeKey = await getSSMParameter(config.parameterPath, region, true);
-        const secret = await getSSMParameter(config.webhookParameterPath, region, true);
+        const stripeKey = await getSSMParameter(config.parameterPath, ownRegion, true);
+        const secret = await getSSMParameter(config.webhookParameterPath, ownRegion, true);
         if (!stripeKey || !secret) throw new Error('Webhook provider configuration unavailable');
         stripe = createStripeClient(stripeKey);
         webhookSecret = secret;
@@ -61,6 +64,27 @@ export const handleStripeWebhook = async (req: Request, res: Response) => {
     } catch {
         return res.status(400).send('Invalid Stripe Signature');
     }
+    // Only after verification: decide whether this event is MediConnect's and this region's (webhook-routing.ts).
+    let routing: WebhookRouting;
+    try {
+        routing = await routeWebhookEvent(event.type, event.data.object as any, ownRegion, {
+            paymentIntent: async id => stripe.paymentIntents.retrieve(id),
+            invoiceSubscriptionMetadata: async id => (await stripe.invoices.retrieve(id)).subscription_details?.metadata ?? undefined,
+        });
+    } catch (err: unknown) {
+        const kind = (err as { type?: string; name?: string })?.type ?? (err as Error)?.name ?? 'unknown';
+        safeError(`[WEBHOOK] Ownership lookup failed for ${event.id} (${kind}); delivery must retry`);
+        return res.status(503).json({ received: false });
+    }
+    if (routing.kind === 'ignore') {
+        // Acknowledged so Stripe does not retry: the other regional endpoint, or no MediConnect receiver, owns it.
+        const note = `[WEBHOOK] ${event.id} (${event.type}) not processed in ${ownJurisdiction}: ${routing.reason}`;
+        if (routing.reason === 'UNTAGGED_MEDICONNECT') safeError(`${note}; manual reconciliation required`);
+        else safeLog(note);
+        return res.json({ received: true, ignored: routing.reason });
+    }
+    const region = routing.region;
+    const regionalDb = getRegionalClient(region);
     let claim: EventClaim;
     try {
         claim = await claimEvent(regionalDb, event.id, event.type, region);
@@ -844,6 +868,7 @@ async function handleDisputeCreated(dispute: Stripe.Dispute, regionalDb: any, re
                 TableName: requiredResourceName("TABLE_TRANSACTIONS"),
                 Key: { billId },
                 UpdateExpression: 'SET #s = :s, disputeId = :did, disputeReason = :reason, disputedAt = :now',
+                ConditionExpression: 'attribute_exists(billId)',
                 ExpressionAttributeNames: { '#s': 'status' },
                 ExpressionAttributeValues: {
                     ':s': 'DISPUTED',
@@ -853,7 +878,10 @@ async function handleDisputeCreated(dispute: Stripe.Dispute, regionalDb: any, re
                 }
             }));
         } catch (err: any) {
-            safeError(`Failed to update transaction ${billId} for dispute: ${err.message}`);
+            // T8-35: disputes now reach their bill. A missing bill is logged for reconciliation; any other failure
+            // propagates so the delivery is retried instead of leaving the bill without its dispute state.
+            if (err?.name !== 'ConditionalCheckFailedException') throw err;
+            safeError(`Dispute ${dispute.id} names bill ${billId}, which does not exist; reconciliation required`);
         }
     }
 
@@ -909,6 +937,7 @@ async function handleDisputeClosed(dispute: Stripe.Dispute, regionalDb: any, reg
                 TableName: requiredResourceName("TABLE_TRANSACTIONS"),
                 Key: { billId },
                 UpdateExpression: 'SET #s = :s, disputeResolvedAt = :now, disputeOutcome = :outcome',
+                ConditionExpression: 'attribute_exists(billId)',
                 ExpressionAttributeNames: { '#s': 'status' },
                 ExpressionAttributeValues: {
                     ':s': resolvedStatus,
@@ -917,7 +946,10 @@ async function handleDisputeClosed(dispute: Stripe.Dispute, regionalDb: any, reg
                 }
             }));
         } catch (err: any) {
-            safeError(`Failed to update transaction ${billId} for dispute closure: ${err.message}`);
+            // T8-35: disputes now reach their bill. A missing bill is logged for reconciliation; any other failure
+            // propagates so the delivery is retried instead of leaving the bill without its dispute state.
+            if (err?.name !== 'ConditionalCheckFailedException') throw err;
+            safeError(`Dispute ${dispute.id} names bill ${billId}, which does not exist; reconciliation required`);
         }
     }
 

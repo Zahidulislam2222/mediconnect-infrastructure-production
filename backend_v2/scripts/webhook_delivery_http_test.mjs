@@ -11,6 +11,8 @@ for (const line of (await readFile(new URL('../.env.example', import.meta.url), 
     ? `test-${match[1].toLowerCase().replaceAll('_', '-')}` : match[2] || `test-${match[1].toLowerCase()}`;
 }
 process.env.AWS_EC2_METADATA_DISABLED = 'true';
+// The EU regional service receives these EU events, as deployed (one endpoint and signing secret per region, T8-35).
+process.env.AWS_REGION = 'eu-central-1';
 process.env.WEBHOOK_CLAIM_TTL_SECONDS = '30';
 process.env.WEBHOOK_EVENT_RETENTION_SECONDS = '2592000';
 process.env.WEBHOOK_STRIPE_PARAMETER_PATH = '/test/webhook';
@@ -33,6 +35,20 @@ async function harness(options = {}) {
   let releaseBusiness;
   const block = options.block ? new Promise(resolve => { releaseBusiness = resolve; }) : undefined;
   const clients = [], parameters = [];
+  const lookups = [], billUpdates = [];
+  if (options.intents) {
+    const provider = require('./dist/booking-service/src/providers/stripe.js');
+    mock.method(provider, 'createStripeClient', key => {
+      const client = new Stripe(key);
+      client.paymentIntents.retrieve = async id => {
+        lookups.push(id);
+        const value = options.intents[id];
+        if (value instanceof Error) throw value;
+        return { id, metadata: value ?? {}, invoice: null };
+      };
+      return client;
+    });
+  }
   mock.method(logger, 'safeLog', () => {});
   mock.method(logger, 'safeError', () => {});
   mock.method(aws, 'getSSMParameter', async (path, region) => {
@@ -43,6 +59,10 @@ async function harness(options = {}) {
     clients.push(region);
     return { send: async command => {
       const { input } = command, kind = command.constructor.name;
+      if (input.TableName === BILLS && kind === 'UpdateCommand') {
+        if (options.billUpdateFailure) throw new Error('database unavailable');
+        billUpdates.push(input); return {};
+      }
       if (input.TableName === BILLS && kind === 'GetCommand') {
         businessReads++;
         if (options.businessFailure) throw new Error('database unavailable');
@@ -87,16 +107,17 @@ async function harness(options = {}) {
   });
   const server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  async function deliver({ id = 'evt_test_delivery', region = 'EU', valid = true } = {}) {
-    const payload = JSON.stringify({ id, object: 'event', type: 'payment_intent.succeeded',
-      data: { object: { id: 'pi_test', object: 'payment_intent', metadata: { billId: 'test-bill', region } } } });
+  async function deliver({ id = 'evt_test_delivery', region = 'EU', valid = true, type = 'payment_intent.succeeded', object } = {}) {
+    const metadata = region === null ? { billId: 'test-bill' } : { billId: 'test-bill', region };
+    const payload = JSON.stringify({ id, object: 'event', type,
+      data: { object: object ?? { id: 'pi_test', object: 'payment_intent', metadata } } });
     const signature = stripe.webhooks.generateTestHeaderString({ payload, secret: valid ? secret : 'whsec_test_wrong' });
     const response = await fetch(`http://127.0.0.1:${server.address().port}/webhook`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'stripe-signature': signature }, body: payload,
     });
     return { status: response.status, body: await response.text() };
   }
-  return { deliver, events, clients, parameters, reads: () => businessReads, unblock: () => releaseBusiness?.(),
+  return { deliver, events, clients, parameters, lookups, billUpdates, reads: () => businessReads, unblock: () => releaseBusiness?.(),
     close: async () => { releaseBusiness?.(); await new Promise(resolve => server.close(resolve)); mock.restoreAll(); } };
 }
 
@@ -160,7 +181,89 @@ test('invalid signatures and unsupported regional metadata never claim events', 
   const h = await harness();
   try {
     assert.equal((await h.deliver({ valid: false })).status, 400);
-    assert.equal((await h.deliver({ region: 'unknown-region' })).status, 400);
-    assert.equal(h.events.size, 0);
+    // Verified but not for any MediConnect region: acknowledged so the provider stops retrying, never processed.
+    const unsupported = await h.deliver({ region: 'unknown-region' });
+    assert.equal(unsupported.status, 200); assert.match(unsupported.body, /UNSUPPORTED_REGION/);
+    assert.equal(h.events.size, 0); assert.deepEqual(h.clients, []);
+  } finally { await h.close(); }
+});
+
+// T8-35: Stripe sends every event to both regional endpoints. Each service verifies with its own secret only.
+test('an event for the other region is verified with this region secret, acknowledged and left alone', async () => {
+  const h = await harness();
+  try {
+    for (const region of ['US', 'us-east-1']) {
+      const other = await h.deliver({ id: `evt_test_other_${region}`, region });
+      assert.equal(other.status, 200); assert.match(other.body, /OTHER_REGION/);
+    }
+    assert.equal(h.events.size, 0, 'no claim'); assert.deepEqual(h.clients, [], 'no database client for any region');
+    assert.equal(h.reads(), 0);
+    assert.ok(h.parameters.length > 0 && h.parameters.every(p => p.region === 'eu-central-1'), 'secrets read for the own region only');
+  } finally { await h.close(); }
+});
+
+test('the secret is never chosen by unverified payload region', async () => {
+  const h = await harness();
+  try {
+    await h.deliver({ id: 'evt_test_us_claim', region: 'US', valid: false });
+    assert.ok(h.parameters.length > 0 && h.parameters.every(p => p.region === 'eu-central-1'));
+  } finally { await h.close(); }
+});
+
+test('a MediConnect payment without region is acknowledged for reconciliation, never processed by both regions', async () => {
+  const h = await harness();
+  try {
+    const untagged = await h.deliver({ id: 'evt_test_no_region', region: null });
+    assert.equal(untagged.status, 200); assert.match(untagged.body, /UNTAGGED_MEDICONNECT/);
+    assert.equal(h.events.size, 0); assert.deepEqual(h.clients, []);
+  } finally { await h.close(); }
+});
+
+// T8-35 over HTTP: a dispute carries no region; ownership comes from its PaymentIntent through the real provider client.
+test('a dispute is routed through its PaymentIntent and handled only by the owning region', async () => {
+  const dispute = { id: 'dp_test', object: 'dispute', metadata: {}, payment_intent: 'pi_test_eu', charge: 'ch_test', reason: 'fraudulent', amount: 5000 };
+  const h = await harness({ intents: { pi_test_eu: { billId: 'test-bill', region: 'EU' } } });
+  try {
+    const owned = await h.deliver({ id: 'evt_test_dispute', type: 'charge.dispute.created', object: dispute });
+    assert.equal(owned.status, 200); assert.deepEqual(h.lookups, ['pi_test_eu']);
+    assert.equal(h.events.get('evt_test_dispute').status, 'COMPLETED');
+    assert.equal(h.billUpdates.length, 1, 'the bill named by the PaymentIntent is marked disputed');
+    assert.deepEqual(h.billUpdates[0].Key, { billId: 'test-bill' });
+    assert.equal(h.billUpdates[0].ExpressionAttributeValues[':s'], 'DISPUTED');
+    assert.equal(h.billUpdates[0].ConditionExpression, 'attribute_exists(billId)', 'never creates a partial bill');
+  } finally { await h.close(); }
+  const other = await harness({ intents: { pi_test_us: { billId: 'test-bill', region: 'US' } } });
+  try {
+    const response = await other.deliver({ id: 'evt_test_dispute_us', type: 'charge.dispute.created', object: { ...dispute, payment_intent: 'pi_test_us' } });
+    assert.equal(response.status, 200); assert.match(response.body, /OTHER_REGION/);
+    assert.equal(other.events.size, 0); assert.deepEqual(other.clients, []);
+  } finally { await other.close(); }
+});
+
+test('a dispute whose bill update fails is retried, never acknowledged without its dispute state', async () => {
+  const dispute = { id: 'dp_test_retry', object: 'dispute', metadata: {}, payment_intent: 'pi_test_eu', charge: 'ch_test', reason: 'fraudulent', amount: 5000 };
+  const h = await harness({ intents: { pi_test_eu: { billId: 'test-bill', region: 'EU' } }, billUpdateFailure: true });
+  try {
+    assert.equal((await h.deliver({ id: 'evt_test_dispute_retry', type: 'charge.dispute.created', object: dispute })).status, 503);
+    assert.notEqual(h.events.get('evt_test_dispute_retry')?.status, 'COMPLETED');
+  } finally { await h.close(); }
+});
+
+test('a failed ownership lookup asks Stripe to retry and claims nothing', async () => {
+  const h = await harness({ intents: { pi_test_down: new Error('provider unavailable') } });
+  try {
+    const response = await h.deliver({ id: 'evt_test_lookup_down', type: 'charge.refunded',
+      object: { id: 'ch_test', object: 'charge', metadata: {}, payment_intent: 'pi_test_down', amount: 5000, amount_refunded: 5000 } });
+    assert.equal(response.status, 503); assert.equal(h.events.size, 0); assert.deepEqual(h.clients, []);
+  } finally { await h.close(); }
+});
+
+test('a refund of another application on the shared account is acknowledged after the lookup and never processed', async () => {
+  const h = await harness({ intents: { pi_other: { orderId: 'other-app' } } });
+  try {
+    const response = await h.deliver({ id: 'evt_test_other_app', type: 'charge.refunded',
+      object: { id: 'ch_other', object: 'charge', metadata: {}, payment_intent: 'pi_other', amount: 100, amount_refunded: 100 } });
+    assert.equal(response.status, 200); assert.match(response.body, /NOT_MEDICONNECT/);
+    assert.equal(h.events.size, 0); assert.deepEqual(h.clients, []);
   } finally { await h.close(); }
 });

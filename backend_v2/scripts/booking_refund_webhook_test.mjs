@@ -12,6 +12,8 @@ for (const line of (await readFile(new URL('../.env.example', import.meta.url), 
     ? `test-${match[1].toLowerCase().replaceAll('_', '-')}` : match[2] || `test-${match[1].toLowerCase()}`;
 }
 process.env.AWS_EC2_METADATA_DISABLED = 'true';
+// EU events go to the EU regional service, which verifies them with its own endpoint secret (T8-35).
+process.env.AWS_REGION = 'eu-central-1';
 // DYNAMO_TABLE names a different table in each service; the booking webhook must not depend on it (R5).
 delete process.env.DYNAMO_TABLE;
 const require = createRequire(new URL('../booking-service/package.json', import.meta.url));
@@ -145,7 +147,7 @@ function harness({ appointment = {}, refundRow = {}, withoutRefundRow = false, f
   return { chargeBill: () => get(BILLS, { billId: 'test-bill' }), deliver, effects, notices, regions, decrypts, apt: () => get(APPOINTMENTS, { appointmentId: 'test-apt' }), refundRow: () => get(BILLS, { billId: 'refund-test-apt' }) };
 }
 
-// EU differs from the default AWS_REGION, so routing by the refund's own metadata is what these tests observe.
+// The refund's own metadata region (EU) routes processing inside the EU service.
 const failedRefund = (overrides = {}) => ({ id: 're_test_1', object: 'refund', status: 'failed', failure_reason: 'expired_or_canceled_card',
   payment_intent: 'pi_test', amount: 5000, currency: 'usd', metadata: { appointmentRefund: 'test-apt', region: 'EU' }, ...overrides });
 
@@ -187,7 +189,6 @@ test('refund.failed that does not match the recorded appointment refund changes 
     ['another refund id', {}, failedRefund({ id: 're_test_other' })],
     ['refund row records another refund', { refundRow: { refundId: 're_test_other' } }, failedRefund()],
     ['no refund row', { withoutRefundRow: true }, failedRefund()],
-    ['not an appointment refund', {}, failedRefund({ metadata: { region: 'EU' } })],
     ['database unavailable', { failTransactions: 1 }, failedRefund()],
   ]) {
     try {
@@ -199,6 +200,17 @@ test('refund.failed that does not match the recorded appointment refund changes 
       assert.ok(h.effects.errors.mock.calls.some(call => /manual/i.test(String(call.arguments[0]))), `${label}: logged for manual follow-up`);
     } finally { mock.restoreAll(); }
   }
+});
+
+// T8-35: on a shared Stripe account a failed refund carrying no MediConnect field is another application's.
+test('refund.failed without any MediConnect marker is acknowledged and changes nothing', async () => {
+  try {
+    const h = harness({});
+    const response = await h.deliver('refund.failed', failedRefund({ metadata: { region: 'EU' } }));
+    assert.equal(response.status, 200); assert.match(response.body, /NOT_MEDICONNECT/);
+    assert.equal(h.apt().refundStatus, 'ISSUED'); assert.equal(h.refundRow().status, 'PROCESSED');
+    assert.equal(h.notices.length, 0); assert.equal(h.effects.audit.mock.callCount(), 0);
+  } finally { mock.restoreAll(); }
 });
 
 test('refund.failed without a patient email still records the manual refund and logs the missed notice', async () => {

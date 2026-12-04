@@ -534,7 +534,7 @@ test('late non-pharmacy success cannot reopen a refunded CPT ledger row', async 
 test('late booking capture records refund review without reopening a cancelled appointment', async () => {
   try {
     const h = harness({ bill: { type: 'BOOKING_FEE', referenceId: 'test-apt', status: 'CANCELLED' }, appointment: { status: 'CANCELLED', paymentStatus: 'unpaid' } });
-    const metadata = { billId: 'test-bill', type: 'BOOKING_FEE', region: 'EU' };
+    const metadata = { billId: 'test-bill', type: 'BOOKING_FEE', region: 'US' };
     assert.equal((await h.deliver(metadata)).status, 200);
     assert.equal(h.bill().status, 'PAID');
     assert.equal(h.bill().reviewReason, 'APPOINTMENT_NOT_PAYABLE');
@@ -547,7 +547,7 @@ test('late booking capture records refund review without reopening a cancelled a
 test('booking settlement derives the appointment from its authoritative ledger', async () => {
   try {
     const h = harness({ bill: { type: 'BOOKING_FEE', referenceId: 'test-apt' }, appointment: { status: 'PENDING_PAYMENT' } });
-    assert.equal((await h.deliver({ billId: 'test-bill', type: 'BOOKING_FEE', region: 'EU' })).status, 200);
+    assert.equal((await h.deliver({ billId: 'test-bill', type: 'BOOKING_FEE', region: 'US' })).status, 200);
     assert.equal(h.bill().status, 'PAID');
     assert.equal(h.appointment().status, 'CONFIRMED');
   } finally { mock.restoreAll(); }

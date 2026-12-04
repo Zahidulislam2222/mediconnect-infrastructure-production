@@ -12,6 +12,8 @@ for (const line of (await readFile(new URL('../.env.example', import.meta.url), 
     ? `test-${match[1].toLowerCase().replaceAll('_', '-')}` : match[2] || `test-${match[1].toLowerCase()}`;
 }
 process.env.AWS_EC2_METADATA_DISABLED = 'true';
+// EU events go to the EU regional service, which verifies them with its own endpoint secret (T8-35).
+process.env.AWS_REGION = 'eu-central-1';
 const require = createRequire(new URL('../booking-service/package.json', import.meta.url));
 const Stripe = require('stripe');
 const aws = require('./dist/shared/aws-config.js');
