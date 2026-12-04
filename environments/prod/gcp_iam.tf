@@ -76,8 +76,9 @@ resource "google_iam_workload_identity_pool_provider" "github" {
     "attribute.repository" = "assertion.repository"
   }
 
-  # Matches live (verified 2026-12-04); the former owner-based condition named a different account.
-  attribute_condition = "attribute.repository == 'Zahidulislam2222/mediconnect-infrastructure-production'"
+  # Live 2026-12-04: this repository's main branch only, like the AWS deploy role (T8-13 review). The former
+  # owner-based condition named a different account.
+  attribute_condition = "attribute.repository == 'Zahidulislam2222/mediconnect-infrastructure-production' && assertion.ref == 'refs/heads/main'"
 
   oidc {
     issuer_uri = "https://token.actions.githubusercontent.com"
