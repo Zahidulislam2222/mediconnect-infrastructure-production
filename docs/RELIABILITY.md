@@ -45,6 +45,13 @@ The earlier 99% baseline is superseded by 99.9% launch/99.95% scale for critical
 
 The operating owner approves these policies before activation and publishes observed SLO results only with the actual window, exclusions and data coverage. Method: [Google SRE guidance](https://sre.google/workbook/implementing-slos/).
 
+### Observed result, 2026-11-27 to 2026-12-04 (first measurement)
+
+- **Indicator:** server-side request availability, 1 − 5xx ÷ all requests, and p95 request latency per Cloud Run service. Source: Cloud Monitoring `request_count` and `request_latencies`, read with `memory`-held tooling (`measure_slo.py`, private).
+- **Coverage:** demonstration traffic only. Each service handled 2–22 requests in the window, almost all from release checks. There are no journey probes, no synthetic users and no client-side data, so this is not a journey SLO and has no statistical weight.
+- **Result:** 12 of 14 services had 0 server errors. Patient-service had 4 errors in each region (availability 13/17 US, 15/19 EU); all 8 were `OPTIONS /public/knowledge` preflights from an unlisted origin, answered 500 by the revisions in service before release 20261204-free-01. The current revision answers 403, and the site's own origin gets 204 (checked 2026-12-04). Server-side p95 latency was 61–257 ms, inside every proposed latency target.
+- **Error-budget response:** by request count, patient-service used its whole 99.9% budget. Per the policy above, the next patient-service change was limited to recovery and security work: the release that removed the cause. Count rejected-origin preflights as invalid traffic (4xx), not as server errors. Close the gap with an outside-in probe per journey before any availability figure is published.
+
 ## Resilience architecture
 
 | Mechanism | Purpose and release gate |
