@@ -1,7 +1,6 @@
 import { requestJurisdiction } from '../../../shared/region-context';
 import { Request, Response } from "express";
 import { AICircuitBreaker } from "../utils/ai-circuit-breaker";
-import { getRegionalDB } from "../utils/db-adapter";
 import { getSSMParameter } from '../../../shared/aws-config';
 import { scrubPII, mapToFHIRImagingReport } from "../utils/fhir-mapper";
 import { writeAuditLog } from "../../../shared/audit";
@@ -88,22 +87,6 @@ export const analyzeClinicalImage = async (req: Request, res: Response) => {
         doc.text(wrappedDisclaimer, 10, pageHeight - 15);
 
         const pdfBase64 = Buffer.from(doc.output('arraybuffer')).toString('base64');
-
-        // 🟢 Switches between Azure (US) and Firestore (EU) automatically
-        try {
-            const db = getRegionalDB(userRegion);
-            await db.save("imaging-analysis", {
-                id: reportId,
-                patientId,
-                doctorId: doctor.sub,
-                provider: aiResponse.provider,
-                model: aiResponse.model,
-                resource: fhirReport,
-                timestamp: new Date().toISOString()
-            });
-        } catch (dbErr: any) {
-            logger.error("[IMAGING] Database save failed", { region: userRegion, error: dbErr.message });
-        }
 
         // 🟢 HIPAA AUDIT LOG FIX: Added correct Patient ID, Region, and IP
         await writeAuditLog(doctor.sub, patientId, "IMAGE_ANALYSIS", `Analyzed clinical scan`, { region: userRegion, ipAddress: req.ip });

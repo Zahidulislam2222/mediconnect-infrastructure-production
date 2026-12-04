@@ -1,7 +1,6 @@
 import { requestJurisdiction } from '../../../shared/region-context';
 import { Request, Response } from "express";
 import { AICircuitBreaker } from "../utils/ai-circuit-breaker";
-import { getRegionalDB } from "../utils/db-adapter";
 import { getSSMParameter } from '../../../shared/aws-config';
 import { writeAuditLog } from "../../../shared/audit";
 import { logger } from "../../../shared/logger";
@@ -47,23 +46,6 @@ export const predictRisk = async (req: Request, res: Response) => {
             }],
             note: [{ text: analysis.recommendedIntervention }]
         };
-
-        try {
-            const db = getRegionalDB(userRegion);
-            await db.save("predictive-analysis", {
-                id: predictionId, 
-                patientId, 
-                doctorId: doctor.sub,
-                modelType, 
-                vitals, 
-                analysis, 
-                resource: fhirRiskAssessment,
-                provider: aiResponse.provider, 
-                timestamp: new Date().toISOString()
-            });
-        } catch (dbError: any) { 
-            logger.error("[PREDICTIVE] Database save failed", { region: userRegion, error: dbError.message });
-        }
 
         await writeAuditLog(doctor.sub, patientId, "CLINICAL_AI_PREDICTION", `Model: ${modelType}`, { region: userRegion, ipAddress: req.ip });
 

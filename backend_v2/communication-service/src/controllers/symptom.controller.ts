@@ -2,7 +2,6 @@ import { requestJurisdiction } from '../../../shared/region-context';
 import { Request, Response } from "express";
 import { ComprehendMedicalClient, DetectEntitiesV2Command } from "@aws-sdk/client-comprehendmedical";
 import { AICircuitBreaker } from "../utils/ai-circuit-breaker";
-import { getRegionalDB } from "../utils/db-adapter";
 import { getSSMParameter } from '../../../shared/aws-config';
 import { mapToFHIRDiagnosticReport, scrubPII } from "../utils/fhir-mapper";
 import { writeAuditLog } from "../../../shared/audit";
@@ -53,21 +52,6 @@ export const checkSymptoms = async (req: Request, res: Response) => {
         // 4. FHIR R4 MAPPING
         const fhirReport = mapToFHIRDiagnosticReport(user.sub, symptoms as string[], analysis, aiResponse.provider);
 
-        // 5. ARCHITECTURE 2 STORAGE
-        // 🟢 POLYGLOT SAVE: Azure Cosmos (US) or Google Firestore (EU)
-        try {
-            const db = getRegionalDB(userRegion);
-            await db.save("symptom-checks", {
-                id: sessionId,
-                patientId: user.sub,
-                timestamp: new Date().toISOString(),
-                resource: fhirReport,
-                provider: aiResponse.provider,
-                region: userRegion
-            });
-        } catch (dbError: any) {
-            safeError("[SYMPTOM] Database save failed", { region: userRegion, error: dbError.message });
-        }
 
         // --- 6. PROFESSIONAL CLINICAL PDF GENERATION ---
         const doc = new jsPDF();

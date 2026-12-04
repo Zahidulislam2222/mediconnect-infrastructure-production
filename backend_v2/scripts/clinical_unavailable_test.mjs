@@ -47,10 +47,11 @@ for (const mode of ['generateResponse', 'generateWithConfig']) {
   });
 }
 
+// The controller has no AI-result store since T8-21 (the Cosmos/Firestore saves never worked), so a failed
+// assessment cannot persist anything; this checks the 503 contract.
 test('real local HTTP controller returns503 with no report or persistence on unavailable/invalid AI', async () => {
   const express = require('express');
   const { ComprehendMedicalClient } = require('@aws-sdk/client-comprehendmedical');
-  const db = require('./dist/communication-service/src/utils/db-adapter.js');
   const { checkSymptoms } = require('./dist/communication-service/src/controllers/symptom.controller.js');
   mock.method(ComprehendMedicalClient.prototype, 'send', async () => ({ Entities: [{ Category: 'MEDICAL_CONDITION', Text: 'Synthetic symptoms' }] }));
   let outcome = 'unavailable';
@@ -58,7 +59,6 @@ test('real local HTTP controller returns503 with no report or persistence on una
     if (outcome === 'unavailable') throw new AIUnavailableError();
     return { text: '{"risk":"Medium"}', provider: 'test-provider', model: 'test-model' };
   });
-  const storage = mock.method(db, 'getRegionalDB', () => { throw new Error('Storage must not be reached'); });
   const app = express();
   app.use(express.json());
   app.post('/test-symptoms', (req, res) => { req.user = { sub: 'test-patient', region: 'EU' }; return checkSymptoms(req, res); });
@@ -72,7 +72,6 @@ test('real local HTTP controller returns503 with no report or persistence on una
       assert.equal(response.status, 503);
       assert.deepEqual(await response.json(), { success: false, status: 'unavailable', code: 'AI_ASSESSMENT_UNAVAILABLE' });
     }
-    assert.equal(storage.mock.callCount(), 0);
   } finally {
     await new Promise(resolve => server.close(resolve));
     mock.restoreAll();
