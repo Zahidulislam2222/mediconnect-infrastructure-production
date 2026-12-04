@@ -1358,8 +1358,15 @@ export const getPatientById = catchAsync(async (req: Request, res: Response) => 
     const requesterId = user?.id;
     const isDoctor = user?.isDoctor;
 
+    // A patient reading their own record skips the verified-requester gate (T8-27). A new patient has no row yet
+    // (404 lets the client register them), and an unverified one needs their own profile to reach identity
+    // verification. Every read of another person's record still passes the gate and the relationship check below.
+    const isOwnPatientRead = !isDoctor && Boolean(requesterId) && requestedId === requesterId;
+
     // 🟢 SECURITY FIX: Manual Verification Gate
-    if (isDoctor) {
+    if (isOwnPatientRead) {
+        // Own record: no gate. The update route keeps requireIdentityVerification.
+    } else if (isDoctor) {
         const docCheck = await dynamicDb.send(new GetCommand({
             TableName: setting("DYNAMO_TABLE_DOCTORS"),
             Key: { doctorId: requesterId }

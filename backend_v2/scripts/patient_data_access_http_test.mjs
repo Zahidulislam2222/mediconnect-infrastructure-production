@@ -85,3 +85,52 @@ test('Vitals enforce patient relationship, record state, real measurements, boun
     assert.equal(JSON.stringify(await unavailable.json()).includes('36.5'), false);
   } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
 });
+
+// T8-27: the verified-requester gate must not lock a patient out of their own record. A new patient has no row (404
+// lets the hub register them) and an unverified one must still read their own profile to reach identity verification.
+test('Patient profile read: own record before verification, other records still gated', async () => {
+  const controller = require('./dist/patient-service/src/controllers/patient.controller.js');
+  const crypto = require('./dist/shared/kms-crypto.js');
+  let user = { id: 'test-new-patient', region: 'US' };
+  const rows = { 'test-unverified': { patientId: 'test-unverified', name: 'enc-name', isIdentityVerified: false },
+    'test-verified': { patientId: 'test-verified', name: 'enc-name', isIdentityVerified: true } };
+  let doctorApproved = false, relationship = false; const reads = []; const audits = [];
+  mock.method(aws, 'getRegionalClient', () => ({ send: async command => {
+    const { TableName, Key } = command.input;
+    if (command.constructor.name === 'QueryCommand') return { Items: relationship ? [{ appointmentId: 'a1' }] : [] };
+    if (Key.doctorId) return { Item: doctorApproved ? { verificationStatus: 'APPROVED' } : { verificationStatus: 'PENDING' } };
+    reads.push(Key.patientId); return { Item: rows[Key.patientId] ? { ...rows[Key.patientId] } : undefined };
+  } }));
+  mock.method(crypto, 'decryptPHI', async fields => Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, v && 'Synthetic Name'])));
+  mock.method(audit, 'writeAuditLog', async (actor, subject, action) => { audits.push(`${actor}>${subject}:${action}`); });
+  const app = express(); app.use((req, _res, next) => { req.user = user; next(); });
+  app.get('/patients/:id', controller.getPatientById);
+  const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const read = id => fetch(`http://127.0.0.1:${server.address().port}/patients/${id}`, { headers: { 'x-user-region': 'US' } });
+  try {
+    assert.equal((await read('test-new-patient')).status, 404, 'missing own profile must allow registration');
+    user = { id: 'test-unverified', region: 'US' };
+    const own = await read('test-unverified'); assert.equal(own.status, 200);
+    const body = await own.json(); assert.equal(body.isIdentityVerified, false); assert.equal(body.name, 'Synthetic Name');
+    assert.ok(audits.includes('test-unverified>test-unverified:READ_PATIENT_BY_ID'), 'own read is audited');
+    reads.length = 0;
+    assert.equal((await read('test-verified')).status, 403, 'unverified patient cannot read another patient');
+    assert.equal(reads.includes('test-verified'), false, 'the other patient row is never read');
+    user = { id: 'test-verified', region: 'US' };
+    reads.length = 0;
+    assert.equal((await read('test-unverified')).status, 403, 'verified patient cannot read another patient');
+    assert.equal(reads.includes('test-unverified'), false, 'the other patient row is never read');
+    user = { region: 'US' };
+    assert.equal((await read('undefined')).status, 403, 'a requester without an id never gets the own-record path');
+    user = { id: 'test-unverified', region: 'US', isDoctor: true };
+    const doctorOwn = await read('test-unverified'); assert.equal(doctorOwn.status, 403, 'doctor reading its own id still meets the doctor gate');
+    assert.match((await doctorOwn.json()).error, /Doctor not verified/);
+    user = { id: 'test-doctor', region: 'US', isDoctor: true };
+    const unapproved = await read('test-verified'); assert.equal(unapproved.status, 403);
+    assert.match((await unapproved.json()).error, /Doctor not verified/);
+    doctorApproved = true;
+    assert.equal((await read('test-verified')).status, 403, 'approved doctor without a relationship');
+    relationship = true;
+    assert.equal((await read('test-verified')).status, 200, 'approved doctor with a relationship');
+  } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
+});
