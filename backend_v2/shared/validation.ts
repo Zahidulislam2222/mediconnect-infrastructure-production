@@ -190,7 +190,8 @@ export const VerifyIdentityBody = z.object({
 export const CreateDoctorBody = z.object({
     email: z.string().email('Invalid email format'),
     name: z.string().min(1, 'Name is required').max(200),
-    specialization: z.string().min(1, 'Specialization is required'),
+    // Optional (T8-31): the hub's first sign-in sends no specialty and createDoctor defaults it; when sent it must not be empty.
+    specialization: z.string().trim().min(1, 'Specialization must not be empty').optional(),
     consultationFee: z.number().min(0, 'Consultation fee must be non-negative').optional(),
     consentDetails: z.object({
         agreedToTerms: z.literal(true, {
