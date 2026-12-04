@@ -25,7 +25,8 @@ import { writeAuditLog } from '../../../shared/audit';
 import { encryptPHI, decryptPHI, decryptToken } from '../../../shared/kms-crypto';
 import axios from 'axios';
 import { publishEvent, EventType } from '../../../shared/event-bus';
-import { TABLE_NAMES, requiredEnv, setting, getPrivacySettings, getPrivacyAnalyticsSettings } from '../../../shared/settings';
+import { TABLE_NAMES, requiredEnv, requiredResourceName, setting, getPrivacySettings, getPrivacyAnalyticsSettings } from '../../../shared/settings';
+import { ERASED_MARKER } from '../../../shared/erasure';
 
 // Shared Clients
 import { getRegionalClient, getRegionalS3Client, getRegionalRekognitionClient, getRegionalSNSClient } from '../../../shared/aws-config';
@@ -553,11 +554,11 @@ await workflow.stage('appointments', async () => {
         const isNotCancelled = apt.status !== "CANCELLED" && apt.status !== "CANCELLED_NO_SHOW";
         // GDPR Anonymization for FHIR Resource
         const fhirResource = apt.resource || {};
-        fhirResource.name = [{ use: "official", text: "ANONYMIZED_GDPR" }];
+        fhirResource.name = [{ use: "official", text: ERASED_MARKER }];
         if (Array.isArray(fhirResource.participant)) {
             (fhirResource.participant || []).forEach((p: any) => {
                 if (p.actor?.reference === `Patient/${userId}`) {
-                    p.actor.display = "ANONYMIZED_GDPR";
+                    p.actor.display = ERASED_MARKER;
                 }
             });
         }
@@ -629,7 +630,7 @@ await workflow.stage('appointments', async () => {
                 UpdateExpression: "SET #s = :s, refundId = :r, patientName = :anon, patientAvatar = :null, #res = :resource, lastUpdated = :now",
                 ExpressionAttributeNames: { "#s": "status", "#res": "resource" },
                 ExpressionAttributeValues: {
-                    ":s": "CANCELLED", ":r": refundId, ":anon": "ANONYMIZED_GDPR", ":null": null, ":resource": fhirResource, ":now": new Date().toISOString()
+                    ":s": "CANCELLED", ":r": refundId, ":anon": ERASED_MARKER, ":null": null, ":resource": fhirResource, ":now": new Date().toISOString()
                 }
             }));
 
@@ -642,7 +643,7 @@ await workflow.stage('appointments', async () => {
                 UpdateExpression: "SET patientName = :anon, patientAvatar = :null, #res = :resource, lastUpdated = :now",
                 ExpressionAttributeNames: { "#res": "resource" },
                 ExpressionAttributeValues: {
-                    ":anon": "ANONYMIZED_GDPR", ":null": null, ":resource": fhirResource, ":now": new Date().toISOString()
+                    ":anon": ERASED_MARKER, ":null": null, ":resource": fhirResource, ":now": new Date().toISOString()
                 }
             }));
         }
@@ -721,7 +722,7 @@ await workflow.stage('reverse-graph', async () => {
 await workflow.stage('prescriptions', async () => {
 
     const rxQuery = await dynamicDb.send(new QueryCommand({
-        TableName: 'mediconnect-prescriptions',
+        TableName: requiredResourceName('TABLE_PRESCRIPTIONS'),
         IndexName: 'PatientIndex',
         KeyConditionExpression: 'patientId = :pid',
         ExpressionAttributeValues: { ':pid': userId }
@@ -740,10 +741,10 @@ await workflow.stage('prescriptions', async () => {
     }
     for (const rx of (rxQuery.Items || [])) {
         await dynamicDb.send(new UpdateCommand({
-            TableName: 'mediconnect-prescriptions',
+            TableName: requiredResourceName('TABLE_PRESCRIPTIONS'),
             Key: { prescriptionId: rx.prescriptionId },
             UpdateExpression: 'SET patientName = :anon, lastUpdated = :now',
-            ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':now': new Date().toISOString() }
+            ExpressionAttributeValues: { ':anon': ERASED_MARKER, ':now': new Date().toISOString() }
         }));
     }
 
@@ -825,7 +826,7 @@ await workflow.stage('labs', async () => {
             TableName: setting("TABLE_LAB_ORDERS"),
             Key: { labOrderId: lab.labOrderId },
             UpdateExpression: 'SET patientName = :anon, patientDob = :null, patientGender = :null, lastUpdated = :now',
-            ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':null': null, ':now': new Date().toISOString() }
+            ExpressionAttributeValues: { ':anon': ERASED_MARKER, ':null': null, ':now': new Date().toISOString() }
         }));
     }
 
@@ -843,7 +844,7 @@ await workflow.stage('referrals', async () => {
             TableName: setting("TABLE_REFERRALS"),
             Key: { referralId: ref.referralId },
             UpdateExpression: 'SET patientName = :anon, lastUpdated = :now',
-            ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':now': new Date().toISOString() }
+            ExpressionAttributeValues: { ':anon': ERASED_MARKER, ':now': new Date().toISOString() }
         }));
     }
 
@@ -861,7 +862,7 @@ await workflow.stage('medications', async () => {
             TableName: setting("TABLE_MED_RECON"),
             Key: { reconciliationId: recon.reconciliationId },
             UpdateExpression: 'SET patientName = :anon, lastUpdated = :now',
-            ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':now': new Date().toISOString() }
+            ExpressionAttributeValues: { ':anon': ERASED_MARKER, ':now': new Date().toISOString() }
         }));
     }
 
@@ -1078,7 +1079,7 @@ await workflow.stage('ecr', async () => {
             TableName: setting("TABLE_ECR"),
             Key: { reportId: ecr.reportId },
             UpdateExpression: 'SET patientId = :anon, lastUpdated = :now',
-            ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':now': new Date().toISOString() }
+            ExpressionAttributeValues: { ':anon': ERASED_MARKER, ':now': new Date().toISOString() }
         }));
     }
     safeLog(`[GDPR] Anonymized ${(ecrScan.Items || []).length} eCR reports for patient ${userId}`);
@@ -1096,7 +1097,7 @@ await workflow.stage('elr', async () => {
             TableName: setting("TABLE_ELR"),
             Key: { reportId: elr.reportId },
             UpdateExpression: 'SET patientId = :anon, patientName = :anon, patientDob = :null, patientGender = :null, lastUpdated = :now',
-            ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':null': null, ':now': new Date().toISOString() }
+            ExpressionAttributeValues: { ':anon': ERASED_MARKER, ':null': null, ':now': new Date().toISOString() }
         }));
     }
     safeLog(`[GDPR] Anonymized ${(elrScan.Items || []).length} ELR reports for patient ${userId}`);
@@ -1141,7 +1142,7 @@ await workflow.stage('transactions', async () => {
             TableName: setting("TABLE_TRANSACTIONS"),
             Key: { billId: tx.billId },
             UpdateExpression: 'SET patientId = :anon, lastUpdated = :now',
-            ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':now': new Date().toISOString() }
+            ExpressionAttributeValues: { ':anon': ERASED_MARKER, ':now': new Date().toISOString() }
         }));
     }
     safeLog(`[GDPR] Anonymized ${(txScan.Items || []).length} transactions for patient ${userId}`);
@@ -1505,7 +1506,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let prescriptions: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: 'mediconnect-prescriptions', IndexName: 'PatientIndex', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(new QueryCommand({ TableName: requiredResourceName('TABLE_PRESCRIPTIONS'), IndexName: 'PatientIndex', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
         prescriptions = r.Items || [];
     }
     catch {
