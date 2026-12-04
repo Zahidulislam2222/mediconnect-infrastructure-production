@@ -6,13 +6,13 @@ import { writeAuditLog } from "../../../shared/audit";
 import { safeLog, safeError } from '../../../shared/logger';
 import { decryptPHI } from '../../../shared/kms-crypto';
 import { requiredEnv, requiredResourceName } from '../../../shared/settings';
-import { issuedPayloadFromRecord } from './prescription-payload';
+import { issuedPayloadCandidates } from './prescription-payload';
 
 /**
  * runPerfectAudit - Clinical Integrity Verifier
  * 🟢 GDPR FIX: Now accepts 'region' to prevent US-EU data leakage.
  */
-async function runPerfectAudit(prescriptionId: string, region: string = "us-east-1") {
+async function runPerfectAudit(prescriptionId: string, region: string) {
     
     // 1. Initialize Regional Infrastructure
     const docClient = getRegionalClient(region);
@@ -33,16 +33,19 @@ async function runPerfectAudit(prescriptionId: string, region: string = "us-east
 
     // The signature covers the issuance record with plaintext names (utils/prescription-payload.ts, T8-10). The
     // stored row holds encrypted names and the later refill/payment state, so rebuild exactly what was signed.
-    const issuedPayload = async (): Promise<string> => {
+    const issuedPayloads = async (): Promise<string[]> => {
         const names = await decryptPHI({ patientName: item.patientName || '', doctorName: item.doctorName || '' }, region);
-        return issuedPayloadFromRecord(item, { patientName: names.patientName, doctorName: names.doctorName });
+        return issuedPayloadCandidates(item, { patientName: names.patientName, doctorName: names.doctorName });
     };
 
     safeLog("🔒 Step 2: Validating digital signature against the regional verification keys...");
 
     // 3. Perform cryptographic verification (current key plus retired keys kept for old prescriptions)
     try {
-        const valid = await verifyPrescriptionSignature(await issuedPayload(), item.signature, region);
+        let valid = false;
+        for (const payload of await issuedPayloads()) {
+            if (await verifyPrescriptionSignature(payload, item.signature, region)) { valid = true; break; }
+        }
 
         if (valid) {
             safeLog("✅ [LEGAL AUDIT PASSED]: Identity and Integrity 100% Verified.");

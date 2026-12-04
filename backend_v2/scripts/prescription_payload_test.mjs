@@ -1,48 +1,77 @@
 // T8-10: the integrity verifier must rebuild exactly the bytes the prescription signer covered. Local keys only.
+// Stored rows go through the real DynamoDB marshaller with the service's options (shared/aws-config.ts), so empty
+// and omitted fields are stored exactly as in production.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { generateKeyPairSync, sign, verify } from 'node:crypto';
 
 const require = createRequire(new URL('../doctor-service/package.json', import.meta.url));
-const { signedPrescriptionPayload, issuedPayloadFromRecord, ISSUED_PAYMENT_STATUS } =
+const { signedPrescriptionPayload, issuedPayloadCandidates, ISSUED_PAYMENT_STATUS } =
   require('./dist/doctor-service/src/utils/prescription-payload.js');
+const { marshall, unmarshall } = require('@aws-sdk/util-dynamodb');
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const rsaSign = payload => sign('sha256', Buffer.from(payload), privateKey).toString('base64');
 const rsaVerify = (payload, sig) => verify('sha256', Buffer.from(payload), publicKey, Buffer.from(sig, 'base64'));
+const anyVerifies = (payloads, sig) => payloads.some(p => rsaVerify(p, sig));
+const store = row => unmarshall(marshall(row, { removeUndefinedValues: true, convertEmptyValues: true }));
+const encrypt = value => (value ? `phi:aes1:k:CIPHER-${value}` : value);
+const decrypt = value => (value ? value.replace('phi:aes1:k:CIPHER-', '') : value);
 
-// Mirrors prescription.controller.ts createPrescription: rxData holds encrypted names, the signer gets plaintext ones.
-function issue() {
+// Mirrors prescription.controller.ts createPrescription: names encrypted with encryptPHI (empty stays empty), the
+// signer gets the request's own names, refills = Number(refills) || 2, and the FHIR resource repeats that count.
+function issue(body = {}) {
+  const req = { patientName: 'Synthetic Patient', doctorName: 'Synthetic Doctor', dosage: '500 mg',
+    instructions: 'three times daily', refills: 2, ...body };
+  const refills = Number(req.refills) || 2;
   const rxData = {
-    prescriptionId: 'rx-synthetic-1', patientName: 'phi:aes1:k:CIPHER-P', doctorName: 'phi:aes1:k:CIPHER-D',
-    medication: 'amoxicillin', dosage: '500 mg', instructions: 'three times daily', timestamp: '2026-12-04T06:00:00.000Z',
-    price: 15, refillsRemaining: 2, paymentStatus: 'UNPAID',
+    prescriptionId: 'rx-synthetic-1', patientName: encrypt(req.patientName || ''), doctorName: encrypt(req.doctorName || ''),
+    medication: 'amoxicillin', dosage: req.dosage, instructions: req.instructions, timestamp: '2026-12-04T06:00:00.000Z',
+    price: 15, refillsRemaining: refills, paymentStatus: 'UNPAID',
   };
-  const signed = { ...rxData, patientName: 'Synthetic Patient', doctorName: 'Synthetic Doctor' };
-  const stored = { ...rxData, signature: rsaSign(JSON.stringify(signed)), status: 'ISSUED',
-    resource: { resourceType: 'MedicationRequest', id: rxData.prescriptionId, dispenseRequest: { numberOfRepeatsAllowed: 2 } } };
-  return { rxData, signed, stored };
+  const signed = { ...rxData, patientName: req.patientName, doctorName: req.doctorName };
+  const stored = store({ ...rxData, signature: rsaSign(JSON.stringify(signed)), status: 'ISSUED',
+    resource: { resourceType: 'MedicationRequest', id: rxData.prescriptionId, dispenseRequest: { numberOfRepeatsAllowed: refills } } });
+  return { signed, stored };
 }
+const candidates = row => issuedPayloadCandidates(row, { patientName: decrypt(row.patientName || ''), doctorName: decrypt(row.doctorName || '') });
 
 test('the shared builder produces the bytes the controller previously signed', () => {
   const { signed } = issue();
   assert.equal(signedPrescriptionPayload(signed), JSON.stringify(signed));
+  const { signed: sparse } = issue({ patientName: undefined, dosage: undefined, instructions: '' });
+  assert.equal(signedPrescriptionPayload(sparse), JSON.stringify(sparse));
 });
 
 test('a refilled and paid prescription still verifies against its issuance payload', () => {
   const { stored } = issue();
   const later = { ...stored, refillsRemaining: 0, paymentStatus: 'PAID', status: 'COLLECTED' };
-  const payload = issuedPayloadFromRecord(later, { patientName: 'Synthetic Patient', doctorName: 'Synthetic Doctor' });
-  assert.equal(rsaVerify(payload, later.signature), true);
+  assert.equal(anyVerifies(candidates(later), later.signature), true);
   assert.equal(ISSUED_PAYMENT_STATUS, 'UNPAID');
+});
+
+test('omitted or empty names, dosage and instructions still verify after storage', () => {
+  for (const body of [
+    { patientName: undefined }, { patientName: '' }, { doctorName: undefined, patientName: '' },
+    { dosage: undefined }, { dosage: '' }, { instructions: '' }, { instructions: undefined, dosage: '' },
+  ]) {
+    const { stored } = issue(body);
+    assert.equal(anyVerifies(candidates(stored), stored.signature), true, JSON.stringify(body));
+  }
+});
+
+test('a fractional refill count verifies (the request schema accepts it)', () => {
+  const { stored } = issue({ refills: '1.5' });
+  assert.equal(anyVerifies(candidates(stored), stored.signature), true);
 });
 
 test('tampered clinical fields fail verification', () => {
   const { stored } = issue();
-  const tampered = { ...stored, dosage: '5000 mg' };
-  const payload = issuedPayloadFromRecord(tampered, { patientName: 'Synthetic Patient', doctorName: 'Synthetic Doctor' });
-  assert.equal(rsaVerify(payload, tampered.signature), false);
+  for (const change of [{ dosage: '5000 mg' }, { medication: 'oxycodone' }, { price: 1 }, { instructions: null }]) {
+    const tampered = { ...stored, ...change };
+    assert.equal(anyVerifies(candidates(tampered), tampered.signature), false, JSON.stringify(change));
+  }
 });
 
 test('the old verifier input (the FHIR resource) never matched the signature', () => {
@@ -50,8 +79,9 @@ test('the old verifier input (the FHIR resource) never matched the signature', (
   assert.equal(rsaVerify(JSON.stringify(stored.resource), stored.signature), false);
 });
 
-test('a row without the issued refill count is reported, not silently verified', () => {
+test('rows that cannot be checked are reported as such, not as tampering', () => {
   const { stored } = issue();
-  const incomplete = { ...stored, resource: {} };
-  assert.throws(() => issuedPayloadFromRecord(incomplete, { patientName: 'a', doctorName: 'b' }), /PRESCRIPTION_RECORD_INCOMPLETE/);
+  assert.throws(() => candidates({ ...stored, resource: {} }), /PRESCRIPTION_RECORD_INCOMPLETE/);
+  assert.throws(() => candidates({ ...stored, doctorName: 'ANONYMIZED_DOCTOR' }), /PRESCRIPTION_ERASED/);
+  assert.throws(() => candidates({ ...stored, patientName: 'ANONYMIZED_GDPR' }), /PRESCRIPTION_ERASED/);
 });
