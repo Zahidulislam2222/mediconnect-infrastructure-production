@@ -856,7 +856,7 @@ gcp_bigquery:
 
   - name: mediconnect_ai (dataset, US)
     tf_file: environments/prod/gcp_bigquery.tf
-    app_files: [legacy_lambdas/mediconnect-symptom-checker]
+    app_files: [backend_v2/communication-service (symptom_logs)]
     status: OK
 
   - name: mediconnect_ai_eu (dataset, EU)
@@ -872,6 +872,32 @@ gcp_bigquery:
   - name: iot_eu (dataset, EU)
     tf_file: environments/prod/gcp_bigquery.tf
     app_files: [backend_v2/patient-service]
+    status: OK
+
+# Tables (2026-12-04, owner free-only plan M4): all writes are load jobs through backend_v2/shared/analytics-sink.ts.
+# Schemas: environments/prod/bigquery-schemas/<table>.json (= ANALYTICS_TABLES, test-enforced); deletion_protection on.
+# The 3 US tables and the EU appointments columns were missing live and were created/added 2026-12-04 outside
+# Terraform; US analytics_revenue is adopted by an import block on the next owner-run apply.
+bigquery_tables:
+  - name: analytics_revenue (mediconnect_analytics, mediconnect_analytics_eu)
+    tf_file: environments/prod/gcp_bigquery.tf
+    app_files: [backend_v2/booking-service billing.controller.ts]
+    status: OK
+  - name: appointments_stream (mediconnect_analytics, mediconnect_analytics_eu)
+    tf_file: environments/prod/gcp_bigquery.tf
+    app_files: [booking-service billing.controller.ts, communication-service video.controller.ts, doctor-service doctor.controller.ts]
+    status: OK
+  - name: doctor_onboarding_logs (mediconnect_analytics, mediconnect_analytics_eu)
+    tf_file: environments/prod/gcp_bigquery.tf
+    app_files: [doctor-service doctor.controller.ts]
+    status: OK
+  - name: symptom_logs (mediconnect_ai, mediconnect_ai_eu)
+    tf_file: environments/prod/gcp_bigquery.tf
+    app_files: [communication-service symptom.controller.ts]
+    status: OK
+  - name: vitals_raw (iot, iot_eu; IOT_ANALYTICS_TABLE)
+    tf_file: environments/prod/gcp_bigquery.tf
+    app_files: [patient-service modules/iot/vitals.ts (batched per IOT_ANALYTICS_BATCH_WINDOW_MS)]
     status: OK
 
 # --------------------------------------------------------------------------

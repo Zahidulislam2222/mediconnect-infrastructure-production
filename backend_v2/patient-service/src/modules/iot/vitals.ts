@@ -3,16 +3,15 @@ import { canReadPatientClinicalData } from '../../../../shared/patient-access';
 import { mapVitalObservations } from '../../../../shared/fhir-vitals';
 import { projectVitalData, projectVitalAnalytics } from '../../../../shared/vital-data';
 import { resolveAuthRegion } from '../../../../shared/region-context';
-import { BIGQUERY_INSERT_SCOPE, BIGQUERY_INSERT_RESPONSE_KIND } from '../../../../shared/bigquery-protocol';
+import { loadAnalyticsRowBatched, contentKey } from '../../../../shared/analytics-sink';
 import { z } from 'zod';
 import { Request, Response } from "express";
 import { getRegionalClient } from '../../../../shared/aws-config';
 import { QueryCommand } from "@aws-sdk/lib-dynamodb";
-import { GoogleAuth } from "google-auth-library";
 import { writeAuditLog } from "../../../../shared/audit";
 import { safeError } from '../../../../shared/logger';
 import { createHash } from 'crypto';
-import { getVitalsSettings, getPrivacyAnalyticsSettings, requiredEnv, setting } from '../../../../shared/settings';
+import { getVitalsSettings, requiredEnv, setting } from '../../../../shared/settings';
 
 export const getVitals = async (req: Request, res: Response) => {
     res.set('Cache-Control', 'no-store');
@@ -75,33 +74,18 @@ export const getVitals = async (req: Request, res: Response) => {
     }
 };
 
-/** Confirm the configured regional streaming insert, including row-level errors.
- * Salted identifiers remain pseudonymous patient data, not anonymized information.
- * No automatic replay: streaming insert acknowledgment is not an exactly-once guarantee.
+/** Confirm the regional load job that carries this telemetry row (free; streaming inserts are billed, owner plan M4).
+ * Readings are batched per region and window (IOT_ANALYTICS_BATCH_WINDOW_MS) so the table stays inside the daily
+ * load-job quota; this call resolves when the batch job is done. Salted identifiers remain pseudonymous patient data.
+ * The event key includes a hash of the reading, so two devices reporting in the same second are distinct readings.
  */
 export const pushVitalToBigQuery = async (patientId: string, vitalData: unknown, regionValue: string) => {
     try {
         const region = resolveAuthRegion(regionValue);
         const data = projectVitalAnalytics(vitalData, patientId);
-        const config = getPrivacyAnalyticsSettings(region);
         const pseudonym = createHash('sha256').update(patientId + requiredEnv('HIPAA_SALT')).digest('hex');
-        const auth = new GoogleAuth({ scopes: [BIGQUERY_INSERT_SCOPE] });
-        const client = await auth.getClient();
-        const token = (await client.getAccessToken()).token;
-        const projectId = await auth.getProjectId();
-        if (!token || !projectId) throw new Error('IOT_ANALYTICS_AUTH_REQUIRED');
-        const endpoint = config.endpoint.replace(/\/$/, '');
-        const url = `${endpoint}/projects/${encodeURIComponent(projectId)}/datasets/${encodeURIComponent(config.iotDataset)}/tables/${encodeURIComponent(config.iotTable)}/insertAll`;
-        const response = await fetch(url, {
-            method: 'POST', redirect: 'error', signal: AbortSignal.timeout(config.timeoutMs),
-            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ skipInvalidRows: false, ignoreUnknownValues: false,
-                rows: [{ json: { data: JSON.stringify({ ...data, patientId: pseudonym, region }) } }] }),
-        });
-        if (!response.ok) throw new Error('IOT_ANALYTICS_HTTP_FAILURE');
-        const result = z.object({ kind: z.literal(BIGQUERY_INSERT_RESPONSE_KIND),
-            insertErrors: z.array(z.unknown()).optional() }).parse(await response.json());
-        if (result.insertErrors?.length) throw new Error('IOT_ANALYTICS_ROW_REJECTED');
+        const row = { ...data, patientId: pseudonym, region };
+        await loadAnalyticsRowBatched('vitals', { data: row }, region, `${pseudonym}|${data.timestamp}|${contentKey(row)}`);
     } catch {
         // Provider response bodies, tokens and raw records must not enter operational logs.
         throw new Error('IOT_ANALYTICS_WRITE_UNCONFIRMED');

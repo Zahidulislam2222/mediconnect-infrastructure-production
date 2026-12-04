@@ -6,7 +6,7 @@ import { QueryCommand, GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import Stripe from "stripe";
 import { writeAuditLog } from '../../../shared/audit';
 import { logger, safeError } from '../../../shared/logger';
-import { GoogleAuth } from "google-auth-library";
+import { loadAnalyticsRow } from '../../../shared/analytics-sink';
 import { createHash, randomUUID } from 'crypto';
 import { z } from 'zod';
 import { requiredEnv, requiredResourceName, setting, getBillingSettings } from '../../../shared/settings';
@@ -253,96 +253,53 @@ export const getDoctorAnalytics = async (req: Request, res: Response) => {
     }
 };
 
-// 🟢 GDPR FIX: Push revenue data to regional BigQuery
+/** A finite number for a FLOAT column, or undefined (the column is nullable) when the source value is not numeric. */
+const analyticsNumber = (value: unknown): number | undefined => {
+    const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+    return typeof parsed === 'number' && Number.isFinite(parsed) ? parsed : undefined;
+};
+
+// GDPR: revenue analytics go to the caller's regional dataset through a free load job (owner plan M4).
 export const pushRevenueToBigQuery = async (txData: any, region: string) => {
     try {
-        const auth = new GoogleAuth({
-            scopes:['https://www.googleapis.com/auth/cloud-platform']
-        });
-        
-        const client = await auth.getClient();
-        const accessToken = (await client.getAccessToken()).token;
-        const projectId = await auth.getProjectId();
-
-        const dataset = region.toUpperCase() === 'EU' ? "mediconnect_analytics_eu" : "mediconnect_analytics";
-        
-        const url = `https://bigquery.googleapis.com/bigquery/v2/projects/${projectId}/datasets/${dataset}/tables/analytics_revenue/insertAll`;
         const status = txData.status || "PAID";
-        // Same ledger event → same insertId, so BigQuery's best-effort deduplication drops a repeated insert.
-        // Bill, status and amount identify the event; type is left out because producers of the same event
-        // (booking capture and the payment webhook) do not all send it.
-        const insertId = createHash('sha256').update(JSON.stringify(['revenue', txData.billId, status, txData.amount ?? null])).digest('hex');
-
-        const response = await fetch(url, {
-            method: "POST",
-            headers: { 
-                "Authorization": `Bearer ${accessToken}`,
-                "Content-Type": "application/json" 
-            }, 
-            body: JSON.stringify({
-                kind: "bigquery#tableDataInsertAllRequest",
-                rows:[{
-                    insertId,
-                    json: {
-                        transaction_id: txData.billId,
-                        patient_id: txData.patientId ? createHash('sha256').update(txData.patientId + HIPAA_SALT).digest('hex') : 'UNKNOWN',
-                        doctor_id: txData.doctorId,
-                        amount: txData.amount,
-                        currency: "USD",
-                        status,
-                        timestamp: new Date().toISOString()
-                    }
-                }]
-            })
-        });
-        if (!response.ok) {
-            logger.error("[BILLING] BigQuery rejected revenue insert", { statusCode: response.status });
-        } else {
-            logger.info("[BILLING] BigQuery revenue stream insert succeeded");
-        }
+        const amount = analyticsNumber(txData.amount);
+        // Bill, status, amount and ledger type identify the event. The booking capture (type BOOKING_FEE) and the
+        // payment webhook (no type) report the same payment, so both count as PAYMENT; disputes, their resolution and
+        // refunds keep their own type, so a dispute won (status PAID again) is not mistaken for the original payment.
+        const ledgerType = !txData.type || txData.type === 'BOOKING_FEE' ? 'PAYMENT' : String(txData.type);
+        const eventKey = JSON.stringify(['revenue', txData.billId, status, amount ?? null, ledgerType]);
+        const result = await loadAnalyticsRow('analytics_revenue', {
+            transaction_id: txData.billId,
+            patient_id: txData.patientId ? createHash('sha256').update(txData.patientId + HIPAA_SALT).digest('hex') : 'UNKNOWN',
+            doctor_id: txData.doctorId,
+            amount,
+            currency: getBillingSettings().currency.toUpperCase(),
+            status,
+            timestamp: new Date().toISOString(),
+        }, region, { eventKey });
+        logger.info("[BILLING] BigQuery revenue load", result);
     } catch (e: any) {
-        logger.error("[BILLING] BigQuery revenue sync failed", { error: e.message });
+        logger.error("[BILLING] BigQuery revenue load failed", { error: e.message });
     }
 };
 
 export const pushAppointmentToBigQuery = async (aptData: any, region: string) => {
     try {
-        const auth = new GoogleAuth({ scopes:['https://www.googleapis.com/auth/cloud-platform'] });
-        const client = await auth.getClient();
-        const accessToken = (await client.getAccessToken()).token;
-        const projectId = await auth.getProjectId();
-
-        const dataset = region.toUpperCase() === 'EU' ? "mediconnect_analytics_eu" : "mediconnect_analytics";
-        const url = `https://bigquery.googleapis.com/bigquery/v2/projects/${projectId}/datasets/${dataset}/tables/appointments_stream/insertAll`;
-
-        const safePatientId = aptData.patientId === "ANONYMIZED_GDPR" 
-            ? "ANONYMIZED_GDPR" 
+        const safePatientId = aptData.patientId === "ANONYMIZED_GDPR"
+            ? "ANONYMIZED_GDPR"
             : createHash('sha256').update(aptData.patientId + HIPAA_SALT).digest('hex');
-
-        const response = await fetch(url, {
-            method: "POST",
-            headers: { "Authorization": `Bearer ${accessToken}`, "Content-Type": "application/json" }, 
-            body: JSON.stringify({
-                kind: "bigquery#tableDataInsertAllRequest",
-                rows:[{
-                    json: {
-                        appointment_id: aptData.appointmentId,
-                        doctor_id: aptData.doctorId,
-                        patient_id: safePatientId,
-                        timestamp: new Date().toISOString(),
-                        specialization: aptData.specialization || "General", 
-                        status: aptData.status || "CONFIRMED",             
-                        notes: aptData.reason || "N/A",                  
-                        cost: aptData.amountPaid || 50.0 
-                    }
-                }]
-            })
-        });
-
-        if (!response.ok) {
-            logger.error("[BILLING] BigQuery rejected appointment insert", { statusCode: response.status });
-        } else {
-            logger.info("[BILLING] BigQuery appointment stream insert succeeded");
-        }
-    } catch (e: any) { logger.error("[BILLING] BigQuery appointment stream failed", { error: e.message }); }
+        const status = aptData.status || "CONFIRMED";
+        const result = await loadAnalyticsRow('appointments_stream', {
+            appointment_id: aptData.appointmentId,
+            doctor_id: aptData.doctorId,
+            patient_id: safePatientId,
+            timestamp: new Date().toISOString(),
+            specialization: aptData.specialization || "General",
+            status,
+            notes: aptData.reason || "N/A",
+            cost: analyticsNumber(aptData.amountPaid),
+        }, region, { eventKey: randomUUID() }); // status changes may repeat; no natural event id, so no dedupe (as before)
+        logger.info("[BILLING] BigQuery appointment load", result);
+    } catch (e: any) { logger.error("[BILLING] BigQuery appointment load failed", { error: e.message }); }
 };

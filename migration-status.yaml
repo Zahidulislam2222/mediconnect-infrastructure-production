@@ -6,7 +6,7 @@
 # Run `bash verify_migration.sh` to verify claims in this file.
 # ============================================================================
 
-last_updated: "2026-10-12"
+last_updated: "2026-12-04"
 last_verified_by: "Four backend revisions active:258 provider hashes/24candidate+8active HTTP PASS; two confirmation hooks exact ZIP/configuration and6no-op/denial PASS; full phase exits remain open"
 
 operations_continuation_20260928:
@@ -295,7 +295,7 @@ phase_2:
       - id: 6
         description: "BigQuery AI datasets empty"
         severity: "LOW"
-        status: "RESOLVED — Phase 0 was wrong, datasets have symptom_logs tables"
+        status: "RESOLVED 2026-12-04 — live read found US mediconnect_ai and mediconnect_analytics with NO tables (EU had them); 4 US tables created and 2 EU appointments_stream columns added to match bigquery-schemas/*.json (memory evidence bq-tables-apply.json)"
   azure:
     status: "BLOCKED_AUTH"
     findings_resolved: 0
@@ -640,3 +640,16 @@ phase4_cognito_confirmation_20261012:
   infrastructure_changes: false
   deployment_performed: true
   broader_privacy_complete: false
+
+free_only_changes_20261204:
+  owner_constraint: "No money except AI (2026-12-04); decisions D1-D5 and permissions P1-P5 recorded privately"
+  kms_replacement_m1:
+    branch: "fix/free-crypto-20261204 fecede9 (pushed, not deployed)"
+    live_done: "SSM key parameters both regions; S3 SSE-S3 defaults and 10 objects re-encrypted; IAM Deny on 11 roles (simulator-verified)"
+    terraform: "kms.tf removed; removed blocks forget the 4 KMS keys without destroying; plan 0 to destroy"
+    pending: "deploy the 4 PHI services together; live encrypt/sign flow; then schedule KMS deletion (30-day window, owner notice)"
+  bigquery_load_jobs_m4:
+    branch: "fix/free-bigquery-20261204 (stacked on fecede9)"
+    live_done: "4 US tables created, 2 EU columns added; all 10 tables match bigquery-schemas; live load smoke US/EU PASS"
+    terraform: "schemas from bigquery-schemas/*.json, deletion_protection true, import block for US analytics_revenue (owner-run apply)"
+    pending: "deploy; real flows produce rows; scripts/ops/bigquery_failed_loads.mjs shows no failed loads"

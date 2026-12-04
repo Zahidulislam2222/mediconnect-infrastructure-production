@@ -8,8 +8,8 @@ import { v4 as uuidv4 } from "uuid";
 import { writeAuditLog } from "../../../shared/audit";
 import { safeLog, safeError } from "../../../shared/logger";
 import { publishEvent, EventType } from '../../../shared/event-bus';
-import { GoogleAuth } from "google-auth-library";
-import { createHash } from "crypto";
+import { loadAnalyticsRow } from '../../../shared/analytics-sink';
+import { createHash, randomUUID } from "crypto";
 import { requiredEnv, setting } from '../../../shared/settings';
 
 const catchAsync = (fn: any) => (req: Request, res: Response, next: NextFunction) => {
@@ -123,38 +123,20 @@ export const createOrJoinSession = catchAsync(async (req: Request, res: Response
     }
 });
 
-// BigQuery: push appointment COMPLETED status when video session ends
+// BigQuery: record appointment COMPLETED when the video session ends (free load job, owner plan M4).
 async function pushAppointmentCompletedToBigQuery(aptData: { appointmentId: string; doctorId: string; patientId: string; specialization?: string }, region: string) {
     try {
-        const auth = new GoogleAuth({ scopes: ['https://www.googleapis.com/auth/cloud-platform'] });
-        const client = await auth.getClient();
-        const accessToken = (await client.getAccessToken()).token;
-        const projectId = await auth.getProjectId();
-
-        const dataset = region.toUpperCase() === 'EU' ? 'mediconnect_analytics_eu' : 'mediconnect_analytics';
-        const url = `https://bigquery.googleapis.com/bigquery/v2/projects/${projectId}/datasets/${dataset}/tables/appointments_stream/insertAll`;
-
         const safePatientId = createHash('sha256').update(aptData.patientId + requiredEnv('HIPAA_SALT')).digest('hex');
-
-        await fetch(url, {
-            method: 'POST',
-            headers: { 'Authorization': `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                kind: 'bigquery#tableDataInsertAllRequest',
-                rows: [{
-                    json: {
-                        appointment_id: aptData.appointmentId,
-                        doctor_id: aptData.doctorId,
-                        patient_id: safePatientId,
-                        timestamp: new Date().toISOString(),
-                        specialization: aptData.specialization || 'General',
-                        status: 'COMPLETED',
-                        notes: 'Video consultation completed',
-                        cost: 0
-                    }
-                }]
-            })
-        });
+        await loadAnalyticsRow('appointments_stream', {
+            appointment_id: aptData.appointmentId,
+            doctor_id: aptData.doctorId,
+            patient_id: safePatientId,
+            timestamp: new Date().toISOString(),
+            specialization: aptData.specialization || 'General',
+            status: 'COMPLETED',
+            notes: 'Video consultation completed',
+            cost: 0
+        }, region, { eventKey: randomUUID() });
     } catch (e: any) {
         safeError('[VIDEO] BigQuery appointment COMPLETED sync failed', { error: e.message });
     }

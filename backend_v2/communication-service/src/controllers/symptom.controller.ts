@@ -9,8 +9,8 @@ import { writeAuditLog } from "../../../shared/audit";
 import { safeLog, safeError } from "../../../shared/logger";
 import { jsPDF } from "jspdf";
 import { v4 as uuidv4 } from "uuid";
-import { GoogleAuth } from "google-auth-library";
-import { createHash } from "crypto";
+import { loadAnalyticsRow } from '../../../shared/analytics-sink';
+import { createHash, randomUUID } from "crypto";
 import { requiredEnv } from '../../../shared/settings';
 import { AIUnavailableError, parseClinicalAssessment } from '../utils/clinical-assessment';
 
@@ -143,37 +143,15 @@ export const checkSymptoms = async (req: Request, res: Response) => {
 
 async function pushToBigQuery(userId: string, symptoms: string[], analysis: any, provider: string, region: string) {
     try {
-        const auth = new GoogleAuth({
-            scopes:['https://www.googleapis.com/auth/cloud-platform']
-        });
-
-        const client = await auth.getClient();
-        const accessToken = (await client.getAccessToken()).token;
-        const projectId = await auth.getProjectId();
-
-        const datasetName = region.toUpperCase() === 'EU' ? 'mediconnect_ai_eu' : 'mediconnect_ai';
-        const url = `https://bigquery.googleapis.com/bigquery/v2/projects/${projectId}/datasets/${datasetName}/tables/symptom_logs/insertAll`;
-
-        await fetch(url, {
-            method: "POST",
-            headers: {
-                "Authorization": `Bearer ${accessToken}`,
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify({
-                kind: "bigquery#tableDataInsertAllRequest",
-                rows:[{
-                    json: {
-                        user_id: createHash('sha256').update(userId + requiredEnv('HIPAA_SALT')).digest('hex'),
-                        timestamp: new Date().toISOString(),
-                        symptoms: symptoms.join(", "),
-                        risk_level: analysis.risk,
-                        provider: provider,
-                        region: region 
-                    }
-                }]
-            })
-        });
+        // One free load job per assessment (owner plan M4); nothing retries this call, so each gets its own key.
+        await loadAnalyticsRow('symptom_logs', {
+            user_id: createHash('sha256').update(userId + requiredEnv('HIPAA_SALT')).digest('hex'),
+            timestamp: new Date().toISOString(),
+            symptoms: symptoms.join(", "),
+            risk_level: typeof analysis?.risk === 'string' ? analysis.risk : undefined,
+            provider: provider,
+            region: region
+        }, region, { eventKey: randomUUID() });
     } catch (err: any) {
         safeError("[SYMPTOM] BigQuery sync failed", { error: err.message });
     }

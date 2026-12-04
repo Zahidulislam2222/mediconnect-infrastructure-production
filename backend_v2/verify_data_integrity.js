@@ -60,6 +60,15 @@ function grepFile(filePath, pattern) {
     return matches;
 }
 
+// Write-path checks look at service code only: test scripts build synthetic requests and assert on them.
+function sourceFiles(files) {
+    return files.filter(f => !/[\\/](scripts|__tests__)[\\/]/.test(f));
+}
+
+function isCommentLine(text) {
+    return text.startsWith('//') || text.startsWith('*') || text.startsWith('/*');
+}
+
 function grepAll(files, pattern) {
     return files.flatMap(f => grepFile(f, pattern));
 }
@@ -207,8 +216,17 @@ function discoverBigQueryWriters(files) {
         }
     }
 
-    // Also find inline BigQuery insertAll calls (not via push functions)
-    const inlineBQ = grepAll(files, 'bigquery.*insertAll|tableDataInsertAllRequest');
+    // Streaming inserts are billed per byte; analytics must use free load jobs (owner plan M4, 2026-12-04).
+    const streaming = grepAll(sourceFiles(files), 'insertAll|tableDataInsertAllRequest|\\.table\\([^)]*\\)\\.insert\\(')
+        .filter(m => !isCommentLine(m.text));
+    if (streaming.length > 0) {
+        streaming.forEach(m => fail('BigQuery free writes', `streaming insert at ${relativePath(m.file)}:${m.line} (use loadAnalyticsRow)`));
+    } else {
+        pass('BigQuery free writes', 'no streaming inserts; analytics use load jobs');
+    }
+
+    // Also find inline BigQuery writes (not via push functions)
+    const inlineBQ = grepAll(files, 'loadAnalyticsRows?\\(');
     const nonFunctionBQ = inlineBQ.filter(m =>
         !pushFunctions.some(fn => m.text.includes(fn))
     );
@@ -489,7 +507,8 @@ function checkBigQueryHashing(files) {
     console.log('\n━━━ CHECK 6: BigQuery PatientId Hashing Consistency ━━━');
 
     // Find all BigQuery write sites and check if patientId is hashed nearby
-    const bqWrites = grepAll(files, 'tableDataInsertAllRequest|insertAll|bigquery.*rows');
+    const bqWrites = grepAll(sourceFiles(files), 'tableDataInsertAllRequest|insertAll|bigquery.*rows|loadAnalyticsRows?\\(')
+        .filter(m => !isCommentLine(m.text));
     const pushFunctions = grepAll(files, 'push(Revenue|Appointment|Vital|To)BigQuery|logDoctorOnboarding');
 
     // For each BQ write location, check if createHash/sha256/HIPAA_SALT appears in the function

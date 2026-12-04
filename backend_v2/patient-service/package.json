@@ -24,7 +24,6 @@
         "@aws-sdk/lib-dynamodb": "^3.0.0",
         "@aws-sdk/s3-request-presigner": "^3.0.0",
         "@aws-sdk/util-dynamodb": "^3.0.0",
-        "@google-cloud/bigquery": "^8.1.1",
         "@smithy/node-http-handler": "^4.4.10",
         "aws-jwt-verify": "^5.1.1",
         "aws-xray-sdk-core": "^3.12.0",

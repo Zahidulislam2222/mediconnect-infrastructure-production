@@ -14,9 +14,10 @@ import { encryptToken, decryptToken, encryptPHI, decryptPHI } from '../../../sha
 import { writeAuditLog } from '../../../shared/audit';
 import jwt from 'jsonwebtoken';
 import { GoogleAuth } from "google-auth-library";
+import { loadAnalyticsRow, loadAnalyticsRows, AnalyticsRow } from '../../../shared/analytics-sink';
 import { SendEmailCommand } from "@aws-sdk/client-ses";
 import { AdminDeleteUserCommand } from "@aws-sdk/client-cognito-identity-provider";
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { safeLog, safeError } from '../../../shared/logger';
 import { publishEvent, EventType } from '../../../shared/event-bus';
 import { TABLE_NAMES, requiredEnv, setting } from '../../../shared/settings';
@@ -799,19 +800,8 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
 
         const doctorAppointments = apptQuery.Items || [];
 
-        // Hoist GoogleAuth outside loop to avoid repeated handshakes
-        let bqAccessToken: string | null = null;
-        let bqProjectId: string | null = null;
-        try {
-            const auth = new GoogleAuth({ scopes: ['https://www.googleapis.com/auth/cloud-platform'] });
-            const client = await auth.getClient();
-            bqAccessToken = (await client.getAccessToken()).token || null;
-            bqProjectId = await auth.getProjectId();
-        } catch (authErr) {
-            safeError("BigQuery auth failed during doctor deletion — appointments will still be anonymized", authErr);
-        }
-
-        const dataset = region.toUpperCase() === 'EU' ? "mediconnect_analytics_eu" : "mediconnect_analytics";
+        // Anonymization events, loaded to BigQuery as one free load job after the sweep (owner plan M4).
+        const anonymizationRows: AnalyticsRow[] = [];
 
         for (const apt of doctorAppointments) {
             // Anonymize the FHIR resource participant name
@@ -837,29 +827,23 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
                 }
             }));
 
-            // Stream anonymization event to BigQuery
-            if (bqAccessToken && bqProjectId) {
-                try {
-                    await fetch(`https://bigquery.googleapis.com/bigquery/v2/projects/${bqProjectId}/datasets/${dataset}/tables/appointments_stream/insertAll`, {
-                        method: "POST",
-                        headers: { "Authorization": `Bearer ${bqAccessToken}`, "Content-Type": "application/json" },
-                        body: JSON.stringify({
-                            kind: "bigquery#tableDataInsertAllRequest",
-                            rows: [{ json: {
-                                appointment_id: apt.appointmentId,
-                                doctor_id: "ANONYMIZED_PRACTITIONER",
-                                patient_id: apt.patientId === "ANONYMIZED_GDPR"
-                                    ? "ANONYMIZED_GDPR"
-                                    : createHash('sha256').update(apt.patientId + requiredEnv('HIPAA_SALT')).digest('hex'),
-                                status: "DOCTOR_DELETED",
-                                timestamp: new Date().toISOString()
-                            }}]
-                        })
-                    });
-                } catch (bqErr) { safeError("BQ appointment anonymization failed", bqErr); }
-            }
+            anonymizationRows.push({
+                appointment_id: apt.appointmentId,
+                doctor_id: "ANONYMIZED_PRACTITIONER",
+                patient_id: apt.patientId === "ANONYMIZED_GDPR"
+                    ? "ANONYMIZED_GDPR"
+                    : createHash('sha256').update(apt.patientId + requiredEnv('HIPAA_SALT')).digest('hex'),
+                status: "DOCTOR_DELETED",
+                timestamp: new Date().toISOString()
+            });
         }
         safeLog(`[GDPR] Scrubbed Doctor Identity from ${doctorAppointments.length} appointment records.`);
+        if (anonymizationRows.length > 0) {
+            try {
+                await loadAnalyticsRows('appointments_stream', anonymizationRows, region,
+                    { eventKey: JSON.stringify(['doctor-deleted', id]) });
+            } catch (bqErr: any) { safeError("BQ appointment anonymization failed", { error: bqErr.message }); }
+        }
     } catch (sweepErr) {
         safeError("Doctor Appointment Sweep Failed", sweepErr);
     }
@@ -1310,44 +1294,15 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
 
 const logDoctorOnboarding = async (doctorId: string, eventType: string, status: string, region: string) => {
     try {
-        // 🟢 PROFESSIONAL FIX: Keyless WIF Authentication
-        const auth = new GoogleAuth({
-            scopes:['https://www.googleapis.com/auth/cloud-platform']
-        });
-
-        const client = await auth.getClient();
-        const accessToken = (await client.getAccessToken()).token;
-        const projectId = await auth.getProjectId();
-
-        const dataset = region.toUpperCase() === 'EU' ? "mediconnect_analytics_eu" : "mediconnect_analytics";
-        const url = `https://bigquery.googleapis.com/bigquery/v2/projects/${projectId}/datasets/${dataset}/tables/doctor_onboarding_logs/insertAll`;
-
-        const response = await fetch(url, {
-            method: "POST",
-            headers: {
-                "Authorization": `Bearer ${accessToken}`,
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify({
-                kind: "bigquery#tableDataInsertAllRequest",
-                rows:[{
-                    json: {
-                        doctor_id: doctorId,
-                        event_type: eventType,
-                        status: status,
-                        timestamp: new Date().toISOString()
-                    }
-                }]
-            })
-        });
-        if (!response.ok) {
-            const errText = await response.text();
-            safeError(`BQ REJECTED ONBOARDING LOG [${response.status}]:`, errText);
-        } else {
-            safeLog(`BQ APPOINTMENT STREAM SUCCESS`);
-        }
+        // Free load job (owner plan M4). Steps can legitimately repeat (re-verification), so each call is its own event.
+        await loadAnalyticsRow('doctor_onboarding_logs', {
+            doctor_id: doctorId,
+            event_type: eventType,
+            status: status,
+            timestamp: new Date().toISOString()
+        }, region, { eventKey: randomUUID() });
     } catch (e: any) {
-        safeError("BigQuery Onboarding Log Failed", e.message);
+        safeError("BigQuery Onboarding Log Failed", { error: e.message });
     }
 };
 

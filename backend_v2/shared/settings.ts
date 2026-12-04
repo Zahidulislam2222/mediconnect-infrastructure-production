@@ -200,13 +200,33 @@ export function getPrivacySettings() {
     });
 }
 
-export function getPrivacyAnalyticsSettings(region: 'US' | 'EU') {
-    const identifier = z.string().regex(/^[A-Za-z0-9_]+$/);
+const bigQueryIdentifier = z.string().regex(/^[A-Za-z0-9_]+$/);
+const analyticsEndpoint = z.string().url().refine(value => {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash;
+}, 'Analytics endpoint must use HTTPS without credentials, query or fragment');
+
+/** Settings for analytics load jobs (shared/analytics-sink.ts). Only the dataset of the table being written is required,
+ * so a service that never writes IoT rows needs no IoT settings (fresh review, 2026-12-04). */
+export function getAnalyticsSinkSettings(region: 'US' | 'EU', kind: 'analytics' | 'ai' | 'iot') {
+    const dataset = { analytics: `PRIVACY_BQ_ANALYTICS_${region}`, ai: `PRIVACY_BQ_AI_${region}`, iot: `PRIVACY_BQ_IOT_${region}` }[kind];
     return z.object({
-        endpoint: z.string().url().refine(value => {
-            const url = new URL(value);
-            return url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash;
-        }, 'Analytics endpoint must use HTTPS without credentials, query or fragment'), location: z.string().min(1),
+        endpoint: analyticsEndpoint, location: z.string().min(1), datasetId: bigQueryIdentifier,
+        iotTable: bigQueryIdentifier.optional(), batchWindowMs: z.coerce.number().int().min(1000).optional(),
+        maxPolls: z.coerce.number().int().positive(), pollDelayMs: z.coerce.number().int().nonnegative(),
+        timeoutMs: z.coerce.number().int().positive(),
+    }).parse({
+        endpoint: setting('PRIVACY_BQ_ENDPOINT'), location: setting(`PRIVACY_BQ_LOCATION_${region}`), datasetId: setting(dataset),
+        iotTable: kind === 'iot' ? setting('IOT_ANALYTICS_TABLE') : undefined,
+        batchWindowMs: kind === 'iot' ? setting('IOT_ANALYTICS_BATCH_WINDOW_MS') : undefined,
+        maxPolls: setting('PRIVACY_BQ_MAX_POLLS'), pollDelayMs: setting('PRIVACY_BQ_POLL_DELAY_MS'), timeoutMs: setting('PRIVACY_BQ_TIMEOUT_MS'),
+    });
+}
+
+export function getPrivacyAnalyticsSettings(region: 'US' | 'EU') {
+    const identifier = bigQueryIdentifier;
+    return z.object({
+        endpoint: analyticsEndpoint, location: z.string().min(1),
         analyticsDataset: identifier, aiDataset: identifier, iotDataset: identifier, iotTable: identifier,
         maxPolls: z.coerce.number().int().positive(), pollDelayMs: z.coerce.number().int().nonnegative(),
         timeoutMs: z.coerce.number().int().positive(),

@@ -1,6 +1,6 @@
-// T3-2 (memory/phase0-20261204): every revenue analytics row carries a deterministic insertId so a repeated insert
-// of the same ledger event is dropped by BigQuery's best-effort deduplication instead of inflating revenue.
-// Local doubles only; no Google or BigQuery requests.
+// T3-2 (memory/phase0-20261204), updated for M4 (memory/bigquery-load-20261204): every revenue analytics event is one
+// BigQuery load job whose job id is derived from the ledger event, so a repeated event is refused by BigQuery as an
+// existing job instead of inflating revenue. Local doubles only; no Google or BigQuery requests.
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -15,36 +15,61 @@ const { GoogleAuth } = require('google-auth-library');
 const billing = require('./dist/booking-service/src/controllers/billing.controller.js');
 
 async function capture(events) {
-  const bodies = [];
+  const jobs = [];
   mock.method(GoogleAuth.prototype, 'getClient', async () => ({ getAccessToken: async () => ({ token: 'test-token' }) }));
   mock.method(GoogleAuth.prototype, 'getProjectId', async () => 'test-project');
-  mock.method(globalThis, 'fetch', async (_url, options) => { bodies.push(JSON.parse(options.body)); return new Response('{}'); });
+  mock.method(globalThis, 'fetch', async (_url, options) => {
+    const parts = options.body.split('--mediconnect_analytics_load');
+    const job = JSON.parse(parts[1].split('\r\n\r\n')[1]);
+    const row = JSON.parse(parts[2].split('\r\n\r\n')[1]);
+    jobs.push({ jobId: job.jobReference.jobId, table: job.configuration.load.destinationTable, row });
+    return new Response('{"status":{"state":"PENDING"}}');
+  });
   try { for (const event of events) await billing.pushRevenueToBigQuery(event, 'EU'); }
   finally { mock.restoreAll(); }
-  return bodies.map(body => body.rows[0]);
+  return jobs;
 }
 
 const paid = { billId: 'test-bill', patientId: 'test-patient', doctorId: 'test-doctor', amount: 50, status: 'PAID' };
 
-test('a repeated revenue event reuses one insertId so BigQuery can drop the duplicate', async () => {
-  const rows = await capture([paid, { ...paid }]);
-  assert.equal(rows.length, 2);
-  assert.match(rows[0].insertId, /^[0-9a-f]{64}$/);
-  assert.equal(rows[0].insertId, rows[1].insertId);
+test('a repeated revenue event reuses one load-job id so BigQuery refuses the duplicate', async () => {
+  const jobs = await capture([paid, { ...paid }]);
+  assert.equal(jobs.length, 2);
+  assert.match(jobs[0].jobId, /^mc_load_analytics_revenue_[0-9a-f]{40}$/);
+  assert.equal(jobs[0].jobId, jobs[1].jobId);
+  assert.equal(jobs[0].table.datasetId, 'mediconnect_analytics_eu');
+  assert.equal(jobs[0].row.amount, 50);
+  assert.match(jobs[0].row.patient_id, /^[0-9a-f]{64}$/);
 });
 
-test('distinct ledger events on the same bill keep distinct insertIds', async () => {
-  const rows = await capture([paid, { ...paid, status: 'REFUNDED', amount: 50 }, { ...paid, status: 'DISPUTED', type: 'DISPUTE' }]);
-  assert.equal(new Set(rows.map(row => row.insertId)).size, 3);
+test('distinct ledger events on the same bill keep distinct job ids', async () => {
+  const jobs = await capture([paid, { ...paid, status: 'REFUNDED', amount: 50 }, { ...paid, status: 'DISPUTED', type: 'DISPUTE' }]);
+  assert.equal(new Set(jobs.map(job => job.jobId)).size, 3);
 });
 
-test('the booking push and the payment webhook push of one payment share an insertId', async () => {
+test('the booking push and the payment webhook push of one payment share a job id', async () => {
   // Booking sends type BOOKING_FEE and status PAID; the webhook sends neither and relies on the PAID default.
   const [booking, webhook] = await capture([{ ...paid, type: 'BOOKING_FEE' }, { billId: 'test-bill', patientId: 'test-patient', doctorId: 'test-doctor', amount: 50 }]);
-  assert.equal(booking.insertId, webhook.insertId);
+  assert.equal(booking.jobId, webhook.jobId);
 });
 
 test('partial refunds with different cumulative amounts stay distinct', async () => {
-  const rows = await capture([{ ...paid, status: 'REFUNDED', amount: 20 }, { ...paid, status: 'REFUNDED', amount: 50 }]);
-  assert.notEqual(rows[0].insertId, rows[1].insertId);
+  const jobs = await capture([{ ...paid, status: 'REFUNDED', amount: 20 }, { ...paid, status: 'REFUNDED', amount: 50 }]);
+  assert.notEqual(jobs[0].jobId, jobs[1].jobId);
+});
+
+test('a numeric string amount is stored as a number; a non-numeric amount is left empty, not rejected', async () => {
+  const jobs = await capture([{ ...paid, amount: '12.5' }, { ...paid, status: 'VOID', amount: 'n/a' }]);
+  assert.equal(jobs[0].row.amount, 12.5);
+  assert.equal('amount' in jobs[1].row, false);
+});
+
+test('a dispute won (status PAID again) is a new event, not the original payment', async () => {
+  const jobs = await capture([paid, { ...paid, status: 'PAID', type: 'DISPUTE_RESOLVED' }]);
+  assert.notEqual(jobs[0].jobId, jobs[1].jobId);
+});
+
+test('the amount in the key is the normalised one, so "25" and 25 are the same event', async () => {
+  const jobs = await capture([{ ...paid, amount: '25' }, { ...paid, amount: 25 }]);
+  assert.equal(jobs[0].jobId, jobs[1].jobId);
 });
