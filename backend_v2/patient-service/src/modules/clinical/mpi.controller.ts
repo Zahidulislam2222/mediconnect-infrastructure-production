@@ -11,11 +11,12 @@ import { v4 as uuidv4 } from 'uuid';
 import { PutCommand, ScanCommand, GetCommand, UpdateCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
 import { getRegionalClient } from '../../../../shared/aws-config';
 import { writeAuditLog } from '../../../../shared/audit';
-import { setting } from '../../../../shared/settings';
+import { optionalSetting, setting } from '../../../../shared/settings';
 
 const TABLE_PATIENTS = setting("DYNAMO_TABLE");
 const TABLE_MPI = setting("TABLE_MPI");
-const SOUNDEX_GSI = setting("MPI_SOUNDEX_GSI"); // Set to GSI name when available (e.g., 'soundexLastName-index')
+// Optional: the GSI name once the index exists (e.g. 'soundexLastName-index'); unset means the full-scan path below.
+const SOUNDEX_GSI = optionalSetting("MPI_SOUNDEX_GSI");
 
 const extractRegion = (req: Request): string => requestJurisdiction(req);
 

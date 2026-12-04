@@ -653,3 +653,12 @@ free_only_changes_20261204:
     live_done: "4 US tables created, 2 EU columns added; all 10 tables match bigquery-schemas; live load smoke US/EU PASS"
     terraform: "schemas from bigquery-schemas/*.json, deletion_protection true, import block for US analytics_revenue (owner-run apply)"
     pending: "deploy; real flows produce rows; scripts/ops/bigquery_failed_loads.mjs shows no failed loads"
+  image_registry_m3:
+    branch: "fix/release-free-20261204 (stacked on the M4 branch)"
+    live_done: "mediconnect-repo-eu created in europe-west3 2026-12-04 with the same cleanup policies; keep rule keep-phase3-release-20261012 reconciled from live into config/artifact-retention.json"
+    reason: "EU Cloud Run pulls from the same location free; us-central1 -> europe-west3 transfer is billed (Artifact Registry pricing)"
+    drift: "both repositories are live but outside Terraform state while gcp_billing_enabled=false (pre-existing for mediconnect-repo)"
+    pending: "delete registry images no serving revision needs after the release is verified (storage back under the 0.5 GiB free allowance)"
+  startup_configuration:
+    fixed: "MPI_SOUNDEX_GSI optional again (optionalSetting); communication model settings load on first use so unset paid model ids fail closed per call"
+    gate: "scripts/startup_optional_config_test.mjs; exact-config image start with a local SSM stand-in before every Cloud Run stage"

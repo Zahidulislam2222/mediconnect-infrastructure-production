@@ -39,6 +39,8 @@ env:
   AZURE_ACR: "zahidmediconnectacr.azurecr.io"
   AWS_ECR: "950110266426.dkr.ecr.eu-central-1.amazonaws.com"
   GCP_GAR: "us-central1-docker.pkg.dev/mediconnect-analytics/mediconnect-repo"
+  # EU Cloud Run pulls from the EU repository: same-location transfer is free, us-central1 -> europe-west3 is billed.
+  GCP_GAR_EU: "europe-west3-docker.pkg.dev/mediconnect-analytics/mediconnect-repo-eu"
   AKS_CLUSTER: "mediconnect-aks-us"
   AKS_RESOURCE_GROUP: "mediconnect-rg"
   EKS_CLUSTER: "mediconnect-eks-eu"
@@ -166,7 +168,7 @@ jobs:
       - if: vars.DEPLOY_GCP == 'true'
         uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
       - if: vars.DEPLOY_GCP == 'true'
-        run: gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
+        run: gcloud auth configure-docker us-central1-docker.pkg.dev,europe-west3-docker.pkg.dev --quiet
 
       - name: "Build and push container image"
         run: |
@@ -182,6 +184,8 @@ jobs:
           if [ "${{ vars.DEPLOY_GCP }}" == "true" ]; then
             docker tag local-img ${{ env.GCP_GAR }}/${{ matrix.service }}:$TAG
             docker push ${{ env.GCP_GAR }}/${{ matrix.service }}:$TAG
+            docker tag local-img ${{ env.GCP_GAR_EU }}/${{ matrix.service }}:$TAG
+            docker push ${{ env.GCP_GAR_EU }}/${{ matrix.service }}:$TAG
           fi
 
           # Azure ACR (when AKS enabled)
@@ -899,7 +903,7 @@ jobs:
             BOOKING_ENV=",TABLE_PATIENTS=${TABLE_PATIENTS},TABLE_TRANSACTIONS=${TABLE_TRANSACTIONS},CANCELLATION_CLAIM_TTL_SECONDS=${CANCELLATION_CLAIM_TTL_SECONDS},CANCELLATION_REFUND_MAX_PAGES=${CANCELLATION_REFUND_MAX_PAGES},TABLE_PRESCRIPTIONS=${TABLE_PRESCRIPTIONS},TABLE_GRAPH=${TABLE_GRAPH}"
           fi
           gcloud run deploy ${{ matrix.service }}-eu-backup \
-            --image ${{ env.GCP_GAR }}/${{ matrix.service }}:${{ github.sha }} \
+            --image ${{ env.GCP_GAR_EU }}/${{ matrix.service }}:${{ github.sha }} \
             --region europe-west3 \
             --service-account="${{ secrets.GCP_SERVICE_ACCOUNT_EMAIL }}" \
             --port ${{ matrix.port }} \

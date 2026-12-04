@@ -90,11 +90,18 @@ function loadTaskConfig(): TaskModelConfig {
 
 export class ModelRouter {
     private circuitBreaker: AICircuitBreaker;
-    private config: TaskModelConfig;
+    private config: TaskModelConfig | null = null;
 
     constructor() {
         this.circuitBreaker = new AICircuitBreaker();
-        this.config = loadTaskConfig();
+    }
+
+    /** Model settings load on first use: with no model configured the service still starts and every AI call fails
+     * closed through the callers' existing fallbacks, instead of the whole service failing at startup (no paid model
+     * is configured under the owner's free-only rule, release 20261204-free-01). */
+    private taskConfig(): TaskModelConfig {
+        if (!this.config) this.config = loadTaskConfig();
+        return this.config;
     }
 
     /**
@@ -107,7 +114,7 @@ export class ModelRouter {
         region: string,
     ): Promise<ModelRouterResponse> {
         const startTime = Date.now();
-        const modelConfig = this.config[taskType];
+        const modelConfig = this.taskConfig()[taskType];
 
         if (!modelConfig) {
             safeError(`ModelRouter: Unknown task type "${taskType}", falling back to generation`);
@@ -131,12 +138,13 @@ export class ModelRouter {
 
     /** Get current config for debugging/metrics. */
     public getConfig(): TaskModelConfig {
-        return this.config;
+        return this.taskConfig();
     }
 
     /** Reload config from env vars (useful if env changes at runtime). */
     public reloadConfig(): void {
-        this.config = loadTaskConfig();
+        this.config = null;
+        this.taskConfig();
     }
 }
 

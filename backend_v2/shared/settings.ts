@@ -37,6 +37,12 @@ export function requiredEnv(name: string): string {
 // Business modules use this alias so environment reads have one validated owner.
 export const setting = requiredEnv;
 
+/** A setting whose absence turns a feature off (for example an index that does not exist yet). Empty means unset. */
+export function optionalSetting(name: string): string | undefined {
+    const value = process.env[name]?.trim();
+    return value ? value : undefined;
+}
+
 const parameterPath = z.string().regex(/^\/[A-Za-z0-9_./-]+$/,"must be a Parameter Store path");
 
 /** Field-encryption (and, for the doctor service, prescription-signing) settings. Checked at startup so a missing

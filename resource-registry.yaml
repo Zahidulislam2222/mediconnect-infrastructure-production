@@ -986,7 +986,12 @@ gcp_artifact_registry:
   - name: mediconnect-repo
     tf_file: environments/prod/gcp_services.tf
     app_files: [.github/workflows/deploy.yml]
-    note: "Requires gcp_billing_enabled=true"
+    note: "Requires gcp_billing_enabled=true. Live in us-central1 but outside Terraform state (flag false); keep rule keep-phase3-release-20261012 reconciled from live 2026-12-04."
+    status: CODE_READY
+  - name: mediconnect-repo-eu
+    tf_file: environments/prod/gcp_services.tf
+    app_files: [.github/workflows/deploy.yml]
+    note: "europe-west3 images for the *-eu-backup services (same-location pulls are free). Created 2026-12-04 for release 20261204-free-01; outside Terraform state while gcp_billing_enabled=false."
     status: CODE_READY
 
 # --------------------------------------------------------------------------
