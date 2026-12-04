@@ -7,16 +7,9 @@ import { setting } from '../../../shared/settings';
 
 import { getRegionalS3Client } from '../../../shared/aws-config';
 import { signPrescription } from '../../../shared/prescription-signing';
+import { IssuedPrescription, signedPrescriptionPayload } from './prescription-payload';
 
-interface PrescriptionData {
-    prescriptionId: string;
-    patientName: string;
-    doctorName: string;
-    medication: string;
-    dosage: string;
-    instructions: string;
-    timestamp: string;
-}
+type PrescriptionData = IssuedPrescription;
 
 export class PDFGenerator {
     // 🟢 GDPR FIX: Now accepts 'region' to ensure data residency compliance.
@@ -63,7 +56,8 @@ export class PDFGenerator {
 
     private async signData(data: PrescriptionData, region: string): Promise<string> {
         // RSASSA-PKCS1-v1_5 SHA-256 with the regional key from Parameter Store (shared/prescription-signing.ts).
-        return signPrescription(JSON.stringify(data), region);
+        // The payload builder is shared with the integrity verifier (utils/verify_signature.ts), T8-10.
+        return signPrescription(signedPrescriptionPayload(data), region);
     }
 
     private createPDFBuffer(data: PrescriptionData, signature: string): Promise<Buffer> {

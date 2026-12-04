@@ -4,7 +4,9 @@ import { getRegionalClient } from '../../../shared/aws-config';
 import { verifyPrescriptionSignature } from '../../../shared/prescription-signing';
 import { writeAuditLog } from "../../../shared/audit";
 import { safeLog, safeError } from '../../../shared/logger';
-import { requiredEnv } from '../../../shared/settings';
+import { decryptPHI } from '../../../shared/kms-crypto';
+import { requiredEnv, requiredResourceName } from '../../../shared/settings';
+import { issuedPayloadFromRecord } from './prescription-payload';
 
 /**
  * runPerfectAudit - Clinical Integrity Verifier
@@ -19,7 +21,7 @@ async function runPerfectAudit(prescriptionId: string, region: string = "us-east
 
     // 2. Fetch the Clinical Record
     const result = await docClient.send(new GetCommand({
-        TableName: "mediconnect-prescriptions",
+        TableName: requiredResourceName("TABLE_PRESCRIPTIONS"),
         Key: { prescriptionId }
     }));
 
@@ -29,26 +31,18 @@ async function runPerfectAudit(prescriptionId: string, region: string = "us-east
         return;
     }
 
-    /**
-     * 🟢 FHIR INTEGRITY FIX: 
-     * We verify the 'resource' object itself. This ensures that the medical data 
-     * shared with hospitals is exactly what the doctor signed.
-     */
-    const dataToVerify = JSON.stringify(item.resource || {
-        prescriptionId: item.prescriptionId,
-        patientName: item.patientName,
-        doctorName: item.doctorName,
-        medication: item.medication,
-        dosage: item.dosage,
-        instructions: item.instructions,
-        timestamp: item.timestamp
-    });
+    // The signature covers the issuance record with plaintext names (utils/prescription-payload.ts, T8-10). The
+    // stored row holds encrypted names and the later refill/payment state, so rebuild exactly what was signed.
+    const issuedPayload = async (): Promise<string> => {
+        const names = await decryptPHI({ patientName: item.patientName || '', doctorName: item.doctorName || '' }, region);
+        return issuedPayloadFromRecord(item, { patientName: names.patientName, doctorName: names.doctorName });
+    };
 
     safeLog("🔒 Step 2: Validating digital signature against the regional verification keys...");
 
     // 3. Perform cryptographic verification (current key plus retired keys kept for old prescriptions)
     try {
-        const valid = await verifyPrescriptionSignature(dataToVerify, item.signature, region);
+        const valid = await verifyPrescriptionSignature(await issuedPayload(), item.signature, region);
 
         if (valid) {
             safeLog("✅ [LEGAL AUDIT PASSED]: Identity and Integrity 100% Verified.");
@@ -78,8 +72,8 @@ async function runPerfectAudit(prescriptionId: string, region: string = "us-east
     }
 }
 
-// Example usage for an EU prescription
-// runPerfectAudit("d17c2fb3-022b...", "EU");
-// Default usage for US
+// Usage: AUDIT_TARGET_ID=<prescriptionId> AUDIT_REGION=US|EU node dist/.../verify_signature.js
 const targetId = requiredEnv('AUDIT_TARGET_ID');
-runPerfectAudit(targetId, "US");
+const auditRegion = requiredEnv('AUDIT_REGION').toUpperCase();
+if (auditRegion !== 'US' && auditRegion !== 'EU') throw new Error('AUDIT_REGION must be US or EU');
+runPerfectAudit(targetId, auditRegion);
