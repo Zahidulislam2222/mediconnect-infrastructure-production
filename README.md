@@ -258,7 +258,7 @@ Failover Chain:
 |--------|---------|
 | `aws-config.ts` | Regional AWS SDK client factories, memory-cached, GDPR-aware routing |
 | `audit.ts` | FHIR AuditEvent logging — 191 call sites, 7-year TTL, breach detection trigger |
-| `kms-crypto.ts` | KMS envelope encryption for PHI fields (`phi:kms:` prefix) and OAuth tokens |
+| `kms-crypto.ts` | AES-256-GCM field encryption for PHI (`phi:aes1:` prefix) and OAuth tokens, key held in an SSM SecureString; still reads legacy `phi:kms:` values |
 | `logger.ts` | Winston PII masking — email, SSN, phone, passwords, base64 stripped before logging |
 | `breach-detection.ts` | Rate-based anomaly detection (50 PHI ops/5min) + 9 security event types → SNS alert |
 | `validation.ts` | Zod request validation middleware with field-level error responses |
@@ -386,7 +386,7 @@ Full report: [`compliance-report-phase4.md`](compliance-report-phase4.md) ⚠️
 
 | Control | Implementation | Evidence |
 |---------|---------------|----------|
-| PHI Encryption at Rest | KMS envelope encryption with `phi:kms:` prefix | `shared/kms-crypto.ts` |
+| PHI Encryption at Rest | AES-256-GCM field encryption (`phi:aes1:` prefix, region-bound), key in an SSM SecureString; an IAM Deny keeps other MediConnect roles from reading it (administrators excepted) | `shared/kms-crypto.ts`, `environments/prod/crypto-keys.tf` |
 | PHI Encryption in Transit | Helmet HSTS (1yr), CSP headers | All `index.ts` files |
 | Minimum Necessary Access | Cognito RBAC, 6-tier rate limiting | `auth.middleware.ts` |
 | Audit Controls | FHIR AuditEvent format, 7-year TTL | `shared/audit.ts` — 191 call sites |
@@ -485,7 +485,7 @@ Full IaC coverage across all 3 clouds — **414 resources managed** in Terraform
 |---------|-------|---------|
 | **AWS GuardDuty** | US + EU | Threat detection — S3, K8s audit, malware scanning |
 | **AWS Security Hub** | US + EU | HIPAA + CIS + NIST 800-53 + PCI-DSS standards |
-| **KMS Encryption** | All regions | SQS, SNS, ECR, CloudWatch, S3, SSM — all encrypted at rest |
+| **Encryption at rest** | All regions | SQS, SNS, ECR, CloudWatch, S3, SSM — provider-managed keys (no paid customer keys) |
 | **API Gateway Logging** | US + EU | WebSocket access logs with request/connection tracking |
 | **GCP Workload Identity** | GitHub + AWS | Attribute conditions restrict to specific repo owner and AWS account |
 
@@ -502,7 +502,7 @@ verify_migration.sh:   All 3 clouds verified
 |-------|---------------|
 | **Identity** | AWS Cognito RS256 JWT, verified against JWKS on every request, multi-region pools |
 | **Secrets** | AWS SSM Parameter Store with `WithDecryption` — services exit on vault sync failure |
-| **Encryption** | KMS envelope encryption for PHI, AES-GCM 256-bit for frontend, all infra encrypted at rest |
+| **Encryption** | AES-256-GCM field encryption for PHI (key in SSM SecureString), AES-GCM 256-bit for frontend, all infra encrypted at rest |
 | **Transport** | TLS 1.2+, HSTS (1 year), CSP headers via Helmet |
 | **Threat Detection** | AWS GuardDuty (S3 + K8s + malware) + Security Hub (4 compliance standards) |
 | **Rate Limiting** | 6 tiers: global (100/15m), auth (20), PHI-read (30), PHI-write (10), search (20), export (5) |
@@ -526,9 +526,9 @@ verify_migration.sh:   All 3 clouds verified
 | Compute | $110/mo (EC2 + Azure) | **$0/mo** (scale to zero) |
 | Database | $80/mo (RDS + ElastiCache) | **$0/mo** (DynamoDB on-demand) |
 | Auth | $0/mo | **$0/mo** (Cognito <50k MAU) |
-| Crypto | $2/mo | **$1/mo** (KMS) |
+| Crypto | $2/mo | **$0/mo** (SSM standard parameters; paid KMS keys retired 2026-12-04) |
 | Storage | $100/mo | **$0/mo** (S3 pay-per-request) |
-| **Total (idle)** | **~$292/mo** | **~$1/mo** |
+| **Total (idle)** | **~$292/mo** | **~$0/mo** before AI usage |
 
 ---
 

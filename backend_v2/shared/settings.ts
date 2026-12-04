@@ -37,6 +37,20 @@ export function requiredEnv(name: string): string {
 // Business modules use this alias so environment reads have one validated owner.
 export const setting = requiredEnv;
 
+const parameterPath = z.string().regex(/^\/[A-Za-z0-9_./-]+$/,"must be a Parameter Store path");
+
+/** Field-encryption (and, for the doctor service, prescription-signing) settings. Checked at startup so a missing
+ * value fails the deployment instead of the first request that touches PHI (fresh review, 2026-12-04). */
+export function getCryptoStartupSettings(options: { signing?: boolean } = {}) {
+    const names = ['PHI_DATA_KEY_PARAMETER',
+        ...(options.signing ? ['PRESCRIPTION_SIGNING_KEY_PARAMETER', 'PRESCRIPTION_VERIFY_KEYS_PARAMETER'] : [])];
+    return Object.fromEntries(names.map(name => {
+        const parsed = parameterPath.safeParse(setting(name));
+        if (!parsed.success) throw new Error(`Invalid deployment configuration: ${name}`);
+        return [name, parsed.data];
+    }));
+}
+
 export function getSensitiveOperationSettings() {
     return z.object({ maxAuthAgeSeconds: z.coerce.number().int().positive() })
         .parse({ maxAuthAgeSeconds: setting('SENSITIVE_OPERATION_AUTH_MAX_AGE_SECONDS') });

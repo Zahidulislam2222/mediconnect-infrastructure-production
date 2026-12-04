@@ -16,10 +16,6 @@ module "s3_us" {
         {
           id                                 = "audit-log-retention"
           noncurrent_version_expiration_days = 2555 # 7 years — HIPAA §164.530(j)
-          transitions = [
-            { days = 90,  storage_class = "STANDARD_IA" },
-            { days = 365, storage_class = "GLACIER" },
-          ]
         },
       ]
     }
@@ -31,9 +27,6 @@ module "s3_us" {
         {
           id                                 = "cicd-cleanup"
           noncurrent_version_expiration_days = 90
-          transitions = [
-            { days = 30, storage_class = "STANDARD_IA" },
-          ]
         },
       ]
     }
@@ -45,10 +38,6 @@ module "s3_us" {
         {
           id                                 = "datalake-tiering"
           noncurrent_version_expiration_days = 2555 # 7 years
-          transitions = [
-            { days = 90,  storage_class = "STANDARD_IA" },
-            { days = 365, storage_class = "GLACIER" },
-          ]
         },
       ]
     }
@@ -56,9 +45,9 @@ module "s3_us" {
     # ── PHI / clinical data buckets ─────────────────────────────────────
 
     "mediconnect-patient-data" = {
-      versioning        = true
-      sse_algorithm     = "aws:kms"
-      kms_master_key_id = module.kms_us.key_arns["mediconnect-phi-encryption"]
+      versioning         = true
+      sse_algorithm      = "AES256" # S3-managed keys; paid KMS key retired 2026-12-04
+      bucket_key_enabled = false    # a bucket key only reduces KMS requests; unused with S3-managed keys
       cors_rules = [
         {
           allowed_methods = ["GET", "PUT", "POST", "DELETE", "HEAD"]
@@ -68,9 +57,9 @@ module "s3_us" {
       ]
       lifecycle_rules = [
         {
-          id     = "delete-patient-id-after-24h"
-          prefix = "patient/"
-          tags   = { "auto-delete" = "true" }
+          id              = "delete-patient-id-after-24h"
+          prefix          = "patient/"
+          tags            = { "auto-delete" = "true" }
           expiration_days = 1
         },
         {
@@ -81,9 +70,9 @@ module "s3_us" {
     }
 
     "mediconnect-doctor-data" = {
-      versioning        = true
-      sse_algorithm     = "aws:kms"
-      kms_master_key_id = module.kms_us.key_arns["mediconnect-phi-encryption"]
+      versioning         = true
+      sse_algorithm      = "AES256" # S3-managed keys; paid KMS key retired 2026-12-04
+      bucket_key_enabled = false    # a bucket key only reduces KMS requests; unused with S3-managed keys
       cors_rules = [
         {
           allowed_methods = ["GET", "PUT", "POST", "DELETE", "HEAD"]
@@ -93,15 +82,15 @@ module "s3_us" {
       ]
       lifecycle_rules = [
         {
-          id     = "Delete-Doctor-Biometrics-Immediately"
-          prefix = "doctor/"
-          tags   = { "DataType" = "Biometric" }
+          id              = "Delete-Doctor-Biometrics-Immediately"
+          prefix          = "doctor/"
+          tags            = { "DataType" = "Biometric" }
           expiration_days = 1
         },
         {
-          id     = "7-Year-Doctor-Retention-Purge"
-          prefix = "doctor/"
-          tags   = { "Status" = "Deleted", "RetentionPeriod" = "7Years" }
+          id              = "7-Year-Doctor-Retention-Purge"
+          prefix          = "doctor/"
+          tags            = { "Status" = "Deleted", "RetentionPeriod" = "7Years" }
           expiration_days = 2555
         },
         {
@@ -112,9 +101,9 @@ module "s3_us" {
     }
 
     "mediconnect-prescriptions" = {
-      versioning        = true
-      sse_algorithm     = "aws:kms"
-      kms_master_key_id = module.kms_us.key_arns["mediconnect-phi-encryption"]
+      versioning         = true
+      sse_algorithm      = "AES256" # S3-managed keys; paid KMS key retired 2026-12-04
+      bucket_key_enabled = false    # a bucket key only reduces KMS requests; unused with S3-managed keys
       cors_rules = [
         {
           allowed_methods = ["GET", "HEAD"]
@@ -130,9 +119,9 @@ module "s3_us" {
     }
 
     "mediconnect-ehr-records" = {
-      versioning        = true
-      sse_algorithm     = "aws:kms"
-      kms_master_key_id = module.kms_us.key_arns["mediconnect-phi-encryption"]
+      versioning         = true
+      sse_algorithm      = "AES256" # S3-managed keys; paid KMS key retired 2026-12-04
+      bucket_key_enabled = false    # a bucket key only reduces KMS requests; unused with S3-managed keys
       cors_rules = [
         {
           allowed_methods = ["PUT", "GET", "HEAD"]
@@ -148,17 +137,13 @@ module "s3_us" {
     }
 
     "mediconnect-medical-images" = {
-      versioning        = true
-      sse_algorithm     = "aws:kms"
-      kms_master_key_id = module.kms_us.key_arns["mediconnect-phi-encryption"]
+      versioning         = true
+      sse_algorithm      = "AES256" # S3-managed keys; paid KMS key retired 2026-12-04
+      bucket_key_enabled = false    # a bucket key only reduces KMS requests; unused with S3-managed keys
       lifecycle_rules = [
         {
           id                                 = "phi-retention"
           noncurrent_version_expiration_days = 2555 # 7 years — HIPAA/ACR
-          transitions = [
-            { days = 180, storage_class = "STANDARD_IA" },
-            { days = 365, storage_class = "GLACIER" },
-          ]
         },
       ]
     }
@@ -166,9 +151,9 @@ module "s3_us" {
     # ── Communication / media buckets ───────────────────────────────────
 
     "mediconnect-consultation-files" = {
-      versioning        = true
-      sse_algorithm     = "aws:kms"
-      kms_master_key_id = module.kms_us.key_arns["mediconnect-phi-encryption"]
+      versioning         = true
+      sse_algorithm      = "AES256" # S3-managed keys; paid KMS key retired 2026-12-04
+      bucket_key_enabled = false    # a bucket key only reduces KMS requests; unused with S3-managed keys
       lifecycle_rules = [
         {
           id                                 = "phi-retention"
@@ -178,23 +163,19 @@ module "s3_us" {
     }
 
     "mediconnect-consultation-recordings" = {
-      versioning        = true
-      sse_algorithm     = "aws:kms"
-      kms_master_key_id = module.kms_us.key_arns["mediconnect-phi-encryption"]
+      versioning         = true
+      sse_algorithm      = "AES256" # S3-managed keys; paid KMS key retired 2026-12-04
+      bucket_key_enabled = false    # a bucket key only reduces KMS requests; unused with S3-managed keys
       lifecycle_rules = [
         {
           id                                 = "phi-retention"
           noncurrent_version_expiration_days = 2555 # 7 years — HIPAA
-          transitions = [
-            { days = 90,  storage_class = "STANDARD_IA" },
-            { days = 365, storage_class = "GLACIER" },
-          ]
         },
       ]
     }
 
     "mediconnect-media-assets" = {
-      versioning        = true
+      versioning              = true
       block_public_acls       = false
       ignore_public_acls      = false
       block_public_policy     = false

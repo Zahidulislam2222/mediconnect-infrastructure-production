@@ -11,7 +11,6 @@ resource "aws_cloudwatch_log_group" "apigw_us" {
   provider          = aws.us
   name              = "/aws/apigateway/mediconnect-ws-chat-us"
   retention_in_days = 365
-  kms_key_id        = aws_kms_key.cloudwatch_us.arn
 }
 
 resource "aws_apigatewayv2_stage" "ws_chat_us_production" {
@@ -103,7 +102,6 @@ resource "aws_cloudwatch_log_group" "apigw_eu" {
   provider          = aws.eu
   name              = "/aws/apigateway/mediconnect-ws-chat-eu"
   retention_in_days = 365
-  kms_key_id        = aws_kms_key.cloudwatch_eu.arn
 }
 
 resource "aws_apigatewayv2_stage" "ws_chat_eu_production" {

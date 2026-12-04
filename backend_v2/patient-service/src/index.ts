@@ -25,7 +25,8 @@ import { createRateLimitStore } from '../../shared/rate-limit-store'; // 🟢 FI
 import { recordVitalAnalytics } from './modules/iot/vitals';
 import { projectVitalData } from '../../shared/vital-data';
 
-import { setting, getMonitoringSettings } from '../../shared/settings';
+import { setting, getMonitoringSettings, getCryptoStartupSettings } from '../../shared/settings';
+import { assertDataKeysReadable } from '../../shared/kms-crypto';
 
 dotenv.config();
 
@@ -264,6 +265,8 @@ const startServer = async () => {
             });
         });
         
+        getCryptoStartupSettings();
+        await assertDataKeysReadable(); // reads the key: a missing parameter or IAM Deny fails here, not per request
         startIoTBridge();
 
         httpServer.listen(Number(PORT), '0.0.0.0', () => {
@@ -272,7 +275,7 @@ const startServer = async () => {
         });
     } catch (err: any) {
         const errMsg = err?.message || JSON.stringify(err);
-        safeError('❌ FATAL: Application failed to start:', errMsg);
+        safeError('❌ FATAL: Application failed to start', { error: errMsg });
         process.exit(1);
     }
 };

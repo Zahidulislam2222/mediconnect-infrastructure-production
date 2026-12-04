@@ -167,7 +167,7 @@ export const handleBlueButtonCallback = async (req: Request, res: Response) => {
         const tokens = await tokenResponse.json();
         const now = new Date().toISOString();
 
-        // Encrypt tokens with KMS before DynamoDB storage
+        // Encrypt tokens (shared/kms-crypto.ts) before DynamoDB storage
         const encryptedAccess = await encryptToken(tokens.access_token, region);
         const encryptedRefresh = tokens.refresh_token ? await encryptToken(tokens.refresh_token, region) : null;
 

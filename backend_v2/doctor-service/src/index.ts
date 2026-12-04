@@ -11,7 +11,9 @@ import { GetParametersCommand } from "@aws-sdk/client-ssm";
 import { safeLog, safeError } from '../../shared/logger';
 import { getRegionalSSMClient } from '../../shared/aws-config';
 
-import { setting } from '../../shared/settings';
+import { setting, getCryptoStartupSettings } from '../../shared/settings';
+import { assertDataKeysReadable } from '../../shared/kms-crypto';
+import { assertSigningKeysReadable } from '../../shared/prescription-signing';
 
 dotenv.config();
 
@@ -99,7 +101,6 @@ async function loadSecrets() {
             Names:[
                 '/mediconnect/prod/db/doctor_table',
                 '/mediconnect/prod/s3/doctor_identity_bucket',
-                '/mediconnect/prod/kms/signing_key_id',
                 '/mediconnect/prod/sns/topic_arn_us', 
                 '/mediconnect/prod/sns/topic_arn_eu',  
                 '/mediconnect/prod/google/client_id',   
@@ -121,7 +122,6 @@ async function loadSecrets() {
             
             if (p.Name === '/mediconnect/prod/db/doctor_table') process.env.DYNAMO_TABLE = p.Value;
             if (p.Name === '/mediconnect/prod/s3/doctor_identity_bucket') process.env.BUCKET_NAME = p.Value;
-            if (p.Name === '/mediconnect/prod/kms/signing_key_id') process.env.KMS_KEY_ID = p.Value;
 
             if (p.Name === '/mediconnect/prod/sns/topic_arn_us') process.env.SNS_TOPIC_ARN_US = p.Value;
             if (p.Name === '/mediconnect/prod/sns/topic_arn_eu') process.env.SNS_TOPIC_ARN_EU = p.Value;
@@ -158,13 +158,15 @@ const startServer = async () => {
             });
         });
 
-        // 5. Start listening
+        // 5. Start listening once encryption and signing settings are present
+        getCryptoStartupSettings({ signing: true });
+        await Promise.all([assertDataKeysReadable(), assertSigningKeysReadable()]); // reads the keys, not only their names
         app.listen(Number(PORT), '0.0.0.0', () => {
             isAppReady = true;
             safeLog(`🚀 Doctor Service Production Ready on port ${PORT} `);
         });
     } catch (error: any) {
-        safeError('❌ FATAL: Application failed to start:', error.message);
+        safeError('❌ FATAL: Application failed to start', { error: error?.message });
         process.exit(1); 
     }
 };

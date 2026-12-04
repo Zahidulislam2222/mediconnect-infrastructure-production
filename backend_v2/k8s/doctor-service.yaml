@@ -43,6 +43,12 @@ spec:
           env:
             - name: NODE_ENV
               value: "production"
+            - name: PHI_DATA_KEY_PARAMETER
+              value: "/mediconnect/prod/crypto/phi_data_key"
+            - name: PRESCRIPTION_SIGNING_KEY_PARAMETER
+              value: "/mediconnect/prod/crypto/prescription_signing_key"
+            - name: PRESCRIPTION_VERIFY_KEYS_PARAMETER
+              value: "/mediconnect/prod/crypto/prescription_verify_keys"
             - name: PORT
               value: "8082"
             - name: GOOGLE_CLIENT_ID

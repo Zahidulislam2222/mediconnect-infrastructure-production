@@ -558,21 +558,20 @@ function checkPhiSymmetry(files) {
         }
     }
 
-    // Check for phi:kms: prefix in API responses (leak check)
-    // Exclude: kms-crypto.ts (definition), test files, and decrypt guard patterns (.startsWith('phi:kms:'))
-    const prefixLeaks = grepAll(files, 'phi:kms:');
+    // Check for hard-coded ciphertext prefixes (leak check). Readers must use isPhiCiphertext() from kms-crypto.ts,
+    // because a guard written for one format silently skips the other (fresh review, 2026-12-04).
+    // Exclude: kms-crypto.ts (definition), test files and this checker.
+    const prefixLeaks = ['phi:kms:', 'phi:aes1:'].flatMap(prefix => grepAll(files, prefix));
     const nonCryptoLeaks = prefixLeaks.filter(m =>
         !m.file.includes('kms-crypto') &&
         !m.file.includes('test') &&
-        !m.file.includes('verify_data_integrity') &&
-        !m.text.includes('startsWith') && // Decrypt guards that check prefix then call decryptPHI
-        !m.text.includes('isEncrypted')
+        !m.file.includes('verify_data_integrity')
     );
     if (nonCryptoLeaks.length > 0) {
-        warn('PHI Prefix Leak', `"phi:kms:" string found in ${nonCryptoLeaks.length} non-crypto/non-guard files — verify not exposed to client`);
+        warn('PHI Prefix Leak', `ciphertext prefix found in ${nonCryptoLeaks.length} non-crypto files — use isPhiCiphertext() and verify nothing is exposed to clients`);
         nonCryptoLeaks.forEach(m => console.log(`    ${relativePath(m.file)}:${m.line}: ${m.text.substring(0, 80)}`));
     } else {
-        pass('PHI Prefix Leak', 'No "phi:kms:" references outside of crypto/guards/tests');
+        pass('PHI Prefix Leak', 'No ciphertext prefix references outside of crypto/tests');
     }
 }
 

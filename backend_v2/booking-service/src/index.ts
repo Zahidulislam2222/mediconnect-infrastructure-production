@@ -14,7 +14,8 @@ import { getRegionalSSMClient } from '../../shared/aws-config'; // 🟢 REGIONAL
 import { createRateLimitStore } from '../../shared/rate-limit-store'; // 🟢 FIX #9: Redis distributed rate limiting
 import { safeLog, safeError } from '../../shared/logger';
 
-import { getBookingStartupSettings, setting } from '../../shared/settings';
+import { getBookingStartupSettings, getCryptoStartupSettings, setting } from '../../shared/settings';
+import { assertDataKeysReadable } from '../../shared/kms-crypto';
 
 dotenv.config();
 
@@ -178,6 +179,7 @@ async function loadSecrets() {
 /** Settings whose absence would otherwise surface only mid-request (a 500 on check-in, or refunds silently queued). */
 export function validateStartupSettings(): void {
     getBookingStartupSettings();
+    getCryptoStartupSettings();
 }
 
 export async function initializeBookingSettings(): Promise<void> {
@@ -188,12 +190,13 @@ export async function initializeBookingSettings(): Promise<void> {
 const startServer = async () => {
     try {
         await initializeBookingSettings();
+        await assertDataKeysReadable(); // reads the key: a missing parameter or IAM Deny fails here, not per request
         app.listen(Number(PORT), '0.0.0.0', () => {
             isAppReady = true;
             safeLog(`Booking Service Production Ready on port ${PORT}`);
         });
     } catch (error) {
-        safeError('FATAL: Failed to start Booking Service:', { error });
+        safeError('FATAL: Failed to start Booking Service', { error: (error as Error)?.message });
         process.exit(1);
     }
 };

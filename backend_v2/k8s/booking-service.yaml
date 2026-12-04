@@ -40,6 +40,8 @@ spec:
           env:
             - name: NODE_ENV
               value: "production"
+            - name: PHI_DATA_KEY_PARAMETER
+              value: "/mediconnect/prod/crypto/phi_data_key"
             - name: PORT
               value: "8083"
             - name: GOOGLE_CLIENT_ID

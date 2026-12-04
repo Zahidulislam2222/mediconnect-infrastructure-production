@@ -8,7 +8,7 @@ import Stripe from "stripe";
 import { randomUUID } from "crypto";
 import { logger } from '../../../shared/logger';
 import { writeAuditLog } from '../../../shared/audit';
-import { decryptToken, encryptPHI, decryptPHI } from '../../../shared/kms-crypto';
+import { decryptToken, encryptPHI, decryptPHI, isPhiCiphertext } from '../../../shared/kms-crypto';
 import { BookingPDFGenerator } from "../utils/pdf-generator";
 import { google } from 'googleapis';
 import { pushAppointmentToBigQuery, pushRevenueToBigQuery } from './billing.controller';
@@ -516,7 +516,7 @@ async function decryptAppointmentNames(appointment: any, region: string): Promis
             // Decrypt FHIR resource participant display names if present
             if (appointment.resource && Array.isArray(appointment.resource.participant)) {
                 for (const p of appointment.resource.participant) {
-                    if (p.actor?.display && typeof p.actor.display === 'string' && p.actor.display.startsWith('phi:kms:')) {
+                    if (isPhiCiphertext(p.actor?.display)) {
                         try {
                             const dec = await decryptPHI({ display: p.actor.display }, region);
                             p.actor.display = dec.display || p.actor.display;

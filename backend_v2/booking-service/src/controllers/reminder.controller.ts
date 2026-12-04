@@ -1,7 +1,7 @@
 import { requestJurisdiction } from '../../../shared/region-context';
 // ─── FEATURE #18: Appointment Reminders ────────────────────────────────────
 // SMS goes directly to the patient's phone and email through the shared notifier, both read from the patient's
-// KMS-encrypted profile. Nothing patient-specific is published to a shared topic. Only the appointment's doctor or
+// field-encrypted profile (shared/kms-crypto.ts). Nothing patient-specific is published to a shared topic. Only the appointment's doctor or
 // patient may send or read its reminders; 24h and 1h reminders are claimed once per appointment before sending, only
 // inside their time window, and show the time in the doctor's time zone.
 // ────────────────────────────────────────────────────────────────────────────

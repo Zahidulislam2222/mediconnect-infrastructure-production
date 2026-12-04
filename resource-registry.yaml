@@ -719,16 +719,44 @@ cognito:
 # --------------------------------------------------------------------------
 # KMS Keys
 # --------------------------------------------------------------------------
+# Retired 2026-12-04 (owner free-only decision D1): removed from Terraform. The live keys remain only until
+# the new key parameters are deployed and verified, then are scheduled for deletion (30-day window).
+# Legacy `phi:kms:` values and old prescription signatures still need them until then; see crypto below.
 kms:
   - name: mediconnect-phi-encryption
-    tf_file: environments/prod/kms.tf
+    tf_file: none (removed from environments/prod/kms.tf)
+    app_files: [backend_v2/shared/kms-crypto.ts (legacy decrypt only)]
+    regions: [us-east-1, eu-central-1]
+    status: RETIRING
+
+  - name: mediconnect-prescription-signer
+    tf_file: none (removed from environments/prod/kms.tf)
+    app_files: [none; its public key is kept in prescription_verify_keys]
+    regions: [us-east-1, eu-central-1]
+    status: RETIRING
+
+# Free application key parameters (SSM standard tier), created outside Terraform so values never enter state.
+crypto:
+  - path: /mediconnect/prod/crypto/phi_data_key
+    type: SecureString (aws/ssm)
+    tf_file: environments/prod/crypto-keys.tf (read scope only)
     app_files: [backend_v2/shared/kms-crypto.ts]
+    readers: [mediconnect-patient-role, mediconnect-doctor-role, mediconnect-booking-role, mediconnect-comm-role]
     regions: [us-east-1, eu-central-1]
     status: OK
 
-  - name: mediconnect-prescription-signer
-    tf_file: environments/prod/kms.tf
-    app_files: [backend_v2/doctor-service]
+  - path: /mediconnect/prod/crypto/prescription_signing_key
+    type: SecureString (aws/ssm)
+    tf_file: environments/prod/crypto-keys.tf (read scope only)
+    app_files: [backend_v2/shared/prescription-signing.ts]
+    readers: [mediconnect-doctor-role]
+    regions: [us-east-1, eu-central-1]
+    status: OK
+
+  - path: /mediconnect/prod/crypto/prescription_verify_keys
+    type: String (public keys, JSON list)
+    tf_file: none (public data)
+    app_files: [backend_v2/shared/prescription-signing.ts]
     regions: [us-east-1, eu-central-1]
     status: OK
 
@@ -754,8 +782,8 @@ ssm:
 
   - path: /mediconnect/prod/kms/*
     tf_file: environments/prod/ssm_us.tf + ssm_eu.tf
-    app_files: [backend_v2/shared/kms-crypto.ts]
-    status: OK
+    app_files: []  # no reader since 2026-12-04; free; remove with the KMS keys
+    status: UNUSED
 
   - path: /mediconnect/prod/sns/*
     tf_file: environments/prod/ssm_us.tf + ssm_eu.tf

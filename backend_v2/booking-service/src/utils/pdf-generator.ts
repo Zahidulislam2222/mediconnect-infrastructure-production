@@ -35,7 +35,7 @@ export class BookingPDFGenerator {
             Key: s3Key,
             Body: pdfBuffer,
             ContentType: "application/pdf",
-            ServerSideEncryption: "aws:kms" // 🟢 HIPAA: Added Encryption at rest
+            ServerSideEncryption: "AES256" // encryption at rest with S3-managed keys (no paid KMS key)
         }));
 
         const command = new GetObjectCommand({ Bucket: bucketName, Key: s3Key });

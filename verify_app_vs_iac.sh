@@ -349,23 +349,44 @@ fi
 # ============================================================================
 # 8. KMS Keys
 # ============================================================================
-header "8. KMS Keys (kms-crypto.ts vs kms.tf)"
+header "8. Application keys (deploy settings vs crypto-keys.tf; paid KMS keys retired 2026-12-04)"
 
-KMS_TF="$TF_DIR/kms.tf"
+CRYPTO_TF="$TF_DIR/crypto-keys.tf"
+DEPLOY_WF="$REPO_ROOT/.github/workflows/deploy.yml"
 
-# KMS keys referenced in backend
-KMS_KEYS_APP=(
-  "mediconnect-phi-encryption"
-  "mediconnect-prescription-signer"
+# Key parameters the services read; crypto-keys.tf scopes who may read the secret ones.
+CRYPTO_PARAMS=(
+  "/mediconnect/prod/crypto/phi_data_key"
+  "/mediconnect/prod/crypto/prescription_signing_key"
 )
-
-for key in "${KMS_KEYS_APP[@]}"; do
-  if in_tf "$key" "$KMS_TF"; then
-    pass "KMS: $key"
+for param in "${CRYPTO_PARAMS[@]}"; do
+  # Match the locals assignment, not a comment that merely mentions the path.
+  if grep -v '^[[:space:]]*#' "$CRYPTO_TF" 2>/dev/null | grep -qF '= "'"$param"'"'; then
+    pass "Key scope: $param"
   else
-    fail "KMS: $key — referenced in kms-crypto.ts but NOT in kms.tf"
+    fail "Key scope: $param — read by services but NOT scoped in crypto-keys.tf"
   fi
 done
+for param in "${CRYPTO_PARAMS[@]}" "/mediconnect/prod/crypto/prescription_verify_keys"; do
+  WF_COUNT=$(grep -cF "=$param" "$DEPLOY_WF" 2>/dev/null || true)
+  if [ "${WF_COUNT:-0}" -ge 2 ]; then
+    pass "Deploy env: $param (both Cloud Run regions)"
+  else
+    fail "Deploy env: $param — expected in both Cloud Run setting lists of deploy.yml, found ${WF_COUNT:-0}"
+  fi
+done
+for svc in patient doctor booking communication; do
+  if grep -qF "PHI_DATA_KEY_PARAMETER" "$REPO_ROOT/backend_v2/k8s/$svc-service.yaml" 2>/dev/null; then
+    pass "k8s env: $svc-service has PHI_DATA_KEY_PARAMETER"
+  else
+    fail "k8s env: $svc-service lacks PHI_DATA_KEY_PARAMETER"
+  fi
+done
+if [ -f "$TF_DIR/kms.tf" ] || grep -q 'resource "aws_kms_key"' "$TF_DIR"/*.tf 2>/dev/null; then
+  fail "Paid KMS key still declared in Terraform (free-only decision D1)"
+else
+  pass "No paid KMS keys declared in Terraform"
+fi
 
 # ============================================================================
 # 9. SSM Parameters

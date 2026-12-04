@@ -11,7 +11,7 @@ MediConnect acts as a **Business Associate** processing PHI on behalf of Covered
 
 | Requirement | Implementation | Status |
 |------------|---------------|--------|
-| PHI Encryption at Rest | KMS envelope encryption (`encryptPHI`/`decryptPHI`) with `phi:kms:` prefix | IMPLEMENTED |
+| PHI Encryption at Rest | AES-256-GCM field encryption (`encryptPHI`/`decryptPHI`) with `phi:aes1:` prefix; data key in an SSM SecureString (aws/ssm key); an IAM Deny keeps non-PHI MediConnect roles from reading it (administrators excepted); no key-rotation procedure yet; legacy `phi:kms:` values still decrypt | IMPLEMENTED (code; live deploy pending) |
 | PHI Encryption in Transit | TLS 1.2+ enforced via Helmet HSTS, CSP headers | IMPLEMENTED |
 | Access Controls | Cognito JWT auth, role-based access (patient/doctor/admin/staff) | IMPLEMENTED |
 | Audit Controls | FHIR AuditEvent format, 7-year TTL, immutable DynamoDB logs | IMPLEMENTED |
@@ -26,7 +26,7 @@ MediConnect acts as a **Business Associate** processing PHI on behalf of Covered
 
 | Store | Encryption | Access Control | Audit Logged |
 |-------|-----------|---------------|-------------|
-| DynamoDB (27 tables) | AWS managed encryption + KMS field-level | IAM roles per service | Yes (writeAuditLog) |
+| DynamoDB (27 tables) | AWS managed encryption + AES-256-GCM field-level | IAM roles per service | Yes (writeAuditLog) |
 | S3 (7 bucket families) | AES-256 ServerSideEncryption | IAM + bucket policies | Yes |
 | BigQuery Analytics | Google-managed encryption | Service account + WIF | Yes (pseudonymized IDs) |
 | Redis (session cache) | In-transit TLS | VPC-internal only | No (ephemeral, no PHI) |

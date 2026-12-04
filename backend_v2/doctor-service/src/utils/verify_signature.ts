@@ -1,7 +1,7 @@
-import { VerifyCommand } from "@aws-sdk/client-kms";
 import { GetCommand } from "@aws-sdk/lib-dynamodb";
 // 🟢 ARCHITECTURE FIX: Use Shared Factories to support US and EU audits
-import { getRegionalClient, getRegionalKMSClient } from '../../../shared/aws-config';
+import { getRegionalClient } from '../../../shared/aws-config';
+import { verifyPrescriptionSignature } from '../../../shared/prescription-signing';
 import { writeAuditLog } from "../../../shared/audit";
 import { safeLog, safeError } from '../../../shared/logger';
 import { requiredEnv } from '../../../shared/settings';
@@ -14,7 +14,6 @@ async function runPerfectAudit(prescriptionId: string, region: string = "us-east
     
     // 1. Initialize Regional Infrastructure
     const docClient = getRegionalClient(region);
-    const kmsClient = getRegionalKMSClient(region);
 
     safeLog(`🔍 [AUDIT][${region.toUpperCase()}] Fetching Prescription: ${prescriptionId}`);
 
@@ -45,22 +44,13 @@ async function runPerfectAudit(prescriptionId: string, region: string = "us-east
         timestamp: item.timestamp
     });
 
-    safeLog("🔒 Step 2: Validating Digital Signature via Regional KMS...");
+    safeLog("🔒 Step 2: Validating digital signature against the regional verification keys...");
 
-    // 3. Perform Cryptographic Verification
-    const command = new VerifyCommand({
-        KeyId: process.env.KMS_KEY_ID, 
-        Message: Buffer.from(dataToVerify),
-        MessageType: "RAW",
-        Signature: Buffer.from(item.signature, "base64"),
-        // 🟢 ALGORITHM FIX: Must match 'RSASSA_PKCS1_V1_5_SHA_256' used in PDF Generator
-        SigningAlgorithm: "RSASSA_PKCS1_V1_5_SHA_256",
-    });
-
+    // 3. Perform cryptographic verification (current key plus retired keys kept for old prescriptions)
     try {
-        const response = await kmsClient.send(command);
-        
-        if (response.SignatureValid) {
+        const valid = await verifyPrescriptionSignature(dataToVerify, item.signature, region);
+
+        if (valid) {
             safeLog("✅ [LEGAL AUDIT PASSED]: Identity and Integrity 100% Verified.");
 
             // 🟢 HIPAA FIX: Record the Audit Action

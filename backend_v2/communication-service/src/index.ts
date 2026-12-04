@@ -15,7 +15,8 @@ import { getRegionalSSMClient } from '../../shared/aws-config';
 import { createRateLimitStore } from '../../shared/rate-limit-store'; // 🟢 FIX #9: Redis distributed rate limiting
 import { safeLog, safeError } from '../../shared/logger';
 
-import { setting } from '../../shared/settings';
+import { setting, getCryptoStartupSettings } from '../../shared/settings';
+import { assertDataKeysReadable } from '../../shared/kms-crypto';
 
 dotenv.config();
 
@@ -157,12 +158,14 @@ async function loadSecrets() {
 const startServer = async () => {
     try {
         await loadSecrets();
+        getCryptoStartupSettings();
+        await assertDataKeysReadable(); // reads the key: a missing parameter or IAM Deny fails here, not per request
         app.listen(Number(PORT), '0.0.0.0', () => {
             isAppReady = true;
             safeLog(`Communication Service Production Ready on port ${PORT}`);
         });
     } catch (error: any) {
-        safeError("CRITICAL: Failed to start Communication Service:", error.message);
+        safeError("CRITICAL: Failed to start Communication Service", { error: error?.message });
         process.exit(1);
     }
 };

@@ -1,4 +1,5 @@
 # DR (Disaster Recovery) bucket in us-west-2
+# Objects stay in S3 Standard: Standard-IA and Glacier add minimum-size and minimum-duration fees (free-only, 2026-12-04).
 # Replication target for mediconnect-audit-logs-950110266426
 
 module "s3_dr" {
@@ -16,10 +17,6 @@ module "s3_dr" {
         {
           id                                 = "audit-log-dr-retention"
           noncurrent_version_expiration_days = 2555 # 7 years — HIPAA §164.530(j)
-          transitions = [
-            { days = 90,  storage_class = "STANDARD_IA" },
-            { days = 365, storage_class = "GLACIER" },
-          ]
         },
       ]
     }

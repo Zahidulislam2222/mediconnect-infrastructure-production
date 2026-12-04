@@ -1,15 +1,12 @@
 import PDFDocument from "pdfkit";
 import { PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
-import { SignCommand } from "@aws-sdk/client-kms";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
-import { v4 as uuidv4 } from "uuid";
+import { v4 as uuidv4 } from "uuid";
+
 import { setting } from '../../../shared/settings';
 
-import { 
-    getRegionalS3Client, 
-    getRegionalKMSClient, 
-    getSSMParameter 
-} from '../../../shared/aws-config'; 
+import { getRegionalS3Client } from '../../../shared/aws-config';
+import { signPrescription } from '../../../shared/prescription-signing';
 
 interface PrescriptionData {
     prescriptionId: string;
@@ -41,7 +38,7 @@ export class PDFGenerator {
             Key: s3Key,
             Body: pdfBuffer,
             ContentType: "application/pdf",
-            ServerSideEncryption: "aws:kms" 
+            ServerSideEncryption: "AES256"
         }));
 
         const signedUrl = await getSignedUrl(s3Client, new GetObjectCommand({
@@ -65,26 +62,8 @@ export class PDFGenerator {
     }
 
     private async signData(data: PrescriptionData, region: string): Promise<string> {
-        const parameterPath = "/mediconnect/prod/kms/signing_key_id";
-        // 🟢 FIX: Ensure we explicitly pass `true` for decryption of the secure KMS key ID
-        const kmsKeyId = await getSSMParameter(parameterPath, region, true); 
-        
-        if (!kmsKeyId) {
-            throw new Error(`CRITICAL: KMS Key ID not found in Parameter Store for region: ${region}`);
-        }
-
-        const kmsClient = getRegionalKMSClient(region);
-        const payload = JSON.stringify(data);
-        
-        const command = new SignCommand({
-            KeyId: kmsKeyId, 
-            Message: Buffer.from(payload),
-            MessageType: "RAW",
-            SigningAlgorithm: "RSASSA_PKCS1_V1_5_SHA_256"
-        });
-
-        const response = await kmsClient.send(command);
-        return Buffer.from(response.Signature!).toString('base64');
+        // RSASSA-PKCS1-v1_5 SHA-256 with the regional key from Parameter Store (shared/prescription-signing.ts).
+        return signPrescription(JSON.stringify(data), region);
     }
 
     private createPDFBuffer(data: PrescriptionData, signature: string): Promise<Buffer> {

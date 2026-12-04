@@ -171,7 +171,7 @@ export const createPatient = catchAsync(async (req: Request, res: Response) => {
         meta: { lastUpdated: timestamp, versionId: "1" }
     };
 
-    // 🟢 HIPAA: Encrypt PHI fields at rest using KMS envelope encryption
+    // 🟢 HIPAA: Encrypt PHI fields at rest with field encryption (shared/kms-crypto.ts, AES-256-GCM)
     let encryptedPHI: Record<string, string>;
     try {
         encryptedPHI = await encryptPHI(

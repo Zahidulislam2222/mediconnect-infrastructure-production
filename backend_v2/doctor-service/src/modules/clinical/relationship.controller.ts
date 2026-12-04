@@ -4,7 +4,7 @@ import { QueryCommand } from "@aws-sdk/lib-dynamodb";
 // 🟢 ARCHITECTURE FIX: Use Shared Factory (Prevents Region Lock & Socket Exhaustion)
 import { getRegionalClient } from '../../../../shared/aws-config';
 import { writeAuditLog } from '../../../../shared/audit';
-import { decryptPHI } from '../../../../shared/kms-crypto';
+import { decryptPHI, isPhiCiphertext } from '../../../../shared/kms-crypto';
 import { safeError } from '../../../../shared/logger';
 
 const TABLE_GRAPH = "mediconnect-graph-data";
@@ -50,11 +50,11 @@ export const getRelationships = async (req: Request, res: Response) => {
         // Decrypt encrypted PHI names from graph-data
         for (const item of rawItems) {
             try {
-                if (item.doctorName && item.doctorName.startsWith('phi:kms:')) {
+                if (isPhiCiphertext(item.doctorName)) {
                     const decrypted = await decryptPHI({ doctorName: item.doctorName }, userRegion);
                     item.doctorName = decrypted.doctorName || item.doctorName;
                 }
-                if (item.patientName && item.patientName.startsWith('phi:kms:')) {
+                if (isPhiCiphertext(item.patientName)) {
                     const decrypted = await decryptPHI({ patientName: item.patientName }, userRegion);
                     item.patientName = decrypted.patientName || item.patientName;
                 }

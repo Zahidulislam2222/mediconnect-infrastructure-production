@@ -115,7 +115,7 @@ export const createDoctor = catchAsync(async (req: Request, res: Response) => {
         })) : [],
     };
 
-    // 🟢 FIX #8: Encrypt PHI (doctor name) at rest using KMS envelope encryption
+    // 🟢 FIX #8: Encrypt PHI (doctor name) at rest with field encryption (shared/kms-crypto.ts, AES-256-GCM)
     let encryptedName: string;
     try {
         const encryptedPHI = await encryptPHI({ name }, region);
@@ -668,10 +668,10 @@ export const googleCallback = catchAsync(async (req: Request, res: Response) => 
     const { tokens } = await oauth2Client.getToken(code as string);
 
     if (tokens.refresh_token) {
-        // ─── KMS ENCRYPTION FIX ─────────────────────────────────────────────
+        // ─── FIELD ENCRYPTION FIX ───────────────────────────────────────────
         // ORIGINAL: Refresh token stored as plaintext in DynamoDB.
         // RISK: Anyone with DB access could hijack doctors' Google Calendars.
-        // FIX: Encrypt with KMS before writing. Stored as "kms:<base64>".
+        // FIX: Encrypt before writing. Stored as "aes1:<keyId>:<base64>" (legacy values: "kms:<base64>").
         // ─────────────────────────────────────────────────────────────────────
         const region = extractRegion(req) as string;
         const encryptedToken = await encryptToken(tokens.refresh_token, region);

@@ -252,12 +252,13 @@ else
   AWS_RESULT=1
 fi
 
-# S3 KMS encryption (Finding #7)
+# S3 encryption at rest (Finding #7). Since 2026-12-04 (owner free-only decision D1) S3-managed keys (AES256)
+# replace the paid customer KMS key.
 S3_ENC=$(MSYS_NO_PATHCONV=1 aws s3api get-bucket-encryption --bucket mediconnect-patient-data --query 'ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm' --output text 2>/dev/null || echo "ERROR")
-if [ "$S3_ENC" = "aws:kms" ]; then
-  echo -e "    #7  S3 KMS encryption:             [${PASS}]"
+if [ "$S3_ENC" = "AES256" ]; then
+  echo -e "    #7  S3 encryption (SSE-S3):        [${PASS}]"
 else
-  echo -e "    #7  S3 KMS encryption:             [${FAIL}] Got: ${S3_ENC}"
+  echo -e "    #7  S3 encryption (SSE-S3):        [${FAIL}] Got: ${S3_ENC}"
   AWS_RESULT=1
 fi
 
@@ -335,13 +336,18 @@ else
   AWS_RESULT=1
 fi
 
-# KMS key (Finding #17)
-KMS_KEY=$(MSYS_NO_PATHCONV=1 aws kms list-aliases --region us-east-1 --output text 2>/dev/null | grep -c "mediconnect-phi-encryption" || true)
-KMS_KEY=$(echo "${KMS_KEY:-0}" | tr -d '[:space:]')
-if [ "$KMS_KEY" -ge 1 ]; then
-  echo -e "    #17 KMS PHI encryption key:        [${PASS}]"
+# PHI data key (Finding #17). Since 2026-12-04 the key is a free SSM SecureString in both regions (metadata only;
+# the value is never read here). The paid KMS key is retired.
+PHI_KEY=0
+for KEY_REGION in us-east-1 eu-central-1; do
+  FOUND=$(MSYS_NO_PATHCONV=1 aws ssm describe-parameters --region "$KEY_REGION" --parameter-filters "Key=Name,Values=/mediconnect/prod/crypto/phi_data_key" --query 'Parameters[?Type==`SecureString`] | length(@)' --output text 2>/dev/null || echo 0)
+  FOUND=$(echo "${FOUND:-0}" | tr -d '[:space:]')
+  [ "$FOUND" = "1" ] && PHI_KEY=$((PHI_KEY + 1))
+done
+if [ "$PHI_KEY" -eq 2 ]; then
+  echo -e "    #17 PHI data key (SSM, 2 regions): [${PASS}]"
 else
-  echo -e "    #17 KMS PHI encryption key:        [${FAIL}] Not found"
+  echo -e "    #17 PHI data key (SSM, 2 regions): [${FAIL}] Found in ${PHI_KEY}/2 regions"
   AWS_RESULT=1
 fi
 
