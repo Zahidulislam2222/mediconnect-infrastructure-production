@@ -359,6 +359,7 @@ dynamodb:
     app_files: [backend_v2/communication-service]
     env_var: TABLE_CHAT_SESSIONS
     status: ACTIVE_REGIONAL
+    access: "mediconnect-comm-role inline assistant-chatbot-tables: Query, PutItem (both regions), 2026-12-06 assistant release"
     live_verification: "Owner-authorized creation completed in both regions; all120 native table-contract checks passed; follow-up targeted plan zero changes"
 
   - name: mediconnect-chatbot-usage
@@ -366,6 +367,8 @@ dynamodb:
     app_files: [backend_v2/communication-service]
     env_var: TABLE_CHATBOT_USAGE
     status: ACTIVE_REGIONAL
+    access: "mediconnect-comm-role inline assistant-chatbot-tables: GetItem, UpdateItem (both regions), 2026-12-06 assistant release"
+    ai_ledgers: "US rows system#ai-daily-calls (daily, TTL AI_USAGE_COUNTER_TTL_DAYS) and system#ai-build-eval/all-time (no TTL, never deleted); no personal data"
     live_verification: "Owner-authorized creation completed in both regions; all120 native table-contract checks passed; follow-up targeted plan zero changes"
 
   # -- Tables only in TF (no app code reference found via grep) --
@@ -750,6 +753,24 @@ crypto:
     tf_file: environments/prod/crypto-keys.tf (read scope only)
     app_files: [backend_v2/shared/prescription-signing.ts]
     readers: [mediconnect-doctor-role]
+    regions: [us-east-1, eu-central-1]
+    status: OK
+
+  - path: /mediconnect/prod/ai/anthropic_api_key
+    type: SecureString (aws/ssm), Standard tier, created outside Terraform 2026-12-06 (value never in state)
+    tf_file: none
+    app_files: [backend_v2/communication-service/src/utils/ai-provider.ts]
+    env_var: AI_ANTHROPIC_KEY_PARAMETER
+    readers: [mediconnect-comm-role (existing SSMAccess on /mediconnect/prod/*)]
+    regions: [us-east-1, eu-central-1]
+    status: OK
+
+  - path: /mediconnect/prod/ai/openrouter_api_key
+    type: SecureString (aws/ssm), Standard tier, created outside Terraform 2026-12-06 (value never in state)
+    tf_file: none
+    app_files: [backend_v2/communication-service/src/utils/ai-provider.ts]
+    env_var: AI_OPENROUTER_KEY_PARAMETER
+    readers: [mediconnect-comm-role (existing SSMAccess on /mediconnect/prod/*)]
     regions: [us-east-1, eu-central-1]
     status: OK
 
