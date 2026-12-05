@@ -12,7 +12,7 @@ for (const line of (await readFile(new URL('../.env.example', import.meta.url), 
 process.env.AWS_EC2_METADATA_DISABLED = 'true';
 process.env.COGNITO_USER_POOL_ID_US = 'us-east-1_test';
 process.env.COGNITO_USER_POOL_ID_EU = 'eu-central-1_test';
-process.env.TABLE_GRAPH = 'test-graph'; process.env.DYNAMO_TABLE = 'test-patients';
+process.env.TABLE_GRAPH = 'test-graph'; process.env.DYNAMO_TABLE = 'test-patients'; process.env.TABLE_PATIENTS = 'test-patients';
 const require = createRequire(new URL('../patient-service/package.json', import.meta.url));
 const { Server } = require('socket.io');
 const { io: client } = require('socket.io-client');

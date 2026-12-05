@@ -12,9 +12,22 @@ import { getRegionalClient } from '../../../../shared/aws-config';
 import { writeAuditLog } from '../../../../shared/audit';
 import { validateUSCore } from '../../../../shared/us-core-profiles';
 import { setting } from '../../../../shared/settings';
+import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
+import { safeError } from '../../../../shared/logger';
+import { decryptPHI } from '../../../../shared/kms-crypto';
 
 const TABLE_REFERRALS = setting("TABLE_REFERRALS");
 const TABLE_DOCTORS = setting("DYNAMO_TABLE_DOCTORS");
+
+/** "Dr. <name>" from the doctors table (key doctorId; the name is stored encrypted), or '' when unknown.
+ * The lookups used the key { cognitoSub } and firstName/lastName, which the live table does not have, so every
+ * referral creation failed with a key validation error (T8-45, 2026-12-05). */
+async function doctorDisplayName(db: ReturnType<typeof getRegionalClient>, doctorId: string, region: string): Promise<string> {
+    const { Item: doctor } = await db.send(new GetCommand({ TableName: TABLE_DOCTORS, Key: { doctorId } }));
+    if (!doctor?.name) return '';
+    const { name } = await decryptPHI({ name: doctor.name }, region);
+    return name ? `Dr. ${String(name).replace(/^Dr\.?\s+/i, '')}` : '';
+}
 
 const extractRegion = (req: Request): string => requestJurisdiction(req);
 
@@ -95,6 +108,7 @@ export const createReferral = async (req: Request, res: Response) => {
         if (!patientId || !specialtyCode) {
             return res.status(400).json({ error: 'patientId and specialtyCode are required' });
         }
+        if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
 
         const specialty = REFERRAL_SPECIALTIES.find(s => s.code === specialtyCode);
         if (!specialty) {
@@ -105,21 +119,10 @@ export const createReferral = async (req: Request, res: Response) => {
         }
 
         // Look up target doctor name if provided
-        let targetDoctorName = '';
-        if (targetDoctorId) {
-            const { Item: doctor } = await db.send(new GetCommand({
-                TableName: TABLE_DOCTORS,
-                Key: { cognitoSub: targetDoctorId },
-            }));
-            targetDoctorName = doctor ? `Dr. ${doctor.firstName} ${doctor.lastName}` : '';
-        }
+        const targetDoctorName = targetDoctorId ? await doctorDisplayName(db, targetDoctorId, region) : '';
 
         // Look up requesting doctor name
-        const { Item: requestingDoc } = await db.send(new GetCommand({
-            TableName: TABLE_DOCTORS,
-            Key: { cognitoSub: user.id },
-        }));
-        const requestingDoctorName = requestingDoc ? `Dr. ${requestingDoc.firstName} ${requestingDoc.lastName}` : '';
+        const requestingDoctorName = await doctorDisplayName(db, user.id, region);
 
         const referralId = uuidv4();
         const now = new Date().toISOString();
@@ -161,7 +164,8 @@ export const createReferral = async (req: Request, res: Response) => {
         res.status(201).json(fhirServiceRequest);
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to create referral', details: error.message });
+        safeError('Failed to create referral', error);
+        res.status(500).json({ error: 'Failed to create referral' });
     }
 };
 
@@ -171,6 +175,7 @@ export const getPatientReferrals = async (req: Request, res: Response) => {
     try {
         const { patientId } = req.params;
         const { status } = req.query;
+        if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
         const region = extractRegion(req);
         const db = getRegionalClient(region);
 
@@ -194,7 +199,8 @@ export const getPatientReferrals = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to get referrals', details: error.message });
+        safeError('Failed to get referrals', error);
+        res.status(500).json({ error: 'Failed to get referrals' });
     }
 };
 
@@ -219,7 +225,8 @@ export const getIncomingReferrals = async (req: Request, res: Response) => {
         res.json({ resourceType: 'Bundle', type: 'searchset', total: referrals.length, entry: referrals });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to get incoming referrals', details: error.message });
+        safeError('Failed to get incoming referrals', error);
+        res.status(500).json({ error: 'Failed to get incoming referrals' });
     }
 };
 
@@ -238,6 +245,8 @@ export const updateReferral = async (req: Request, res: Response) => {
         }));
 
         if (!existing) return res.status(404).json({ error: 'Referral not found' });
+        if (!user?.isDoctor) return res.status(403).json({ error: 'Only doctors can update referrals' });
+        if (!await requirePatientClinicalAccess(req as any, res, existing.patientId)) return;
 
         const { status, clinicalNotes, targetDoctorId } = req.body;
         const now = new Date().toISOString();
@@ -270,13 +279,10 @@ export const updateReferral = async (req: Request, res: Response) => {
             updates.push('targetDoctorId = :td');
             values[':td'] = targetDoctorId;
 
-            const { Item: doc } = await db.send(new GetCommand({
-                TableName: TABLE_DOCTORS,
-                Key: { cognitoSub: targetDoctorId },
-            }));
-            if (doc) {
+            const targetDoctorName = await doctorDisplayName(db, targetDoctorId, region);
+            if (targetDoctorName) {
                 updates.push('targetDoctorName = :tdn');
-                values[':tdn'] = `Dr. ${doc.firstName} ${doc.lastName}`;
+                values[':tdn'] = targetDoctorName;
             }
         }
 
@@ -294,7 +300,8 @@ export const updateReferral = async (req: Request, res: Response) => {
         res.json(toFHIRServiceRequest(updated));
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to update referral', details: error.message });
+        safeError('Failed to update referral', error);
+        res.status(500).json({ error: 'Failed to update referral' });
     }
 };
 

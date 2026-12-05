@@ -33,7 +33,8 @@ export async function canReadPatientClinicalData(req: PatientAccessContext, pati
     if (relationship.Item?.relationship !== 'isTreatedBy') return false;
   }
   const profile = await db.send(new GetCommand({
-    TableName: setting('DYNAMO_TABLE'), Key: { patientId },
+    // TABLE_PATIENTS is the patients table in every service; DYNAMO_TABLE is the doctors table in doctor-service.
+    TableName: setting('TABLE_PATIENTS'), Key: { patientId },
     ProjectionExpression: 'isIdentityVerified, erasure', ConsistentRead: true,
   }));
   return profile.Item?.isIdentityVerified === true &&

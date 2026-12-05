@@ -108,7 +108,7 @@ export const handleEhrAction = async (req: Request, res: Response) => {
     if (!isDoctor) {
         try {
             const docCheck = await regionalDb.send(new GetCommand({
-                TableName: "mediconnect-doctors",
+                TableName: setting("DYNAMO_TABLE_DOCTORS"),
                 Key: { doctorId: authUser.sub }
             }));
             if (docCheck.Item) isDoctor = true;

@@ -11,6 +11,7 @@ for (const line of (await readFile(new URL('../.env.example', import.meta.url), 
 process.env.AWS_EC2_METADATA_DISABLED = 'true';
 process.env.TABLE_GRAPH = 'test-graph';
 process.env.DYNAMO_TABLE = 'test-patients';
+process.env.TABLE_PATIENTS = 'test-patients';
 process.env.DYNAMO_TABLE_VITALS = 'test-vitals';
 const require = createRequire(new URL('../patient-service/package.json', import.meta.url));
 const express = require('express');

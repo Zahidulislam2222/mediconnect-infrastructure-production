@@ -4,9 +4,12 @@ import { getRegionalClient } from '../../../../shared/aws-config';
 import { PutCommand, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { writeAuditLog } from '../../../../shared/audit';
 import { safeLog, safeError } from '../../../../shared/logger';
+import { optionalSetting } from '../../../../shared/settings';
 
 const RXNORM_BASE = "https://rxnav.nlm.nih.gov/REST";
-const TABLE_DRUG_CACHE = "mediconnect-drug-cache";
+// Optional cache table. The hardcoded table did not exist live, so every lookup failed silently and went to the API
+// (T8-45); with no table configured the cache is skipped.
+const drugCacheTable = (): string | undefined => optionalSetting("TABLE_DRUG_CACHE");
 const CACHE_TTL_HOURS = 24;
 
 const extractRegion = (req: Request): string => requestJurisdiction(req);
@@ -41,10 +44,12 @@ function mapSeverity(description: string): "critical" | "high" | "moderate" | "l
 // --- Cache helpers ---
 
 async function getCachedDrug(rxcui: string, region: string): Promise<any | null> {
+    const TableName = drugCacheTable();
+    if (!TableName) return null;
     try {
         const db = getRegionalClient(region);
         const res = await db.send(new GetCommand({
-            TableName: TABLE_DRUG_CACHE,
+            TableName,
             Key: { cacheKey: `rxcui:${rxcui}` }
         }));
         if (res.Item && res.Item.expiresAt > Math.floor(Date.now() / 1000)) {
@@ -55,10 +60,12 @@ async function getCachedDrug(rxcui: string, region: string): Promise<any | null>
 }
 
 async function setCachedDrug(rxcui: string, data: any, region: string): Promise<void> {
+    const TableName = drugCacheTable();
+    if (!TableName) return;
     try {
         const db = getRegionalClient(region);
         await db.send(new PutCommand({
-            TableName: TABLE_DRUG_CACHE,
+            TableName,
             Item: {
                 cacheKey: `rxcui:${rxcui}`,
                 data,

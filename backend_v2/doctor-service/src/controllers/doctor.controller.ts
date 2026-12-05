@@ -12,6 +12,7 @@ import { PutCommand, GetCommand, UpdateCommand, ScanCommand, QueryCommand, Delet
 import { getRegionalClient, getRegionalS3Client, getRegionalRekognitionClient, getRegionalSNSClient, getRegionalSESClient, getRegionalCognitoClient } from '../../../shared/aws-config';
 import { encryptToken, decryptToken, encryptPHI, decryptPHI } from '../../../shared/kms-crypto';
 import { writeAuditLog } from '../../../shared/audit';
+import { PATIENT_ROWS_TABLES, rowPrimaryKey } from '../../../shared/patient-data-tables';
 import jwt from 'jsonwebtoken';
 import { GoogleAuth } from "google-auth-library";
 import { loadAnalyticsRow, loadAnalyticsRows, AnalyticsRow } from '../../../shared/analytics-sink';
@@ -1062,7 +1063,8 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         for (const recon of reconciliations) {
             await docClient.send(new UpdateCommand({
                 TableName: reconTable,
-                Key: { reconId: (recon as any).reconId },
+                // Full live key (reconId + patientId): the key without patientId was rejected and swallowed (T8-45).
+                Key: rowPrimaryKey(PATIENT_ROWS_TABLES.medicationReconciliations, recon as Record<string, unknown>),
                 UpdateExpression: 'SET performedBy = :anonId, lastUpdated = :now',
                 ExpressionAttributeValues: {
                     ':anonId': 'ANONYMIZED',
@@ -1109,7 +1111,8 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         for (const ecr of ecrReports) {
             await docClient.send(new UpdateCommand({
                 TableName: ecrTable,
-                Key: { reportId: (ecr as any).reportId },
+                // Full live key (reportId + patientId), as above (T8-45).
+                Key: rowPrimaryKey(PATIENT_ROWS_TABLES.ecrReports, ecr as Record<string, unknown>),
                 UpdateExpression: 'SET submittingDoctorId = :anonId, submittingDoctorName = :anon, lastUpdated = :now',
                 ExpressionAttributeValues: {
                     ':anonId': 'ANONYMIZED',

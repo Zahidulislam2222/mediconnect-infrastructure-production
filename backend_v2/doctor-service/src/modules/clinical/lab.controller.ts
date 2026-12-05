@@ -14,6 +14,7 @@ import { validateUSCore } from '../../../../shared/us-core-profiles';
 import { safeError } from '../../../../shared/logger';
 import { publishEvent, EventType } from '../../../../shared/event-bus';
 import { setting } from '../../../../shared/settings';
+import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
 
 const TABLE = setting("TABLE_LAB_ORDERS");
 
@@ -159,6 +160,7 @@ export const createLabOrder = async (req: Request, res: Response) => {
         if (!patientId || !tests || !Array.isArray(tests) || tests.length === 0) {
             return res.status(400).json({ error: 'patientId and tests array are required' });
         }
+        if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
 
         // Validate test LOINC codes
         const resolvedTests: any[] = [];
@@ -315,9 +317,11 @@ export const getLabOrder = async (req: Request, res: Response) => {
         const region = extractRegion(req);
 
         const db = getRegionalClient(region);
-        const { Items = [] } = await db.send(new ScanCommand({
+        // orderId is the table's hash key: query it. A Scan with Limit 1 applies the limit before the filter, so it found
+        // the order only when it happened to be the first item scanned (T8-45).
+        const { Items = [] } = await db.send(new QueryCommand({
             TableName: TABLE,
-            FilterExpression: 'orderId = :oid',
+            KeyConditionExpression: 'orderId = :oid',
             ExpressionAttributeValues: { ':oid': orderId },
             Limit: 1,
         }));
@@ -363,9 +367,11 @@ export const submitLabResults = async (req: Request, res: Response) => {
         const db = getRegionalClient(region);
 
         // Find the order
-        const { Items = [] } = await db.send(new ScanCommand({
+        // orderId is the table's hash key: query it. A Scan with Limit 1 applies the limit before the filter, so it found
+        // the order only when it happened to be the first item scanned (T8-45).
+        const { Items = [] } = await db.send(new QueryCommand({
             TableName: TABLE,
-            FilterExpression: 'orderId = :oid',
+            KeyConditionExpression: 'orderId = :oid',
             ExpressionAttributeValues: { ':oid': orderId },
             Limit: 1,
         }));
@@ -375,6 +381,8 @@ export const submitLabResults = async (req: Request, res: Response) => {
         }
 
         const order = Items[0] as any;
+        // Results belong to the ordering clinician's patient: any signed-in doctor could post them before.
+        if (!await requirePatientClinicalAccess(req as any, res, order.patientId)) return;
         const now = new Date().toISOString();
 
         // ─── US Core DiagnosticReport validation before persisting results ───

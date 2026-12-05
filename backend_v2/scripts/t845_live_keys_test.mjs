@@ -1,0 +1,281 @@
+// T8-45, 2026-12-05: doctor-service and booking-service handlers against a DynamoDB fake that enforces the LIVE key
+// schemas (scripts/fixtures/live-dynamodb-keys.json). Before the fix, referral creation, medication-reconciliation
+// history/detail, prior-authorization and eligibility reads used keys or indexes the live tables do not have, and the lab
+// order lookup used Scan + Limit 1 (the limit applies before the filter). The same change made the reads work, so
+// each patient-scoped route must also refuse a caller who may not see the patient: those cases are asserted too.
+// Every command the fake rejects is recorded, so a handler that swallows the error still fails the test.
+import { test, mock, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
+
+for (const line of (await readFile(new URL('../.env.example', import.meta.url), 'utf8')).split(/\r?\n/)) {
+  const match = line.match(/^([A-Z][A-Z0-9_]*)=(.*)$/);
+  if (match) process.env[match[1]] = match[2] || `test-${match[1].toLowerCase()}`;
+}
+process.env.AWS_EC2_METADATA_DISABLED = 'true';
+delete process.env.REDIS_URL;
+// Live table names per setting (fixture, not literals), so the fake applies each table's live schema.
+const LIVE = JSON.parse(await readFile(new URL('./fixtures/live-table-settings.json', import.meta.url), 'utf8')).settings;
+Object.assign(process.env, LIVE);
+process.env.DYNAMO_TABLE_PATIENTS = LIVE.TABLE_PATIENTS;
+const SCHEMA = JSON.parse(await readFile(new URL('./fixtures/live-dynamodb-keys.json', import.meta.url), 'utf8')).tables;
+
+const doctorRequire = createRequire(new URL('../doctor-service/package.json', import.meta.url));
+const bookingRequire = createRequire(new URL('../booking-service/package.json', import.meta.url));
+const express = doctorRequire('express');
+// Each service compiles its own copy of shared/: both copies are mocked.
+const services = [doctorRequire, bookingRequire].map(load => ({
+  aws: load('./dist/shared/aws-config.js'), audit: load('./dist/shared/audit.js'), crypto: load('./dist/shared/kms-crypto.js'),
+}));
+const referral = doctorRequire('./dist/doctor-service/src/modules/clinical/referral.controller.js');
+const recon = doctorRequire('./dist/doctor-service/src/modules/clinical/med-reconciliation.controller.js');
+const lab = doctorRequire('./dist/doctor-service/src/modules/clinical/lab.controller.js');
+const cds = doctorRequire('./dist/doctor-service/src/modules/clinical/cds-hooks.controller.js');
+const priorAuth = bookingRequire('./dist/booking-service/src/controllers/prior-auth.controller.js');
+const eligibility = bookingRequire('./dist/booking-service/src/controllers/eligibility.controller.js');
+
+const PATIENT = 'test-patient', DOCTOR = 'test-doctor', TARGET = 'test-target', STRANGER = 'test-stranger', OUTSIDER = 'test-outsider';
+const dynamoError = (name, message) => Object.assign(new Error(message), { name });
+
+let tables, rejected;
+const rowsOf = name => { if (!tables.has(name)) tables.set(name, []); return tables.get(name); };
+const schemaOf = name => {
+  const schema = SCHEMA[name];
+  if (!schema) throw dynamoError('ResourceNotFoundException', `Requested resource not found: ${name}`);
+  return schema;
+};
+const sameKey = (schema, row, key) => schema.key.every(attribute => row[attribute] === key[attribute]);
+function assertKey(name, key) {
+  const expected = [...schemaOf(name).key].sort();
+  if (JSON.stringify(Object.keys(key ?? {}).sort()) !== JSON.stringify(expected)) {
+    throw dynamoError('ValidationException', `The provided key element does not match the schema of ${name}`);
+  }
+}
+/** The condition forms these handlers use: =, AND, OR, parentheses. */
+function matches(expression, values = {}, names = {}, row) {
+  if (!expression) return true;
+  const strip = term => term.trim().replace(/^\(+/, '').replace(/\)+$/, '').trim();
+  return expression.split(/\s+OR\s+/i).some(part => part.split(/\s+AND\s+/i).every(raw => {
+    const found = strip(raw).match(/^([#\w.]+)\s*=\s*(:\w+)$/);
+    if (!found) throw new Error('test fake cannot evaluate: ' + raw);
+    return row[names[found[1]] ?? found[1]] === values[found[2]];
+  }));
+}
+const clone = value => structuredClone(value);
+
+function execute(command) {
+  const kind = command.constructor.name;
+  const input = command.input;
+  const schema = schemaOf(input.TableName);
+  const rows = rowsOf(input.TableName);
+  if (kind === 'GetCommand') {
+    assertKey(input.TableName, input.Key);
+    return { Item: clone(rows.find(row => sameKey(schema, row, input.Key))) };
+  }
+  if (kind === 'PutCommand') {
+    for (const attribute of schema.key) if (input.Item[attribute] === undefined) throw dynamoError('ValidationException', `Missing the key ${attribute}`);
+    const index = rows.findIndex(row => sameKey(schema, row, input.Item));
+    if (index >= 0) rows.splice(index, 1);
+    rows.push(clone(input.Item));
+    return {};
+  }
+  if (kind === 'QueryCommand') {
+    const found = input.KeyConditionExpression.match(/^\s*([#\w]+)\s*=\s*(:\w+)\s*$/);
+    if (!found) throw new Error('test fake cannot evaluate key condition: ' + input.KeyConditionExpression);
+    const attribute = input.ExpressionAttributeNames?.[found[1]] ?? found[1];
+    const hash = input.IndexName ? schema.indexes[input.IndexName] : schema.key[0];
+    if (!hash) throw dynamoError('ValidationException', 'The table does not have the specified index: ' + input.IndexName);
+    if (attribute !== hash) throw dynamoError('ValidationException', 'Query condition missed key schema element: ' + hash);
+    const items = rows.filter(row => row[hash] === input.ExpressionAttributeValues[found[2]])
+      .filter(row => matches(input.FilterExpression, input.ExpressionAttributeValues, input.ExpressionAttributeNames, row));
+    return { Items: clone(input.Limit ? items.slice(0, input.Limit) : items) };
+  }
+  if (kind === 'ScanCommand') {
+    // One row per page, so pagination is exercised; Limit applies before the filter, as in DynamoDB.
+    const start = input.ExclusiveStartKey ? rows.findIndex(row => sameKey(schema, row, input.ExclusiveStartKey)) + 1 : 0;
+    const read = rows.slice(start, start + Math.min(input.Limit ?? 1, 1));
+    const last = start + read.length < rows.length ? Object.fromEntries(schema.key.map(a => [a, read.at(-1)[a]])) : undefined;
+    return {
+      Items: clone(read.filter(row => matches(input.FilterExpression, input.ExpressionAttributeValues, input.ExpressionAttributeNames, row))),
+      LastEvaluatedKey: last,
+    };
+  }
+  if (kind === 'UpdateCommand') {
+    assertKey(input.TableName, input.Key);
+    const row = rows.find(candidate => sameKey(schema, candidate, input.Key));
+    if (!row || !matches(input.ConditionExpression, input.ExpressionAttributeValues, input.ExpressionAttributeNames, row)) {
+      if (input.ConditionExpression) throw dynamoError('ConditionalCheckFailedException', 'The conditional request failed');
+    }
+    const target = row ?? (rows.push(clone(input.Key)), rows.at(-1));
+    for (const part of input.UpdateExpression.replace(/^SET /, '').split(/,\s*/)) {
+      const [left, right] = part.split(/\s*=\s*/);
+      const name = input.ExpressionAttributeNames?.[left] ?? left;
+      if (schema.key.includes(name)) throw dynamoError('ValidationException', `Cannot update attribute ${name}. This attribute is part of the key`);
+      target[name] = input.ExpressionAttributeValues[right];
+    }
+    return {};
+  }
+  throw new Error(`test fake does not handle ${kind}`);
+}
+
+beforeEach(() => {
+  rejected = [];
+  tables = new Map();
+  rowsOf(LIVE.TABLE_PATIENTS).push({ patientId: PATIENT, isIdentityVerified: true }, { patientId: OUTSIDER, isIdentityVerified: true });
+  rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).push(
+    { doctorId: DOCTOR, name: 'enc:Mehz', verificationStatus: 'APPROVED' },
+    { doctorId: TARGET, name: 'enc:Dr. Ana Ruiz', verificationStatus: 'APPROVED' },
+    { doctorId: STRANGER, name: 'enc:Not Treating', verificationStatus: 'APPROVED' });
+  rowsOf(LIVE.TABLE_GRAPH).push({ PK: `PATIENT#${PATIENT}`, SK: `DOCTOR#${DOCTOR}`, relationship: 'isTreatedBy' });
+  rowsOf(LIVE.TABLE_MED_RECON).push(
+    { reconId: 'recon-other', patientId: OUTSIDER, createdAt: '2026-12-01T00:00:00Z' },
+    { reconId: 'recon-1', patientId: PATIENT, createdAt: '2026-12-02T00:00:00Z' },
+    { reconId: 'recon-2', patientId: PATIENT, createdAt: '2026-12-03T00:00:00Z' });
+  rowsOf(LIVE.TABLE_LAB_ORDERS).push(
+    { orderId: 'order-other', patientId: OUTSIDER, orderingProviderId: STRANGER },
+    { orderId: 'order-1', patientId: PATIENT, orderingProviderId: DOCTOR, status: 'ordered', tests: [] });
+  rowsOf(LIVE.TABLE_PRIOR_AUTH).push(
+    { authId: 'auth-other', patientId: OUTSIDER, status: 'pending', createdAt: '2026-12-01T00:00:00Z', items: [] },
+    { authId: 'auth-1', patientId: PATIENT, status: 'pending', category: 'imaging', categoryDisplay: 'Imaging',
+      createdAt: '2026-12-02T00:00:00Z', items: [] });
+  rowsOf(LIVE.TABLE_ELIGIBILITY).push(
+    { checkId: 'check-other', patientId: OUTSIDER, createdAt: '2026-12-01T00:00:00Z', result: {} },
+    { checkId: 'check-1', patientId: PATIENT, payerId: 'BCBS-001', createdAt: '2026-12-02T00:00:00Z', result: { eligible: true } });
+  mock.restoreAll();
+  for (const service of services) {
+    mock.method(service.aws, 'getRegionalClient', () => ({ send: async command => {
+      try { return execute(command); } catch (error) {
+        if (error.name !== 'ConditionalCheckFailedException') rejected.push(`${command.constructor.name} ${command.input.TableName}: ${error.message}`);
+        throw error;
+      }
+    } }));
+    mock.method(service.audit, 'writeAuditLog', async () => undefined);
+    mock.method(service.crypto, 'decryptPHI', async fields =>
+      Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, typeof v === 'string' ? v.replace(/^enc:/, '') : v])));
+  }
+});
+
+function app(routes) {
+  const server = express();
+  server.use(express.json());
+  server.use((req, _res, next) => {
+    const id = req.get('x-test-user');
+    req.user = { id, sub: id, region: 'us-east-1', isDoctor: id !== PATIENT && id !== OUTSIDER };
+    next();
+  });
+  for (const [method, path, handler] of routes) server[method](path, handler);
+  return server;
+}
+async function call(server, method, path, user, body) {
+  const listener = server.listen(0, '127.0.0.1'); await once(listener, 'listening');
+  try {
+    const response = await fetch(`http://127.0.0.1:${listener.address().port}${path}`, {
+      method, headers: { 'content-type': 'application/json', 'x-test-user': user }, body: body && JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  } finally { listener.close(); }
+}
+const assertNoRejected = () => assert.deepEqual(rejected, [], 'every command matches the live key schema');
+
+test('referral creation looks doctors up by doctorId and stores their decrypted names', async () => {
+  const server = app([['post', '/referrals', referral.createReferral], ['get', '/referrals/patient/:patientId', referral.getPatientReferrals]]);
+  const created = await call(server, 'POST', '/referrals', DOCTOR, { patientId: PATIENT, specialtyCode: '394579002', targetDoctorId: TARGET });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const stored = rowsOf(LIVE.TABLE_REFERRALS).at(-1);
+  assert.equal(stored.requestingDoctorName, 'Dr. Mehz');
+  assert.equal(stored.targetDoctorName, 'Dr. Ana Ruiz');
+  const listed = await call(server, 'GET', `/referrals/patient/${PATIENT}`, DOCTOR);
+  assert.equal(listed.status, 200);
+  assert.equal(listed.body.total, 1);
+  assertNoRejected();
+});
+
+test('referrals: a doctor who does not treat the patient, or another patient, is refused', async () => {
+  const server = app([['post', '/referrals', referral.createReferral], ['get', '/referrals/patient/:patientId', referral.getPatientReferrals]]);
+  assert.equal((await call(server, 'POST', '/referrals', STRANGER, { patientId: PATIENT, specialtyCode: '394579002' })).status, 403);
+  assert.equal((await call(server, 'GET', `/referrals/patient/${PATIENT}`, OUTSIDER)).status, 403);
+  assert.equal(rowsOf(LIVE.TABLE_REFERRALS).length, 0);
+});
+
+test('medication reconciliation history and detail read the live (reconId, patientId) table', async () => {
+  const server = app([['get', '/med-reconciliation/:patientId', recon.getReconciliationHistory],
+    ['get', '/med-reconciliation/detail/:reconId', recon.getReconciliation]]);
+  const history = await call(server, 'GET', `/med-reconciliation/${PATIENT}`, DOCTOR);
+  assert.equal(history.status, 200, JSON.stringify(history.body));
+  assert.deepEqual(history.body.entry.map(entry => entry.reconId), ['recon-2', 'recon-1'], 'all pages, newest first, own rows only');
+  const detail = await call(server, 'GET', '/med-reconciliation/detail/recon-1', DOCTOR);
+  assert.equal(detail.status, 200);
+  assert.equal(detail.body.reconId, 'recon-1');
+  assert.equal((await call(server, 'GET', '/med-reconciliation/detail/missing', DOCTOR)).status, 404);
+  assertNoRejected();
+});
+
+test('medication reconciliation is refused to callers who may not see the patient', async () => {
+  const server = app([['get', '/med-reconciliation/:patientId', recon.getReconciliationHistory],
+    ['get', '/med-reconciliation/detail/:reconId', recon.getReconciliation]]);
+  assert.equal((await call(server, 'GET', `/med-reconciliation/${PATIENT}`, STRANGER)).status, 403);
+  assert.equal((await call(server, 'GET', `/med-reconciliation/${PATIENT}`, OUTSIDER)).status, 403);
+  assert.equal((await call(server, 'GET', '/med-reconciliation/detail/recon-1', OUTSIDER)).status, 403);
+  assert.equal((await call(server, 'GET', `/med-reconciliation/${PATIENT}`, PATIENT)).status, 200, 'the patient reads their own');
+});
+
+test('a lab order that is not the first row scanned is still found (Query on orderId)', async () => {
+  const server = app([['get', '/lab/orders/:orderId', lab.getLabOrder]]);
+  const found = await call(server, 'GET', '/lab/orders/order-1', DOCTOR);
+  assert.equal(found.status, 200, JSON.stringify(found.body));
+  assert.equal(found.body.order.orderId, 'order-1');
+  assertNoRejected();
+});
+
+test('CDS patient-view reads the patient by patientId and refuses unrelated callers', async () => {
+  const server = app([['post', '/cds-hooks/:hookId', cds.invokeCDSHook]]);
+  const allowed = await call(server, 'POST', '/cds-hooks/mediconnect-patient-alerts', DOCTOR, { context: { patientId: PATIENT } });
+  assert.equal(allowed.status, 200, JSON.stringify(allowed.body));
+  assertNoRejected();
+  assert.equal((await call(server, 'POST', '/cds-hooks/mediconnect-patient-alerts', STRANGER, { context: { patientId: PATIENT } })).status, 403);
+});
+
+test('prior authorizations: list, detail and review use the live (authId, patientId) key', async () => {
+  const server = app([['get', '/prior-auth/:patientId', priorAuth.getPatientPriorAuths],
+    ['get', '/prior-auth/detail/:authId', priorAuth.getPriorAuth], ['put', '/prior-auth/:authId/review', priorAuth.reviewPriorAuth]]);
+  const list = await call(server, 'GET', `/prior-auth/${PATIENT}`, PATIENT);
+  assert.equal(list.status, 200, JSON.stringify(list.body));
+  assert.equal(list.body.total, 1);
+  assert.equal((await call(server, 'GET', '/prior-auth/detail/auth-1', DOCTOR)).status, 200);
+  const reviewed = await call(server, 'PUT', '/prior-auth/auth-1/review', DOCTOR, { decision: 'approved' });
+  assert.equal(reviewed.status, 200, JSON.stringify(reviewed.body));
+  const row = rowsOf(LIVE.TABLE_PRIOR_AUTH).find(candidate => candidate.authId === 'auth-1');
+  assert.equal(row.status, 'approved');
+  assert.equal(row.reviewedBy, DOCTOR);
+  assert.equal((await call(server, 'PUT', '/prior-auth/auth-1/review', DOCTOR, { decision: 'denied' })).status, 400, 'reviewed once');
+  assertNoRejected();
+});
+
+test('prior authorizations are refused to callers who may not see the patient; errors carry no database text', async () => {
+  const server = app([['get', '/prior-auth/:patientId', priorAuth.getPatientPriorAuths],
+    ['get', '/prior-auth/detail/:authId', priorAuth.getPriorAuth], ['put', '/prior-auth/:authId/review', priorAuth.reviewPriorAuth]]);
+  assert.equal((await call(server, 'GET', `/prior-auth/${PATIENT}`, OUTSIDER)).status, 403);
+  assert.equal((await call(server, 'GET', '/prior-auth/detail/auth-1', OUTSIDER)).status, 403);
+  assert.equal((await call(server, 'PUT', '/prior-auth/auth-1/review', STRANGER, { decision: 'approved' })).status, 403);
+  assert.equal(rowsOf(LIVE.TABLE_PRIOR_AUTH).find(row => row.authId === 'auth-1').status, 'pending');
+  const failing = app([['get', '/prior-auth/detail/:authId', priorAuth.getPriorAuth]]);
+  for (const service of services) mock.method(service.aws, 'getRegionalClient', () => ({ send: async () => { throw dynamoError('ValidationException', 'internal detail'); } }));
+  const failed = await call(failing, 'GET', '/prior-auth/detail/auth-1', DOCTOR);
+  assert.equal(failed.status, 500);
+  assert.equal(JSON.stringify(failed.body).includes('internal detail'), false);
+});
+
+test('eligibility history reads the live checkId table, own rows only, and refuses other callers', async () => {
+  const server = app([['get', '/eligibility/:patientId', eligibility.getEligibilityHistory],
+    ['post', '/eligibility/check', eligibility.checkEligibility]]);
+  const history = await call(server, 'GET', `/eligibility/${PATIENT}`, PATIENT);
+  assert.equal(history.status, 200, JSON.stringify(history.body));
+  assert.equal(history.body.total, 1);
+  assertNoRejected();
+  assert.equal((await call(server, 'GET', `/eligibility/${PATIENT}`, OUTSIDER)).status, 403);
+  assert.equal((await call(server, 'POST', '/eligibility/check', OUTSIDER,
+    { patientId: PATIENT, payerId: 'BCBS-001', memberId: 'M-1' })).status, 403);
+  assert.equal(rowsOf(LIVE.TABLE_ELIGIBILITY).length, 2, 'nothing written for a refused caller');
+});

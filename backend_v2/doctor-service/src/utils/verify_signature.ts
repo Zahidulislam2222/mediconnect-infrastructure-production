@@ -19,7 +19,7 @@ async function runPerfectAudit(prescriptionId: string, region: string = "us-east
 
     // 2. Fetch the Clinical Record
     const result = await docClient.send(new GetCommand({
-        TableName: "mediconnect-prescriptions",
+        TableName: requiredEnv("TABLE_PRESCRIPTIONS"),
         Key: { prescriptionId }
     }));
 

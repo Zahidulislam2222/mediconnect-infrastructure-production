@@ -8,11 +8,14 @@ import { requestJurisdiction } from '../../../../shared/region-context';
 
 import { Request, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
-import { PutCommand, QueryCommand, GetCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
+import { PutCommand, QueryCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
 import { getRegionalClient } from '../../../../shared/aws-config';
+import { PATIENT_ROWS_TABLES, patientRowsCommand } from '../../../../shared/patient-data-tables';
 import { writeAuditLog } from '../../../../shared/audit';
 import { validateUSCore } from '../../../../shared/us-core-profiles';
 import { setting } from '../../../../shared/settings';
+import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
+import { safeError } from '../../../../shared/logger';
 
 const TABLE_MED_RECON = setting("TABLE_MED_RECON");
 
@@ -240,6 +243,7 @@ export const performReconciliation = async (req: Request, res: Response) => {
         if (!patientId || !medicationSources || !Array.isArray(medicationSources)) {
             return res.status(400).json({ error: 'patientId and medicationSources[] required' });
         }
+        if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
 
         const reconType = RECON_TYPES.find(t => t.code === reconciliationType) || RECON_TYPES[0];
 
@@ -352,7 +356,8 @@ export const performReconciliation = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Medication reconciliation failed', details: error.message });
+        safeError('Medication reconciliation failed', error);
+        res.status(500).json({ error: 'Medication reconciliation failed' });
     }
 };
 
@@ -361,17 +366,23 @@ export const performReconciliation = async (req: Request, res: Response) => {
 export const getReconciliationHistory = async (req: Request, res: Response) => {
     try {
         const { patientId } = req.params;
+        if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
         const region = extractRegion(req);
         const db = getRegionalClient(region);
 
-        const { Items } = await db.send(new QueryCommand({
-            TableName: TABLE_MED_RECON,
-            IndexName: 'patientId-index',
-            KeyConditionExpression: 'patientId = :pid',
-            ExpressionAttributeValues: { ':pid': patientId },
-        }));
+        // The live table has no patient index (key reconId + patientId), so the Query on 'patientId-index' failed every
+        // time (T8-45); the shared module reads one patient's rows the way the live schema allows, page by page.
+        const Items: any[] = [];
+        let ExclusiveStartKey: Record<string, any> | undefined;
+        do {
+            const command = patientRowsCommand(PATIENT_ROWS_TABLES.medicationReconciliations, patientId);
+            command.input.ExclusiveStartKey = ExclusiveStartKey;
+            const page = await db.send(command as any) as { Items?: any[]; LastEvaluatedKey?: Record<string, any> };
+            Items.push(...(page.Items || []));
+            ExclusiveStartKey = page.LastEvaluatedKey;
+        } while (ExclusiveStartKey);
 
-        const history = (Items || [])
+        const history = Items
             .sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
             .map((r: any) => ({
                 reconId: r.reconId,
@@ -386,7 +397,8 @@ export const getReconciliationHistory = async (req: Request, res: Response) => {
         res.json({ resourceType: 'Bundle', type: 'searchset', total: history.length, entry: history });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to get reconciliation history', details: error.message });
+        safeError('Failed to get reconciliation history', error);
+        res.status(500).json({ error: 'Failed to get reconciliation history' });
     }
 };
 
@@ -398,17 +410,23 @@ export const getReconciliation = async (req: Request, res: Response) => {
         const region = extractRegion(req);
         const db = getRegionalClient(region);
 
-        const { Item } = await db.send(new GetCommand({
+        // Key is reconId + patientId; only reconId is known here, so query the hash key (a Get needs both, T8-45).
+        const { Items: matches } = await db.send(new QueryCommand({
             TableName: TABLE_MED_RECON,
-            Key: { reconId },
+            KeyConditionExpression: 'reconId = :rid',
+            ExpressionAttributeValues: { ':rid': reconId },
+            Limit: 1,
         }));
+        const Item = matches?.[0];
 
         if (!Item) return res.status(404).json({ error: 'Reconciliation not found' });
+        if (!await requirePatientClinicalAccess(req as any, res, Item.patientId)) return;
 
         res.json(Item);
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to get reconciliation', details: error.message });
+        safeError('Failed to get reconciliation', error);
+        res.status(500).json({ error: 'Failed to get reconciliation' });
     }
 };
 

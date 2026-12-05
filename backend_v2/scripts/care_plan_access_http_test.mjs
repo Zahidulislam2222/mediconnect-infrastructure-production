@@ -8,7 +8,7 @@ for (const line of (await readFile(new URL('../.env.example', import.meta.url), 
   if (match) process.env[match[1]] = match[2] || `test-${match[1].toLowerCase()}`;
 }
 process.env.AWS_EC2_METADATA_DISABLED = 'true';
-for (const name of ['TABLE_CAREPLANS', 'TABLE_GRAPH', 'DYNAMO_TABLE', 'DYNAMO_TABLE_DOCTORS']) {
+for (const name of ['TABLE_CAREPLANS', 'TABLE_GRAPH', 'DYNAMO_TABLE', 'DYNAMO_TABLE_DOCTORS', 'TABLE_PATIENTS']) {
   process.env[name] = `test-${name.toLowerCase().replaceAll('_', '-')}`;
 }
 const require = createRequire(new URL('../patient-service/package.json', import.meta.url));
@@ -30,7 +30,7 @@ for (const region of ['US', 'EU']) {
         const input = command.input;
         if (input.TableName === process.env.DYNAMO_TABLE_DOCTORS) return { Item: { verificationStatus: approved ? 'APPROVED' : 'REVOKED' } };
         if (input.TableName === process.env.TABLE_GRAPH) return { Item: linked ? { relationship: 'isTreatedBy' } : undefined };
-        if (input.TableName === process.env.DYNAMO_TABLE) return { Item: { isIdentityVerified: true, erasure: { state: erasureState } } };
+        if (input.TableName === process.env.TABLE_PATIENTS) return { Item: { isIdentityVerified: true, erasure: { state: erasureState } } };
         assert.equal(input.TableName, process.env.TABLE_CAREPLANS);
         if (command.constructor.name === 'QueryCommand') { clinicalQueries++; return { Items: [{ ...plan, patientId: wrongIndexSubject ? 'test-other' : plan.patientId }] }; }
         if (command.constructor.name === 'PutCommand') { writes++; return {}; }
