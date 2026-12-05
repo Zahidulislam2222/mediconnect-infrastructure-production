@@ -553,8 +553,12 @@ test('doctor erasure: personal data and FHIR identifiers wiped, rows anonymized 
     practitionerRole: { code: 'x' } });
   rowsOf(LIVE.TABLE_MED_RECON).push({ reconId: 'recon-by-doctor', patientId: PATIENT, performedBy: DOCTOR });
   const server = app([['delete', '/doctors/:id', doctorController.deleteDoctor]]);
+  const doctorWrites = [];
+  beforeUpdate = input => { if (input.TableName === LIVE.DYNAMO_TABLE_DOCTORS) doctorWrites.push(input.UpdateExpression); };
   const erased = await call(server, 'DELETE', `/doctors/${DOCTOR}`, DOCTOR);
   assert.equal(erased.status, 200, JSON.stringify(erased.body));
+  for (const expression of doctorWrites) assert.match(expression, /gender = :null/, 'both erasure writes clear gender');
+  assert.ok(doctorWrites.length >= 2, 'first and final erasure writes');
   const row = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(candidate => candidate.doctorId === DOCTOR);
   assert.equal(row.verificationStatus, 'DELETED');
   assert.equal(row.email, 'ANONYMIZED_GDPR');
