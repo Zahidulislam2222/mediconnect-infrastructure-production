@@ -206,6 +206,12 @@ export function getPrivacySettings() {
     });
 }
 
+/** Limits on the patient's own privacy requests (patient-service middleware/self-service-privacy.ts). */
+export function getSelfServicePrivacySettings() {
+    return z.object({ exportLimitPerHour: z.coerce.number().int().positive().max(100) })
+        .parse({ exportLimitPerHour: setting('PRIVACY_EXPORT_LIMIT_PER_HOUR') });
+}
+
 const bigQueryIdentifier = z.string().regex(/^[A-Za-z0-9_]+$/);
 const analyticsEndpoint = z.string().url().refine(value => {
     const url = new URL(value);

@@ -20,6 +20,7 @@ import multer from 'multer';
 // 🟢 BOTH MIDDLEWARES IMPORTED HERE
 import { authMiddleware, requireMFA } from '../middleware/auth.middleware';
 import { requireIdentityVerification } from '../middleware/verification.middleware';
+import { ownExportLimiter, requirePatientAccount } from '../middleware/self-service-privacy';
 import { writeAuditLog } from '../../../shared/audit';
 import { getConsent, updateConsent, withdrawConsent } from '../modules/gdpr/consent.controller';
 import { getCoverage } from '../modules/fhir/coverage.controller';
@@ -164,8 +165,8 @@ router.post('/patients/:id/verify-identity', validate({ body: VerifyIdentityBody
 router.get(['/register-patient', '/me'], getProfile);
 // T8-28: access, portability and erasure requests (GDPR Art. 15/17/20) need only the authenticated account. Photo-ID
 // verification is a clinical-feature gate; it must not block a person from getting or erasing their own data.
-router.get('/me/export', exportPatientData);
-router.delete('/me', deleteProfile);
+router.get('/me/export', requirePatientAccount, ownExportLimiter, exportPatientData);
+router.delete('/me', requirePatientAccount, deleteProfile);
 
 // GDPR Consent Management (Art. 7)
 router.get('/me/consent', getConsent);
