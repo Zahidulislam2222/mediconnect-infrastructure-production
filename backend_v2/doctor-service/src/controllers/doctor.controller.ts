@@ -301,20 +301,28 @@ function practitionerRoleOf(doctor: { doctorId: string; specialization?: string;
 }
 
 const SCHEDULE_TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
+/** FHIR R4 days-of-week codes (protocol constant) for the day names the hub stores as schedule keys. */
+const FHIR_DAY_CODES: Record<string, string> = {
+    monday: 'mon', tuesday: 'tue', wednesday: 'wed', thursday: 'thu', friday: 'fri', saturday: 'sat', sunday: 'sun',
+};
 
 /** FHIR availableTime from a stored schedule. The hub saves each day as "HH:MM-HH:MM" or "OFF" (Settings.tsx); older
- * rows may hold { startTime, endTime }. OFF days, nulls and anything malformed are left out, never thrown on, because
- * this runs on every public profile read (T8-53 review: a { Monday: null } schedule must not turn the read into a 500). */
+ * rows may hold { startTime, endTime }. OFF days, nulls, unknown day names, reversed ranges and anything malformed are
+ * left out, never thrown on, because this runs on every public profile read (T8-53 reviews: a { Monday: null } schedule
+ * must not turn the read into a 500; codes are FHIR mon..sun, times FHIR "HH:MM:SS"). */
 function availableTimeOf(schedule: unknown) {
     if (!schedule || typeof schedule !== 'object' || Array.isArray(schedule)) return [];
     const slots: Array<{ daysOfWeek: string[]; availableStartTime: string; availableEndTime: string }> = [];
     for (const [day, value] of Object.entries(schedule as Record<string, unknown>)) {
-        let start: unknown;
-        let end: unknown;
-        if (typeof value === 'string') [start, end] = value.split('-');
-        else if (value && typeof value === 'object') ({ startTime: start, endTime: end } = value as { startTime?: unknown; endTime?: unknown });
-        if (typeof start !== 'string' || typeof end !== 'string' || !SCHEDULE_TIME.test(start) || !SCHEDULE_TIME.test(end)) continue;
-        slots.push({ daysOfWeek: [day.toLowerCase()], availableStartTime: start, availableEndTime: end });
+        const code = Object.prototype.hasOwnProperty.call(FHIR_DAY_CODES, day.toLowerCase()) ? FHIR_DAY_CODES[day.toLowerCase()] : undefined;
+        if (!code) continue;
+        let parts: unknown[] = [];
+        if (typeof value === 'string') parts = value.split('-');
+        else if (value && typeof value === 'object') parts = [(value as { startTime?: unknown }).startTime, (value as { endTime?: unknown }).endTime];
+        if (parts.length !== 2) continue;
+        const [start, end] = parts;
+        if (typeof start !== 'string' || typeof end !== 'string' || !SCHEDULE_TIME.test(start) || !SCHEDULE_TIME.test(end) || start >= end) continue;
+        slots.push({ daysOfWeek: [code], availableStartTime: `${start}:00`, availableEndTime: `${end}:00` });
     }
     return slots;
 }

@@ -713,7 +713,8 @@ test('doctor profile: others see only the public card of an approved doctor; the
     googleRefreshToken: 'phi:aes1:test:TOKEN', erasureIncompleteSteps: [], erasureStartedAt: '2026-01-01T00:00:00Z',
     specialization: 'Cardiology', bio: 'Bio', consultationFee: 50,
     // The hub saves "HH:MM-HH:MM" or "OFF" per day (Settings.tsx); older rows hold objects; a null day must not break reads.
-    schedule: { Monday: '09:00-17:00', Tuesday: 'OFF', Wednesday: null, Thursday: { startTime: '10:00', endTime: '12:00' }, Friday: '9-5' },
+    schedule: { Monday: '09:00-17:00', Tuesday: 'OFF', Wednesday: null, Thursday: { startTime: '10:00', endTime: '12:00' }, Friday: '07:00-9:30', // ordered but not HH:MM: only the time-format check drops it
+      Saturday: '17:00-09:00', Sunday: '09:00-12:00-13:00', Funday: '09:00-10:00' },
     resource: { resourceType: 'Practitioner', id: DOCTOR, telecom: [{ value: 'doctor@example.test' }] } });
   const reads = app([['get', '/doctors/:id', doctorController.getDoctor], ['get', '/register-doctor', doctorController.getDoctor],
     ['get', '/doctors', doctorController.getDoctors]]);
@@ -731,8 +732,9 @@ test('doctor profile: others see only the public card of an approved doctor; the
     assert.equal(seen.body.name, 'Mehz');
     assert.equal(seen.body.practitionerRole.specialty[0].coding[0].display, 'Cardiology');
     assert.deepEqual(seen.body.practitionerRole.availableTime, [
-      { daysOfWeek: ['monday'], availableStartTime: '09:00', availableEndTime: '17:00' },
-      { daysOfWeek: ['thursday'], availableStartTime: '10:00', availableEndTime: '12:00' }], 'OFF, null and malformed days left out');
+      { daysOfWeek: ['mon'], availableStartTime: '09:00:00', availableEndTime: '17:00:00' },
+      { daysOfWeek: ['thu'], availableStartTime: '10:00:00', availableEndTime: '12:00:00' }],
+      'FHIR day codes and times; OFF, null, malformed, reversed, three-part and unknown days left out');
   }
   const publicReads = audits.filter(([actor, target, action, detail]) =>
     actor === PATIENT && target === DOCTOR && action === 'READ_DOCTOR' && detail === 'Public profile viewed');
@@ -765,6 +767,8 @@ test('doctor profile: others see only the public card of an approved doctor; the
   for (const internal of ['googleRefreshToken', 'erasureStartedAt', 'erasureIncompleteSteps']) {
     assert.equal(internal in saved.body.profile, false, `profile save: internal ${internal} is never returned`);
   }
+  assert.equal(saved.body.profile.bio, 'New bio', 'the save answers with the updated row');
+  assert.equal(saved.body.profile.email, 'doctor@example.test', 'the owner keeps their own fields in the save answer');
   assert.ok(rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(row => row.doctorId === DOCTOR).googleRefreshToken, 'the save keeps the stored token');
 
 
@@ -782,6 +786,7 @@ test('doctor profile: others see only the public card of an approved doctor; the
   for (const caller of [PATIENT, DOCTOR]) {
     const failed = await call(reads, 'GET', `/doctors/${DOCTOR}`, caller);
     assert.equal(failed.status, 503, `${caller}: a decrypt failure is 503`);
+    assert.equal(failed.body.code, 'PHI_DECRYPTION_UNAVAILABLE', `${caller}: the 503 is the decrypt failure`);
     assert.doesNotMatch(JSON.stringify(failed.body), secrets, `${caller}: no profile data with the 503`);
   }
 });
