@@ -28,7 +28,7 @@ import { createLabOrder, getLabOrders, getLabOrder, submitLabResults, getLabTest
 import { createReferral, getPatientReferrals, getIncomingReferrals, updateReferral, getReferralSpecialties } from "./referral.controller";
 import { performReconciliation, getReconciliationHistory, getReconciliation, getDrugClasses } from "./med-reconciliation.controller";
 import { requestEmergencyAccess, getActiveOverrides, revokeEmergencyAccess, getEmergencyReasons, emergencyAccessMiddleware } from "../../../../shared/emergency-access";
-import { authMiddleware, patientOwnedPharmacyAuthMiddleware } from "../../middleware/auth.middleware";
+import { authMiddleware, patientOwnedPharmacyAuthMiddleware, patientRecordsAuthMiddleware } from "../../middleware/auth.middleware";
 import { writeAuditLog } from "../../../../shared/audit";
 
 const router = Router();
@@ -80,9 +80,19 @@ const FulfillPrescriptionBody = z.object({
     ),
 });
 
+// Every field the handler reads must be listed: validate() replaces req.body with the parsed object, so unlisted keys
+// (s3Key, note, recordIdToDelete...) used to be dropped and those actions silently failed (T8-45 review 2).
 const HandleEhrActionBody = z.object({
-    action: z.string().min(1, 'Action is required'),
-    patientId: z.string().min(1, 'Patient ID is required'),
+    action: z.enum(['list_records', 'add_clinical_note', 'save_record_metadata', 'delete_record', 'request_upload', 'get_view_url']),
+    // Optional only for get_view_url, which takes the patient from the file key; the handler requires it otherwise.
+    patientId: z.string().min(1).max(128).optional(),
+    s3Key: z.string().min(1).max(1024).optional(),
+    description: z.string().max(2000).optional(),
+    note: z.string().max(20000).optional(),
+    title: z.string().max(500).optional(),
+    recordIdToDelete: z.string().min(1).max(128).optional(),
+    icd10Code: z.string().max(32).optional(),
+    icd10Display: z.string().max(500).optional(),
     recordId: z.string().optional(),
     fileName: z.string().optional(),
     fileType: z.string().optional(),
@@ -244,7 +254,7 @@ router.get("/terminology/snomed/:conceptId/children", authMiddleware, getSNOMEDC
 // 5. EHR & RELATIONSHIPS
 // =============================================================================
 router.get("/ehr/:patientId/scans", authMiddleware, emergencyAccessMiddleware, getPatientScans);
-router.post("/ehr", authMiddleware, validate({ body: HandleEhrActionBody }), handleEhrAction);
+router.post("/ehr", patientRecordsAuthMiddleware, validate({ body: HandleEhrActionBody }), handleEhrAction);
 router.get("/relationships", authMiddleware, emergencyAccessMiddleware, getRelationships);
 
 // =============================================================================

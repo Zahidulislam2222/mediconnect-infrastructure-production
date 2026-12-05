@@ -32,6 +32,11 @@ export async function canReadPatientClinicalData(req: PatientAccessContext, pati
     }));
     if (relationship.Item?.relationship !== 'isTreatedBy') return false;
   }
+  return isPatientRecordOpen(db, patientId);
+}
+
+/** The patient's records may be used: identity verified and no erasure started or done. */
+export async function isPatientRecordOpen(db: { send(command: GetCommand): Promise<{ Item?: Record<string, any> }> }, patientId: string): Promise<boolean> {
   const profile = await db.send(new GetCommand({
     // TABLE_PATIENTS is the patients table in every service; DYNAMO_TABLE is the doctors table in doctor-service.
     TableName: setting('TABLE_PATIENTS'), Key: { patientId },

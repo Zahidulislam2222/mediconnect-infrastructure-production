@@ -7,6 +7,7 @@ import { v4 as uuidv4 } from "uuid";
 import { writeAuditLog } from '../../../../shared/audit';
 import { TABLE_NAMES, setting } from '../../../../shared/settings';
 import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
+import { isApprovedDoctor } from '../../../../shared/emergency-access';
 import { safeError } from '../../../../shared/logger';
 
 // 1. UPLOAD SCAN
@@ -66,7 +67,11 @@ export const getPatientScans = async (req: Request, res: Response) => {
     // The emergency middleware only tags a break-glass override for audit; without one, the shared rule applies
     // (the patient, or an approved clinician with a care link). Before, any signed-in user could read any patient's
     // imaging studies (found 2026-12-05, T8-45 follow-up).
-    if (!(req as any).emergencyOverride && !await requirePatientClinicalAccess(req as any, res, patientId)) return;
+    const override = (req as any).emergencyOverride;
+    // An override is honoured only while its holder is still an approved doctor (suspension ends break-glass at once).
+    const breakGlass = override && await isApprovedDoctor(user.region, user.id).catch(() => false);
+    if (!breakGlass && !await requirePatientClinicalAccess(req as any, res, patientId)) return;
+    res.set('Cache-Control', 'no-store');
 
     const db = getRegionalClient(user.region);
     
@@ -81,9 +86,11 @@ export const getPatientScans = async (req: Request, res: Response) => {
     try {
         const result = await db.send(cmd);
 
-        await writeAuditLog(user.sub, patientId, "READ_IMAGING", `Doctor viewed patient imaging studies`, {
+        await writeAuditLog(user.sub, patientId, breakGlass ? "READ_IMAGING_BREAK_GLASS" : "READ_IMAGING",
+            breakGlass ? `Imaging studies read under emergency override ${override.overrideId}` : `Imaging studies viewed`, {
             region: user.region,
-            ipAddress: (req as any).ip
+            ipAddress: (req as any).ip,
+            ...(breakGlass ? { overrideId: override.overrideId } : {})
         });
 
         res.status(200).json(result.Items);

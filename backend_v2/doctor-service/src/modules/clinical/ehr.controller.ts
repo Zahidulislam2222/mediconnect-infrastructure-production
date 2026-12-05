@@ -98,6 +98,9 @@ export const handleEhrAction = async (req: Request, res: Response) => {
     const s3Client = getRegionalS3Client(userRegion);
     const bucketName = getBucketName(userRegion);
 
+    // The view link names its patient in the file key; getViewUrl applies the shared rule to that patient.
+    if (action === "get_view_url") return getViewUrl(req, res);
+    if (!patientId) return res.status(400).json({ error: "patientId is required" });
     // Patient-scoped: the patient, or an approved clinician with a care link (T8-45). Before, any account with a
     // doctors-table row (approved or not, any patient) passed.
     if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
@@ -130,6 +133,8 @@ export const handleEhrAction = async (req: Request, res: Response) => {
 }
 
             case "add_clinical_note":{
+                // A clinical impression is a clinician's statement: patients may upload files, not author notes.
+                if (authUser.isDoctor !== true) return res.status(403).json({ error: "Only clinicians can add clinical notes" });
                 const { note, title, fileName, icd10Code, icd10Display } = req.body;
                 const noteId = uuidv4();
 
@@ -193,12 +198,19 @@ export const handleEhrAction = async (req: Request, res: Response) => {
                 const recordId = uuidv4();
                 
                 // 🟢 FHIR R4: DocumentReference
+                // US Core requires type and category: without them every upload failed validation (422), so no uploaded
+                // file was ever recorded (found 2026-12-05 by the real-route test). Patient uploads are patient notes.
+                const byClinician = authUser.isDoctor === true;
                 const fhirDocument = {
                     resourceType: "DocumentReference",
                     id: recordId,
                     status: "current",
+                    type: { coding: [byClinician
+                        ? { system: "http://loinc.org", code: "34109-9", display: "Note" }
+                        : { system: "http://loinc.org", code: "51855-5", display: "Patient Note" }] },
+                    category: [{ coding: [{ system: "http://hl7.org/fhir/us/core/CodeSystem/us-core-documentreference-category", code: "clinical-note", display: "Clinical Note" }] }],
                     subject: { reference: `Patient/${patientId}` },
-                    author: [{ reference: `Practitioner/${authUser.sub}` }],
+                    author: [{ reference: byClinician ? `Practitioner/${authUser.sub}` : `Patient/${patientId}` }],
                     description: description || fName,
                     content: [{
                         attachment: { contentType: fileType, url: s3Key, title: fName }
@@ -256,8 +268,6 @@ export const handleEhrAction = async (req: Request, res: Response) => {
             case "request_upload":
                 return getUploadUrl(req, res);
 
-            case "get_view_url":
-                return getViewUrl(req, res);
 
             default:
                 return res.status(400).json({ error: "Invalid Action" });

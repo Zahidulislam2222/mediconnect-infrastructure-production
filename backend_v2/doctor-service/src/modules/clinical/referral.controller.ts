@@ -13,6 +13,7 @@ import { writeAuditLog } from '../../../../shared/audit';
 import { validateUSCore } from '../../../../shared/us-core-profiles';
 import { setting } from '../../../../shared/settings';
 import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
+import { isPatientRecordOpen } from '../../../../shared/patient-access';
 import { safeError } from '../../../../shared/logger';
 import { decryptPHI } from '../../../../shared/kms-crypto';
 
@@ -275,6 +276,14 @@ export const updateReferral = async (req: Request, res: Response) => {
         // care link until the patient books, so any other doctor needs one (T8-45 review finding 4).
         const isParty = [existing.requestingDoctorId, existing.targetDoctorId].includes(user.id) && await isApprovedDoctor(db, user.id);
         if (!isParty && !await requirePatientClinicalAccess(req as any, res, existing.patientId)) return;
+        if (isParty) {
+            // The party shortcut replaces only the care link: the patient must still be verified and not being erased.
+            if (!await isPatientRecordOpen(db, existing.patientId)) {
+                return res.status(403).json({ error: 'Patient access is not authorized' });
+            }
+            await writeAuditLog(user.id, existing.patientId, 'CLINICAL_ACCESS_AUTHORIZED', 'Referral party access authorized',
+                { region, referralId, requirePersistence: true });
+        }
 
         const { status, clinicalNotes, targetDoctorId } = req.body;
         const now = new Date().toISOString();
@@ -304,6 +313,10 @@ export const updateReferral = async (req: Request, res: Response) => {
         }
 
         if (targetDoctorId) {
+            // Only the referring doctor may send the referral elsewhere (no chain of forwarding by each new recipient).
+            if (existing.requestingDoctorId !== user.id) {
+                return res.status(403).json({ error: 'Only the referring doctor can change the receiving doctor' });
+            }
             if (!await isApprovedDoctor(db, targetDoctorId)) {
                 return res.status(400).json({ error: 'The receiving doctor is not an approved doctor' });
             }

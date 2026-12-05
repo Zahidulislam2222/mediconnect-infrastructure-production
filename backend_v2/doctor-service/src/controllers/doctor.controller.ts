@@ -443,7 +443,7 @@ export const updateDoctor = catchAsync(async (req: Request, res: Response) => {
         });
     } catch (dbError: any) {
         safeError("DynamoDB Update Error:", dbError.message);
-        res.status(500).json({ error: "Database update failed", details: dbError.message });
+        res.status(500).json({ error: "Database update failed" });
     }
 });
 
@@ -540,7 +540,7 @@ export const updateSchedule = catchAsync(async (req: Request, res: Response) => 
         res.status(200).json({ message: 'Schedule updated successfully', schedule });
     } catch (dbError: any) {
         safeError("Schedule Update Error:", dbError.message);
-        res.status(500).json({ error: "Schedule update failed", details: dbError.message });
+        res.status(500).json({ error: "Schedule update failed" });
     }
 });
 
@@ -825,9 +825,11 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         await docClient.send(new UpdateCommand({
             TableName: CONFIG.DYNAMO_TABLE,
             Key: { doctorId: id },
-            UpdateExpression: "SET #v = :status, #res = :safeFhir",
-            ExpressionAttributeNames: { "#v": "verificationStatus", "#res": "resource" },
-            ExpressionAttributeValues: { ":status": "DELETED", ":safeFhir": fhirResource }
+            // Personal fields are wiped here, before the long sweeps, and the row says the erasure is still running: a
+            // request cut off by the service timeout leaves no personal data and a visible IN_PROGRESS marker (T8-45 review 2).
+            UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, bio = :null, phone = :null, address = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, erasureIncompleteSteps = :running",
+            ExpressionAttributeNames: { "#v": "verificationStatus", "#res": "resource", "#n": "name", "#e": "email", "#a": "avatar" },
+            ExpressionAttributeValues: { ":status": "DELETED", ":safeFhir": fhirResource, ":del": "ANONYMIZED_GDPR", ":null": null, ":running": ["IN_PROGRESS"] }
         }));
 
         const apptQuery = { Items: await allItems(docClient as any, ExclusiveStartKey => new QueryCommand({ ExclusiveStartKey,
@@ -881,7 +883,7 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
             try {
                 await loadAnalyticsRows('appointments_stream', anonymizationRows, region,
                     { eventKey: JSON.stringify(['doctor-deleted', id]) });
-            } catch (bqErr: any) { safeError("BQ appointment anonymization failed", { error: bqErr.message }); }
+            } catch (bqErr: any) { safeError("BQ appointment anonymization failed", { error: bqErr.message }); incompleteSweeps.push("BQ appointment anonymization failed"); }
         }
     } catch (sweepErr) {
         safeError("Doctor Appointment Sweep Failed", sweepErr);
@@ -932,13 +934,14 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         // BatchWrite in chunks of 25 (DynamoDB limit)
         for (let i = 0; i < graphItems.length; i += 25) {
             const batch = graphItems.slice(i, i + 25);
-            await docClient.send(new BatchWriteCommand({
+            const written = await docClient.send(new BatchWriteCommand({
                 RequestItems: {
                     [graphTable]: batch.map((item: any) => ({
                         DeleteRequest: { Key: { PK: item.PK, SK: item.SK } }
                     }))
                 }
             }));
+            if (Object.keys(written.UnprocessedItems || {}).length > 0) incompleteSweeps.push("Graph-data delete left unprocessed items");
         }
         safeLog(`[GDPR] Deleted ${graphItems.length} graph-data relationships for doctor ${id}.`);
 
@@ -958,7 +961,9 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
                             DeleteRequest: { Key: { PK: item.PK, SK: item.SK } }
                         }))
                     }
-                })));
+                })).then(written => {
+                    if (Object.keys(written.UnprocessedItems || {}).length > 0) incompleteSweeps.push("Reverse graph-data delete left unprocessed items");
+                }));
             }
             await Promise.all(batches);
             safeLog(`[GDPR] Deleted ${reverseGraphScan.Items.length} reverse graph-data entries for doctor ${id}.`);
@@ -1195,10 +1200,11 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
                 safeLog(`[GDPR] Deleted doctor ${id} revenue records from BigQuery analytics_revenue.`);
             } else {
                 safeError("BigQuery analytics_revenue DML DELETE failed", await revenueResponse.text());
+                incompleteSweeps.push("BigQuery analytics_revenue delete failed");
             }
 
             // Delete doctor onboarding logs
-            await fetch(`https://bigquery.googleapis.com/bigquery/v2/projects/${bqProject}/queries`, {
+            const onboardingResponse = await fetch(`https://bigquery.googleapis.com/bigquery/v2/projects/${bqProject}/queries`, {
                 method: "POST",
                 headers: bqHeaders,
                 body: JSON.stringify({
@@ -1212,7 +1218,12 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
                     }]
                 })
             });
-            safeLog(`[GDPR] Deleted doctor ${id} onboarding logs from BigQuery.`);
+            if (onboardingResponse.ok) {
+                safeLog(`[GDPR] Deleted doctor ${id} onboarding logs from BigQuery.`);
+            } else {
+                safeError("BigQuery doctor_onboarding_logs DML DELETE failed", await onboardingResponse.text());
+                incompleteSweeps.push("BigQuery doctor_onboarding_logs delete failed");
+            }
         }
     } catch (bqErr) {
         safeError("BigQuery doctor data cleanup failed", bqErr);
@@ -1224,26 +1235,6 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
     const isEU = region.toUpperCase() === 'EU';
     const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : baseBucket;
 
-    // Final PII wipe (DELETED status + FHIR resource already set at top of cascade)
-    await docClient.send(new UpdateCommand({
-        TableName: CONFIG.DYNAMO_TABLE,
-        Key: { doctorId: id },
-        UpdateExpression: "SET #n = :del, #e = :del, #a = :null, bio = :null, phone = :null, address = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, erasureIncompleteSteps = :inc",
-        ExpressionAttributeNames: {
-            "#n": "name",
-            "#e": "email",
-            "#a": "avatar"
-        },
-        ExpressionAttributeValues: {
-            ":del": "ANONYMIZED_GDPR",
-            ":null": null,
-            ":inc": incompleteSweeps
-        }
-    }));
-    if (incompleteSweeps.length > 0) {
-        await writeAuditLog(authUser.id, id, "DOCTOR_ERASURE_INCOMPLETE",
-            `Erasure steps to retry: ${incompleteSweeps.join('; ')}`, { region });
-    }
 
     // 3. TAG S3 FILES FOR 7-YEAR PURGE (Law 2026)
     const retentionTags = {
@@ -1272,7 +1263,7 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
                 ...retentionTags
             }));
         }
-    } catch (e) { safeLog("Credential tagging failed"); }
+    } catch (e) { safeLog("Credential tagging failed"); incompleteSweeps.push("Credential retention tagging failed"); }
 
     // 4. DELETE BIOMETRIC DATA (Face Photos) IMMEDIATELY
     try {
@@ -1285,7 +1276,7 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
             await regionalS3.send(new PutObjectTaggingCommand({ Bucket: bucketName, Key: key, ...biometricTags }));
             await regionalS3.send(new DeleteObjectCommand({ Bucket: bucketName, Key: key }));
         }
-    } catch (e) { safeLog("Biometric deletion failed"); }
+    } catch (e) { safeLog("Biometric deletion failed"); incompleteSweeps.push("Biometric photo deletion failed"); }
 
     try {
         const regionalSns = getRegionalSNSClient(region);
@@ -1331,8 +1322,30 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         }
     } catch (cognitoErr) {
         safeError("Failed to remove doctor from Cognito Pool", cognitoErr);
+        incompleteSweeps.push("Cognito account deletion failed");
     }
 
+    // Final state: personal fields wiped again (idempotent) and the steps to retry replace the IN_PROGRESS marker, after
+    // every step including S3 and Cognito, so nothing that failed goes unrecorded.
+    await docClient.send(new UpdateCommand({
+        TableName: CONFIG.DYNAMO_TABLE,
+        Key: { doctorId: id },
+        UpdateExpression: "SET #n = :del, #e = :del, #a = :null, bio = :null, phone = :null, address = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, erasureIncompleteSteps = :inc",
+        ExpressionAttributeNames: {
+            "#n": "name",
+            "#e": "email",
+            "#a": "avatar"
+        },
+        ExpressionAttributeValues: {
+            ":del": "ANONYMIZED_GDPR",
+            ":null": null,
+            ":inc": incompleteSweeps
+        }
+    }));
+    if (incompleteSweeps.length > 0) {
+        await writeAuditLog(authUser.id, id, "DOCTOR_ERASURE_INCOMPLETE",
+            `Erasure steps to retry: ${incompleteSweeps.join('; ')}`, { region });
+    }
     await writeAuditLog(id, id, "DELETE_PROFILE", "User invoked GDPR Right to be Forgotten", {
         region,
         ipAddress: req.ip,

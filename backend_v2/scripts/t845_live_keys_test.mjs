@@ -385,3 +385,45 @@ test('imaging scans: refused without the care rule; an approved doctor\'s break-
   assert.ok([200, 201].includes(granted.status), JSON.stringify(granted.body));
   assert.equal((await call(server, 'GET', `/ehr/${PATIENT}/scans`, STRANGER)).status, 200, 'break-glass override honoured');
 });
+
+test('POST /ehr through the real doctor-service router: validation keeps every field, patients may use their vault', async () => {
+  const { CognitoJwtVerifier } = doctorRequire('aws-jwt-verify');
+  // Only the token check is replaced: the real auth middleware, body validation and handler run.
+  mock.method(CognitoJwtVerifier, 'create', () => ({ verify: async token => {
+    const [, user] = token.split(':');
+    return { sub: user, 'cognito:groups': user === PATIENT || user === OUTSIDER ? [] : ['doctor'] };
+  } }));
+  const router = doctorRequire('./dist/doctor-service/src/modules/clinical/clinical.routes.js').default;
+  const server = express(); server.use(express.json()); server.use(router);
+  const listener = server.listen(0, '127.0.0.1'); await once(listener, 'listening');
+  const post = async (user, body) => {
+    const response = await fetch(`http://127.0.0.1:${listener.address().port}/ehr`, { method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer token:${user}`, 'x-user-region': 'us-east-1' },
+      body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() };
+  };
+  try {
+    assert.equal((await post(PATIENT, { action: 'list_records', patientId: PATIENT })).status, 200, 'patient reads own vault');
+    const saved = await post(PATIENT, { action: 'save_record_metadata', patientId: PATIENT, fileName: 'scan.pdf',
+      fileType: 'application/pdf', s3Key: `${PATIENT}/scan.pdf`, description: 'Self-uploaded' });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    const stored = rowsOf(LIVE.TABLE_EHR).find(row => row.s3Key === `${PATIENT}/scan.pdf`);
+    assert.ok(stored, 's3Key survives validation and is stored');
+    assert.equal(stored.description, 'Self-uploaded');
+    const byDoctor = await post(DOCTOR, { action: 'save_record_metadata', patientId: PATIENT, fileName: 'x.pdf',
+      fileType: 'application/pdf', s3Key: `${PATIENT}/x.pdf`, description: 'Imaging uploaded by the doctor' });
+    assert.equal(byDoctor.status, 200, JSON.stringify(byDoctor.body));
+    assert.equal((await post(DOCTOR, { action: 'save_record_metadata', patientId: PATIENT, fileName: 'x.pdf',
+      fileType: 'application/pdf', s3Key: `${OUTSIDER}/x.pdf` })).status, 400);
+    assert.equal((await post(PATIENT, { action: 'add_clinical_note', patientId: PATIENT, note: 'x', fileName: 'x' })).status, 403,
+      'patients do not author clinical notes');
+    const removed = await post(DOCTOR, { action: 'delete_record', patientId: PATIENT, recordIdToDelete: 'note-1' });
+    assert.equal(removed.status, 200, JSON.stringify(removed.body));
+    assert.equal(rowsOf(LIVE.TABLE_EHR).find(row => row.recordId === 'note-1').isDeleted, true, 'recordIdToDelete reaches the handler');
+    assert.equal((await post(STRANGER, { action: 'get_view_url', s3Key: `${PATIENT}/scan.pdf` })).status, 403,
+      'a view link without patientId passes validation and meets the shared rule');
+    assert.equal((await post(OUTSIDER, { action: 'list_records', patientId: PATIENT })).status, 403);
+    assert.equal((await post(DOCTOR, { action: 'unknown_action', patientId: PATIENT })).status, 400);
+    assertNoRejected();
+  } finally { listener.close(); }
+});

@@ -143,7 +143,7 @@ export async function createSubscription(req: Request, res: Response) {
         });
     } catch (err: any) {
         safeError('Failed to create subscription', err);
-        res.status(500).json({ error: 'SUBSCRIPTION_CREATE_FAILED', message: err.message });
+        res.status(500).json({ error: 'SUBSCRIPTION_CREATE_FAILED' });
     }
 }
 
@@ -195,7 +195,7 @@ export async function cancelSubscription(req: Request, res: Response) {
         });
     } catch (err: any) {
         safeError('Failed to cancel subscription', err);
-        res.status(500).json({ error: 'CANCEL_FAILED', message: err.message });
+        res.status(500).json({ error: 'CANCEL_FAILED' });
     }
 }
 
@@ -259,7 +259,7 @@ export async function upgradeSubscription(req: Request, res: Response) {
         res.json({ message: `Upgraded to ${plan.name}`, planId: newPlanId, discountPercent: plan.discountPercent });
     } catch (err: any) {
         safeError('Failed to upgrade subscription', err);
-        res.status(500).json({ error: 'UPGRADE_FAILED', message: err.message });
+        res.status(500).json({ error: 'UPGRADE_FAILED' });
     }
 }
 
@@ -291,7 +291,7 @@ export async function getSubscriptionStatus(req: Request, res: Response) {
         });
     } catch (err: any) {
         safeError('Failed to get subscription status', err);
-        res.status(500).json({ error: 'STATUS_FAILED', message: err.message });
+        res.status(500).json({ error: 'STATUS_FAILED' });
     }
 }
 
@@ -365,7 +365,7 @@ export async function addFamilyMember(req: Request, res: Response) {
         res.json({ message: 'Family member added', memberId, familySize: sub.familyMembers.length + 1 });
     } catch (err: any) {
         safeError('Failed to add family member', err);
-        res.status(500).json({ error: 'FAMILY_ADD_FAILED', message: err.message });
+        res.status(500).json({ error: 'FAMILY_ADD_FAILED' });
     }
 }
 
@@ -409,7 +409,7 @@ export async function removeFamilyMember(req: Request, res: Response) {
         res.json({ message: 'Family member removed', memberId });
     } catch (err: any) {
         safeError('Failed to remove family member', err);
-        res.status(500).json({ error: 'FAMILY_REMOVE_FAILED', message: err.message });
+        res.status(500).json({ error: 'FAMILY_REMOVE_FAILED' });
     }
 }
 
@@ -441,6 +441,6 @@ export async function getCustomerPortal(req: Request, res: Response) {
         res.json({ url: session.url });
     } catch (err: any) {
         safeError('Failed to create portal session', err);
-        res.status(500).json({ error: 'PORTAL_FAILED', message: err.message });
+        res.status(500).json({ error: 'PORTAL_FAILED' });
     }
 }

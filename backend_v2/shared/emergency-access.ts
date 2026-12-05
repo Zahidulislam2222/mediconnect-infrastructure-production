@@ -52,6 +52,16 @@ interface ActiveOverride {
 
 const activeOverrides = new Map<string, ActiveOverride>();
 
+/** Doctor-group membership is set at sign-up, before verification: break-glass needs a currently APPROVED doctor. */
+export async function isApprovedDoctor(region: string, doctorId: unknown): Promise<boolean> {
+    if (typeof doctorId !== 'string' || !doctorId) return false;
+    const doctor = await getRegionalClient(region).send(new GetCommand({
+        TableName: setting('DYNAMO_TABLE_DOCTORS'), Key: { doctorId },
+        ProjectionExpression: 'verificationStatus', ConsistentRead: true,
+    }));
+    return doctor.Item?.verificationStatus === 'APPROVED';
+}
+
 // ─── POST /emergency-access — Request break-glass override ──────────────────
 
 export const requestEmergencyAccess = async (req: Request, res: Response) => {
@@ -68,11 +78,7 @@ export const requestEmergencyAccess = async (req: Request, res: Response) => {
         }
         // Group membership alone is set at sign-up, before any verification: a doctor must also be APPROVED now.
         if (!user.isAdmin) {
-            const doctor = await getRegionalClient(region).send(new GetCommand({
-                TableName: setting('DYNAMO_TABLE_DOCTORS'), Key: { doctorId: user.id },
-                ProjectionExpression: 'verificationStatus', ConsistentRead: true,
-            }));
-            if (doctor.Item?.verificationStatus !== 'APPROVED') {
+            if (!await isApprovedDoctor(region, user.id)) {
                 await writeAuditLog(user.id, 'SYSTEM', 'EMERGENCY_ACCESS_DENIED',
                     'Unapproved provider attempted emergency access request', { region, ipAddress: req.ip });
                 return res.status(403).json({ error: 'Only approved providers can request emergency access' });
@@ -213,11 +219,23 @@ export const getActiveOverrides = async (req: Request, res: Response) => {
     if (!user.isAdmin && !user.isDoctor) {
         return res.status(403).json({ error: 'Access denied' });
     }
+    // A doctor sees only their own overrides, and only while approved; the full list is for administrators.
+    const rawRegion = req.headers['x-user-region'];
+    const region = Array.isArray(rawRegion) ? rawRegion[0] : (rawRegion || 'us-east-1');
+    if (!user.isAdmin) {
+        try {
+            if (!await isApprovedDoctor(region, user.id)) return res.status(403).json({ error: 'Access denied' });
+        } catch (error) {
+            safeError('Emergency override list check failed', error);
+            return res.status(503).json({ error: 'Access verification is temporarily unavailable' });
+        }
+    }
 
     const now = Date.now();
     const active: any[] = [];
 
     for (const [key, override] of activeOverrides) {
+        if (override.expiresAt > now && !user.isAdmin && override.actorId !== user.id) continue;
         if (override.expiresAt > now) {
             active.push({
                 overrideId: override.overrideId,
@@ -249,12 +267,15 @@ export const revokeEmergencyAccess = async (req: Request, res: Response) => {
         if (!user.isAdmin && !user.isDoctor) {
             return res.status(403).json({ error: 'Access denied' });
         }
+        if (!user.isAdmin && !await isApprovedDoctor(region, user.id)) {
+            return res.status(403).json({ error: 'Access denied' });
+        }
 
-        // Find and remove from memory
+        // Find and remove from memory: a doctor may revoke only their own override.
         let found = false;
         let revokedPatientId = '';
         for (const [key, override] of activeOverrides) {
-            if (override.overrideId === overrideId) {
+            if (override.overrideId === overrideId && (user.isAdmin || override.actorId === user.id)) {
                 revokedPatientId = override.patientId;
                 activeOverrides.delete(key);
                 found = true;

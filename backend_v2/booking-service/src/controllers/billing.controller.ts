@@ -74,7 +74,8 @@ export const getPatientBilling = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: error.message });
+        safeError('[BILLING] Request failed', error);
+        res.status(500).json({ error: 'The billing request failed' });
     }
 };
 
