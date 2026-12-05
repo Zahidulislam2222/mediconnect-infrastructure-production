@@ -4,7 +4,8 @@
 // order lookup used Scan + Limit 1 (the limit applies before the filter). The same change made the reads work, so
 // each patient-scoped route must also refuse a caller who may not see the patient: those cases are asserted too.
 // Every command the fake rejects is recorded, so a handler that swallows the error still fails the test.
-import { test, mock, beforeEach } from 'node:test';
+import { test, mock, beforeEach, afterEach } from 'node:test';
+import dns from 'node:dns';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { once } from 'node:events';
@@ -16,14 +17,6 @@ for (const line of (await readFile(new URL('../.env.example', import.meta.url), 
 }
 process.env.AWS_EC2_METADATA_DISABLED = 'true';
 delete process.env.REDIS_URL;
-// Never reach a real AWS account: fake static credentials win over any local profile (a breach alert once reached
-// real SNS from this test and was rejected only because the placeholder topic is invalid).
-process.env.AWS_ACCESS_KEY_ID = 'test-access-key';
-process.env.AWS_SECRET_ACCESS_KEY = 'test-secret-key';
-delete process.env.AWS_PROFILE;
-delete process.env.AWS_SESSION_TOKEN;
-// Any AWS client the mocks miss goes to a closed local port instead of the internet.
-process.env.AWS_ENDPOINT_URL = 'http://127.0.0.1:9';
 // Live table names per setting (fixture, not literals), so the fake applies each table's live schema.
 const LIVE = JSON.parse(await readFile(new URL('./fixtures/live-table-settings.json', import.meta.url), 'utf8')).settings;
 Object.assign(process.env, LIVE);
@@ -54,7 +47,9 @@ const PATIENT = 'test-patient', DOCTOR = 'test-doctor', TARGET = 'test-target', 
 const PENDING = 'test-pending-doctor';
 const dynamoError = (name, message) => Object.assign(new Error(message), { name });
 
-let tables, rejected, beforeUpdate, outbound;
+const realLookup = dns.lookup.bind(dns);
+const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
+let tables, rejected, beforeUpdate, outbound, blockedHosts;
 const rowsOf = name => { if (!tables.has(name)) tables.set(name, []); return tables.get(name); };
 const schemaOf = name => {
   const schema = SCHEMA[name];
@@ -141,6 +136,7 @@ beforeEach(() => {
   rejected = [];
   beforeUpdate = undefined;
   outbound = [];
+  blockedHosts = [];
   tables = new Map();
   rowsOf(LIVE.TABLE_PATIENTS).push({ patientId: PATIENT, isIdentityVerified: true }, { patientId: OUTSIDER, isIdentityVerified: true });
   rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).push(
@@ -167,6 +163,13 @@ beforeEach(() => {
     { checkId: 'check-other', patientId: OUTSIDER, createdAt: '2026-12-01T00:00:00Z', result: {} },
     { checkId: 'check-1', patientId: PATIENT, payerId: 'BCBS-001', createdAt: '2026-12-02T00:00:00Z', result: { eligible: true } });
   mock.restoreAll();
+  // Network guard: a breach alert once reached real AWS SNS from this test (rejected, nothing sent). Every host name
+  // lookup now fails and is recorded, and afterEach fails the test, so no path can leave the machine unnoticed.
+  mock.method(dns, 'lookup', (host, ...args) => {
+    if (LOOPBACK.has(host)) return realLookup(host, ...args);
+    blockedHosts.push(host);
+    process.nextTick(args.at(-1), Object.assign(new Error(`network disabled in test: ${host}`), { code: 'ENOTFOUND' }));
+  });
   for (const service of services) {
     mock.method(service.aws, 'getRegionalClient', () => ({ send: async command => {
       try { return execute(command); } catch (error) {
@@ -185,6 +188,8 @@ beforeEach(() => {
       Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, typeof v === 'string' ? v.replace(/^enc:/, '') : v])));
   }
 });
+
+afterEach(() => assert.deepEqual(blockedHosts, [], 'no network access from these handlers'));
 
 function app(routes) {
   const server = express();
