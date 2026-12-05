@@ -281,8 +281,14 @@ export const updateReferral = async (req: Request, res: Response) => {
             if (!await isPatientRecordOpen(db, existing.patientId)) {
                 return res.status(403).json({ error: 'Patient access is not authorized' });
             }
-            await writeAuditLog(user.id, existing.patientId, 'CLINICAL_ACCESS_AUTHORIZED', 'Referral party access authorized',
-                { region, referralId, requirePersistence: true });
+            try {
+                await writeAuditLog(user.id, existing.patientId, 'CLINICAL_ACCESS_AUTHORIZED', 'Referral party access authorized',
+                    { region, referralId, requirePersistence: true });
+            } catch (auditError) {
+                // Same answer as the shared access rule when the audit store is unavailable (T8-45 review 3, finding 12).
+                safeError('Referral party access audit failed', auditError);
+                return res.status(503).json({ error: 'Access verification is temporarily unavailable' });
+            }
         }
 
         const { status, clinicalNotes, targetDoctorId } = req.body;

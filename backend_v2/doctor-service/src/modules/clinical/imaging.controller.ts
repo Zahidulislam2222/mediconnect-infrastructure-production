@@ -8,6 +8,7 @@ import { writeAuditLog } from '../../../../shared/audit';
 import { TABLE_NAMES, setting } from '../../../../shared/settings';
 import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
 import { isApprovedDoctor } from '../../../../shared/emergency-access';
+import { isPatientRecordOpen } from '../../../../shared/patient-access';
 import { safeError } from '../../../../shared/logger';
 
 // 1. UPLOAD SCAN
@@ -69,7 +70,8 @@ export const getPatientScans = async (req: Request, res: Response) => {
     // imaging studies (found 2026-12-05, T8-45 follow-up).
     const override = (req as any).emergencyOverride;
     // An override is honoured only while its holder is still an approved doctor (suspension ends break-glass at once).
-    const breakGlass = override && await isApprovedDoctor(user.region, user.id).catch(() => false);
+    const breakGlass = override && await isApprovedDoctor(user.region, user.id).catch(() => false)
+        && await isPatientRecordOpen(getRegionalClient(user.region) as any, patientId).catch(() => false);
     if (!breakGlass && !await requirePatientClinicalAccess(req as any, res, patientId)) return;
     res.set('Cache-Control', 'no-store');
 
@@ -90,7 +92,8 @@ export const getPatientScans = async (req: Request, res: Response) => {
             breakGlass ? `Imaging studies read under emergency override ${override.overrideId}` : `Imaging studies viewed`, {
             region: user.region,
             ipAddress: (req as any).ip,
-            ...(breakGlass ? { overrideId: override.overrideId } : {})
+            // A break-glass read is served only once its audit record is stored (same rule as the normal access path).
+            ...(breakGlass ? { overrideId: override.overrideId, requirePersistence: true } : {})
         });
 
         res.status(200).json(result.Items);

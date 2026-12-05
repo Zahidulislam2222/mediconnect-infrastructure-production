@@ -816,22 +816,33 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
     // Sweep steps that failed: recorded on the doctor row and in the audit log, not only in the service log (T8-45).
     const incompleteSweeps: string[] = [];
 
+    // Mark the doctor DELETED and wipe personal data BEFORE any sweep, outside the sweep error handling: if this write
+    // fails nothing destructive has run and the request fails (T8-45 review 3). The stored FHIR resource is replaced by a
+    // minimal one (the original carried the licence identifier and the email in telecom). A run already in progress
+    // (started less than ERASURE_STALE_MS ago) is not restarted; a stale marker from a cut-off run may be resumed.
+    const erasureStartedAt = Date.now();
+    const anonymizedResource = { resourceType: "Practitioner", id, active: false, name: [{ use: "official", text: "ANONYMIZED_GDPR" }] };
     try {
-        // Mark doctor DELETED first (before cascade) — prevents active doctor with partial anonymization on crash
-        const fhirResource = userCheck.Item.resource || {};
-        fhirResource.active = false;
-        fhirResource.name = [{ use: "official", text: "ANONYMIZED_GDPR" }];
-
         await docClient.send(new UpdateCommand({
             TableName: CONFIG.DYNAMO_TABLE,
             Key: { doctorId: id },
-            // Personal fields are wiped here, before the long sweeps, and the row says the erasure is still running: a
-            // request cut off by the service timeout leaves no personal data and a visible IN_PROGRESS marker (T8-45 review 2).
-            UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, bio = :null, phone = :null, address = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, erasureIncompleteSteps = :running",
+            UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, bio = :null, phone = :null, address = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, practitionerRole = :null, erasureIncompleteSteps = :running, erasureStartedAt = :started",
+            ConditionExpression: "attribute_not_exists(erasureStartedAt) OR erasureStartedAt < :stale",
             ExpressionAttributeNames: { "#v": "verificationStatus", "#res": "resource", "#n": "name", "#e": "email", "#a": "avatar" },
-            ExpressionAttributeValues: { ":status": "DELETED", ":safeFhir": fhirResource, ":del": "ANONYMIZED_GDPR", ":null": null, ":running": ["IN_PROGRESS"] }
+            ExpressionAttributeValues: {
+                ":status": "DELETED", ":safeFhir": anonymizedResource, ":del": "ANONYMIZED_GDPR", ":null": null,
+                ":running": ["IN_PROGRESS"], ":started": erasureStartedAt, ":stale": erasureStartedAt - ERASURE_STALE_MS
+            }
         }));
+    } catch (startErr: any) {
+        if (startErr?.name === "ConditionalCheckFailedException") {
+            return res.status(409).json({ error: "Account deletion is already in progress." });
+        }
+        safeError("Doctor erasure could not start", startErr);
+        return res.status(503).json({ error: "Account deletion could not start. Nothing was changed; please try again." });
+    }
 
+    try {
         const apptQuery = { Items: await allItems(docClient as any, ExclusiveStartKey => new QueryCommand({ ExclusiveStartKey,
             TableName: setting("TABLE_APPOINTMENTS"),
             IndexName: "DoctorIndex",
@@ -1321,39 +1332,40 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
             safeLog(`[COMPLIANCE] Doctor Identity ${id} permanently erased from Cognito.`);
         }
     } catch (cognitoErr) {
-        safeError("Failed to remove doctor from Cognito Pool", cognitoErr);
-        incompleteSweeps.push("Cognito account deletion failed");
+        // Already gone (an earlier run deleted it) is the goal state, not a failure.
+        if ((cognitoErr as any)?.name !== "UserNotFoundException") {
+            safeError("Failed to remove doctor from Cognito Pool", cognitoErr);
+            incompleteSweeps.push("Cognito account deletion failed");
+        }
     }
 
-    // Final state: personal fields wiped again (idempotent) and the steps to retry replace the IN_PROGRESS marker, after
-    // every step including S3 and Cognito, so nothing that failed goes unrecorded.
-    await docClient.send(new UpdateCommand({
-        TableName: CONFIG.DYNAMO_TABLE,
-        Key: { doctorId: id },
-        UpdateExpression: "SET #n = :del, #e = :del, #a = :null, bio = :null, phone = :null, address = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, erasureIncompleteSteps = :inc",
-        ExpressionAttributeNames: {
-            "#n": "name",
-            "#e": "email",
-            "#a": "avatar"
-        },
-        ExpressionAttributeValues: {
-            ":del": "ANONYMIZED_GDPR",
-            ":null": null,
-            ":inc": incompleteSweeps
-        }
-    }));
-    if (incompleteSweeps.length > 0) {
-        await writeAuditLog(authUser.id, id, "DOCTOR_ERASURE_INCOMPLETE",
-            `Erasure steps to retry: ${incompleteSweeps.join('; ')}`, { region });
+    // Final state: status, resource and personal fields written again (idempotent) and the steps to retry replace the
+    // IN_PROGRESS marker, after every step including S3 and Cognito. A failure here is logged with the full list and
+    // audited, never lost (the account may already be gone from Cognito, so the doctor cannot retry).
+    try {
+        await docClient.send(new UpdateCommand({
+            TableName: CONFIG.DYNAMO_TABLE,
+            Key: { doctorId: id },
+            UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, bio = :null, phone = :null, address = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, practitionerRole = :null, erasureIncompleteSteps = :inc",
+            ExpressionAttributeNames: { "#v": "verificationStatus", "#res": "resource", "#n": "name", "#e": "email", "#a": "avatar" },
+            ExpressionAttributeValues: { ":status": "DELETED", ":safeFhir": anonymizedResource, ":del": "ANONYMIZED_GDPR", ":null": null, ":inc": incompleteSweeps }
+        }));
+    } catch (finalErr) {
+        safeError("Doctor erasure final record failed", finalErr);
+        incompleteSweeps.push("Final erasure record write failed");
     }
+    if (incompleteSweeps.length > 0) {
+        safeError(`[GDPR] Doctor ${id} erasure incomplete`, { steps: incompleteSweeps });
+        await writeAuditLog(authUser.id, id, "DOCTOR_ERASURE_INCOMPLETE",
+            `Erasure steps to retry: ${incompleteSweeps.join('; ')}`, { region }).catch(auditErr => safeError("Erasure incomplete audit failed", auditErr));
+    }
+    // The erased contact details are not copied into the audit store (T8-45 review 3, finding 13); the doctor id is enough
+    // to link the record. The account is already gone, so a failed audit write is logged rather than failing the request.
     await writeAuditLog(id, id, "DELETE_PROFILE", "User invoked GDPR Right to be Forgotten", {
         region,
         ipAddress: req.ip,
-        lastKnownContact: {
-            email: userCheck.Item.email,
-            phone: userCheck.Item.phone || "N/A"
-        }
-    });
+        incompleteSteps: incompleteSweeps.length
+    }).catch(auditErr => safeError("Erasure audit failed", auditErr));
     logDoctorOnboarding(id, "ACCOUNT_DELETION", "DELETED", region).catch((e: any) => safeError("Failed to log doctor onboarding", e));
 
     // Event bus: doctor account deleted
@@ -1361,6 +1373,9 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
 
     res.status(200).json({ message: "Identity erased. Credentials tagged for legal audit." });
 });
+
+/** A deletion run longer than this is treated as cut off (Cloud Run request timeout is 300 s). */
+const ERASURE_STALE_MS = 15 * 60 * 1000;
 
 const logDoctorOnboarding = async (doctorId: string, eventType: string, status: string, region: string) => {
     try {

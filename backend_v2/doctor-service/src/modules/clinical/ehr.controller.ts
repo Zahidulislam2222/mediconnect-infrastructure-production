@@ -135,7 +135,9 @@ export const handleEhrAction = async (req: Request, res: Response) => {
             case "add_clinical_note":{
                 // A clinical impression is a clinician's statement: patients may upload files, not author notes.
                 if (authUser.isDoctor !== true) return res.status(403).json({ error: "Only clinicians can add clinical notes" });
-                const { note, title, fileName, icd10Code, icd10Display } = req.body;
+                const { note, fileName, icd10Code, icd10Display } = req.body;
+                // The hub sends the note title as fileName.
+                const title = req.body.title || fileName;
                 const noteId = uuidv4();
 
                 const fhirImpression: any = {
@@ -190,7 +192,9 @@ export const handleEhrAction = async (req: Request, res: Response) => {
 }
 
             case "save_record_metadata":{
-                const { fileName: fName, fileType, s3Key, description } = req.body;
+                const { fileName: fName, s3Key, description } = req.body;
+                // Browsers send no type for unknown extensions; US Core needs one, so the upload is recorded as binary.
+                const fileType = req.body.fileType || "application/octet-stream";
                 // A record may only point at this patient's own upload folder.
                 if (typeof s3Key !== 'string' || !s3Key.startsWith(`${patientId}/`)) {
                     return res.status(400).json({ error: "File key does not belong to this patient" });
@@ -250,16 +254,29 @@ export const handleEhrAction = async (req: Request, res: Response) => {
                 if (!recordIdToDelete) return res.status(400).json({ error: "Missing recordId" });
                 
 
-                await regionalDb.send(new UpdateCommand({
-                    TableName: TABLE_EHR,
-                    Key: { patientId, recordId: recordIdToDelete },
-                    UpdateExpression: "SET isDeleted = :true, deletedAt = :now, deletedBy = :who",
-                    ExpressionAttributeValues: {
-                        ":true": true,
-                        ":now": new Date().toISOString(),
-                        ":who": authUser.sub
+                // The record must exist (no phantom rows). A patient may remove only a file they uploaded themselves, never a
+                // clinician's locked note or upload: clinicians would otherwise lose records from their view (T8-45 review 3).
+                const isClinician = authUser.isDoctor === true;
+                try {
+                    await regionalDb.send(new UpdateCommand({
+                        TableName: TABLE_EHR,
+                        Key: { patientId, recordId: recordIdToDelete },
+                        UpdateExpression: "SET isDeleted = :true, deletedAt = :now, deletedBy = :who",
+                        ConditionExpression: isClinician
+                            ? "attribute_exists(recordId)"
+                            : "attribute_exists(recordId) AND uploadedBy = :who AND (attribute_not_exists(isLocked) OR isLocked <> :true)",
+                        ExpressionAttributeValues: {
+                            ":true": true,
+                            ":now": new Date().toISOString(),
+                            ":who": authUser.sub
+                        }
+                    }));
+                } catch (error: any) {
+                    if (error?.name === "ConditionalCheckFailedException") {
+                        return res.status(isClinician ? 404 : 403).json({ error: isClinician ? "Record not found" : "You can remove only files you uploaded" });
                     }
-                }));
+                    throw error;
+                }
 
                 await writeAuditLog(authUser.sub, patientId, "DELETE_RECORD", `Soft deleted record ${recordIdToDelete}`, { region: userRegion, ipAddress: req.ip });
                 return res.json({ success: true, message: "Record removed from view." });

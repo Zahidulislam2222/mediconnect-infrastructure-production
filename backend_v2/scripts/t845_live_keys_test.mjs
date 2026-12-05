@@ -39,6 +39,10 @@ const lab = doctorRequire('./dist/doctor-service/src/modules/clinical/lab.contro
 const cds = doctorRequire('./dist/doctor-service/src/modules/clinical/cds-hooks.controller.js');
 const ehr = doctorRequire('./dist/doctor-service/src/modules/clinical/ehr.controller.js');
 const imaging = doctorRequire('./dist/doctor-service/src/modules/clinical/imaging.controller.js');
+const doctorController = doctorRequire('./dist/doctor-service/src/controllers/doctor.controller.js');
+const { GoogleAuth } = doctorRequire('google-auth-library');
+const analyticsSink = doctorRequire('./dist/shared/analytics-sink.js');
+const eventBus = doctorRequire('./dist/shared/event-bus.js');
 const emergency = doctorRequire('./dist/shared/emergency-access.js');
 const priorAuth = bookingRequire('./dist/booking-service/src/controllers/prior-auth.controller.js');
 const eligibility = bookingRequire('./dist/booking-service/src/controllers/eligibility.controller.js');
@@ -63,12 +67,26 @@ function assertKey(name, key) {
     throw dynamoError('ValidationException', `The provided key element does not match the schema of ${name}`);
   }
 }
-/** The condition forms these handlers use: =, AND, OR, parentheses. */
+/** The condition forms these handlers use: =, <>, <, attribute_(not_)exists, AND, OR, parentheses. */
 function matches(expression, values = {}, names = {}, row) {
   if (!expression) return true;
   const strip = term => term.trim().replace(/^\(+/, '').replace(/\)+$/, '').trim();
+  // Parenthesised OR groups inside an AND chain: evaluate each group first.
+  const groups = [];
+  expression = expression.replace(/\(((?:[^()]|\([^()]*\))*\s+OR\s+(?:[^()]|\([^()]*\))*)\)/gi, (_, inner) => { groups.push(inner); return `__group${groups.length - 1}__`; });
+  const evalTerm = raw => {
+    const group = raw.trim().match(/^__group(\d+)__$/);
+    return group ? matches(groups[Number(group[1])], values, names, row) : null;
+  };
   return expression.split(/\s+OR\s+/i).some(part => part.split(/\s+AND\s+/i).every(raw => {
-    const found = strip(raw).match(/^([#\w.]+)\s*(=|<>)\s*(:\w+)$/);
+    const grouped = evalTerm(raw);
+    if (grouped !== null) return grouped;
+    const exists = raw.trim().match(/^\(*attribute_(not_)?exists\(\s*([#\w.]+)\s*\)\)*$/);
+    const term = strip(raw);
+    if (exists) return (row[names[exists[2]] ?? exists[2]] === undefined) === Boolean(exists[1]);
+    const less = term.match(/^([#\w.]+)\s*<\s*(:\w+)$/);
+    if (less) return row[names[less[1]] ?? less[1]] < values[less[2]];
+    const found = term.match(/^([#\w.]+)\s*(=|<>)\s*(:\w+)$/);
     if (!found) throw new Error('test fake cannot evaluate: ' + raw);
     const equal = row[names[found[1]] ?? found[1]] === values[found[3]];
     return found[2] === '=' ? equal : !equal;
@@ -79,6 +97,19 @@ const clone = value => structuredClone(value);
 function execute(command) {
   const kind = command.constructor.name;
   const input = command.input;
+  if (kind === 'BatchWriteCommand') {
+    for (const [name, requests] of Object.entries(input.RequestItems)) {
+      const schema = schemaOf(name); const rows = rowsOf(name);
+      for (const request of requests) {
+        if (request.DeleteRequest) {
+          assertKey(name, request.DeleteRequest.Key);
+          const index = rows.findIndex(row => sameKey(schema, row, request.DeleteRequest.Key));
+          if (index >= 0) rows.splice(index, 1);
+        }
+      }
+    }
+    return { UnprocessedItems: {} };
+  }
   const schema = schemaOf(input.TableName);
   const rows = rowsOf(input.TableName);
   if (kind === 'GetCommand') {
@@ -117,7 +148,7 @@ function execute(command) {
     assertKey(input.TableName, input.Key);
     beforeUpdate?.(input);
     const row = rows.find(candidate => sameKey(schema, candidate, input.Key));
-    if (!row || !matches(input.ConditionExpression, input.ExpressionAttributeValues, input.ExpressionAttributeNames, row)) {
+    if (!matches(input.ConditionExpression, input.ExpressionAttributeValues, input.ExpressionAttributeNames, row ?? {})) {
       if (input.ConditionExpression) throw dynamoError('ConditionalCheckFailedException', 'The conditional request failed');
     }
     const target = row ?? (rows.push(clone(input.Key)), rows.at(-1));
@@ -158,7 +189,8 @@ beforeEach(() => {
       requestedBy: TARGET, requestingProviderId: TARGET, createdAt: '2026-12-02T00:00:00Z', items: [] },
     { authId: 'auth-own', patientId: PATIENT, status: 'pending', category: 'imaging', categoryDisplay: 'Imaging',
       requestedBy: DOCTOR, requestingProviderId: DOCTOR, createdAt: '2026-12-03T00:00:00Z', items: [] });
-  rowsOf(LIVE.TABLE_EHR).push({ patientId: PATIENT, recordId: 'note-1', type: 'NOTE', summary: 'Synthetic note' });
+  rowsOf(LIVE.TABLE_EHR).push({ patientId: PATIENT, recordId: 'note-1', type: 'NOTE', summary: 'Synthetic note', isLocked: true, uploadedBy: DOCTOR },
+    { patientId: PATIENT, recordId: 'own-file', type: 'DOCUMENT', uploadedBy: PATIENT });
   rowsOf(LIVE.TABLE_ELIGIBILITY).push(
     { checkId: 'check-other', patientId: OUTSIDER, createdAt: '2026-12-01T00:00:00Z', result: {} },
     { checkId: 'check-1', patientId: PATIENT, payerId: 'BCBS-001', createdAt: '2026-12-02T00:00:00Z', result: { eligible: true } });
@@ -170,6 +202,11 @@ beforeEach(() => {
     blockedHosts.push(host);
     process.nextTick(args.at(-1), Object.assign(new Error(`network disabled in test: ${host}`), { code: 'ENOTFOUND' }));
   });
+  // Google and analytics clients are replaced: no local credential file is ever used by these tests.
+  mock.method(GoogleAuth.prototype, 'getClient', async () => { throw new Error('test: Google auth disabled'); });
+  mock.method(analyticsSink, 'loadAnalyticsRows', async () => { outbound.push('loadAnalyticsRows'); });
+  mock.method(analyticsSink, 'loadAnalyticsRow', async () => { outbound.push('loadAnalyticsRow'); });
+  mock.method(eventBus, 'publishEvent', async () => { outbound.push('publishEvent'); });
   for (const service of services) {
     mock.method(service.aws, 'getRegionalClient', () => ({ send: async command => {
       try { return execute(command); } catch (error) {
@@ -356,6 +393,14 @@ test('referrals: the receiving doctor may act on the referral; incoming list nee
   const done = await call(server, 'PUT', `/referrals/${referralId}`, TARGET, { status: 'completed' });
   assert.equal(done.status, 200, JSON.stringify(done.body));
   assert.equal(rowsOf(LIVE.TABLE_REFERRALS).at(-1).status, 'completed');
+  // The party shortcut replaces only the care link: an unverified patient stays closed, and a down audit store gives 503.
+  const patientRow = rowsOf(LIVE.TABLE_PATIENTS).find(row => row.patientId === PATIENT);
+  patientRow.isIdentityVerified = false;
+  assert.equal((await call(server, 'PUT', `/referrals/${referralId}`, TARGET, { status: 'revoked' })).status, 403);
+  patientRow.isIdentityVerified = true;
+  services[0].audit.writeAuditLog.mock.mockImplementation(async () => { throw new Error('audit store unavailable'); });
+  assert.equal((await call(server, 'PUT', `/referrals/${referralId}`, TARGET, { status: 'revoked' })).status, 503);
+  assert.equal(rowsOf(LIVE.TABLE_REFERRALS).at(-1).status, 'completed', 'nothing changed without the audit record');
   assertNoRejected();
 });
 
@@ -426,4 +471,58 @@ test('POST /ehr through the real doctor-service router: validation keeps every f
     assert.equal((await post(DOCTOR, { action: 'unknown_action', patientId: PATIENT })).status, 400);
     assertNoRejected();
   } finally { listener.close(); }
+});
+
+test('EHR delete: a patient removes only their own upload, never a clinician note; no phantom rows', async () => {
+  const server = app([['post', '/ehr', ehr.handleEhrAction]]);
+  assert.equal((await call(server, 'POST', '/ehr', PATIENT, { action: 'delete_record', patientId: PATIENT, recordIdToDelete: 'note-1' })).status, 403);
+  assert.equal(rowsOf(LIVE.TABLE_EHR).find(row => row.recordId === 'note-1').isDeleted, undefined);
+  assert.equal((await call(server, 'POST', '/ehr', PATIENT, { action: 'delete_record', patientId: PATIENT, recordIdToDelete: 'own-file' })).status, 200);
+  assert.equal((await call(server, 'POST', '/ehr', PATIENT, { action: 'delete_record', patientId: PATIENT, recordIdToDelete: 'made-up' })).status, 403);
+  assert.equal((await call(server, 'POST', '/ehr', DOCTOR, { action: 'delete_record', patientId: PATIENT, recordIdToDelete: 'made-up' })).status, 404);
+  assert.equal(rowsOf(LIVE.TABLE_EHR).some(row => row.recordId === 'made-up'), false, 'no phantom row');
+});
+
+test('break-glass: overrides are listed and revoked per holder; a suspended doctor loses the override at once', async () => {
+  const server = app([['get', '/ehr/:patientId/scans', emergency.emergencyAccessMiddleware, imaging.getPatientScans],
+    ['post', '/emergency-access', emergency.requestEmergencyAccess], ['get', '/emergency-access/active', emergency.getActiveOverrides],
+    ['delete', '/emergency-access/:overrideId', emergency.revokeEmergencyAccess]]);
+  rowsOf(LIVE.TABLE_EHR).push({ patientId: PATIENT, recordId: 'scan-2', type: 'IMAGING_STUDY' });
+  const reasonCode = emergency.EMERGENCY_REASONS[0].code;
+  const granted = await call(server, 'POST', '/emergency-access', TARGET, { patientId: PATIENT, reasonCode });
+  assert.ok([200, 201].includes(granted.status), JSON.stringify(granted.body));
+  const overrideId = granted.body.id;
+  assert.ok(overrideId, "the grant returns its id");
+  const othersView = await call(server, 'GET', '/emergency-access/active', STRANGER);
+  assert.equal(othersView.status, 200);
+  assert.equal(othersView.body.overrides.some(o => o.actorId === TARGET), false, 'another doctor does not see it');
+  assert.equal((await call(server, 'GET', '/emergency-access/active', PENDING)).status, 403);
+  assert.equal((await call(server, "DELETE", `/emergency-access/${overrideId}`, STRANGER)).status, 404, 'cannot revoke another doctor\'s override');
+  assert.equal((await call(server, 'GET', `/ehr/${PATIENT}/scans`, TARGET)).status, 200);
+  rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(row => row.doctorId === TARGET).verificationStatus = 'SUSPENDED';
+  assert.equal((await call(server, 'GET', `/ehr/${PATIENT}/scans`, TARGET)).status, 403, 'suspension ends break-glass');
+});
+
+test('doctor erasure: personal data and FHIR identifiers wiped, rows anonymized with live keys, failures recorded, no double run', async () => {
+  const doctor = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(row => row.doctorId === DOCTOR);
+  Object.assign(doctor, { closureStatus: 'APPROVED_FOR_DELETION', email: 'doctor@example.test', licenseNumber: 'LIC-1',
+    resource: { resourceType: 'Practitioner', id: DOCTOR, identifier: [{ value: 'LIC-1' }], telecom: [{ value: 'doctor@example.test' }] },
+    practitionerRole: { code: 'x' } });
+  rowsOf(LIVE.TABLE_MED_RECON).push({ reconId: 'recon-by-doctor', patientId: PATIENT, performedBy: DOCTOR });
+  const server = app([['delete', '/doctors/:id', doctorController.deleteDoctor]]);
+  const erased = await call(server, 'DELETE', `/doctors/${DOCTOR}`, DOCTOR);
+  assert.equal(erased.status, 200, JSON.stringify(erased.body));
+  const row = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(candidate => candidate.doctorId === DOCTOR);
+  assert.equal(row.verificationStatus, 'DELETED');
+  assert.equal(row.email, 'ANONYMIZED_GDPR');
+  assert.equal(row.licenseNumber, null);
+  assert.equal(row.practitionerRole, null);
+  assert.equal(JSON.stringify(row.resource).includes('LIC-1') || JSON.stringify(row.resource).includes('example.test'), false, 'no identifier or telecom left');
+  assert.equal(row.erasureIncompleteSteps.includes('IN_PROGRESS'), false, 'the running marker is replaced at the end');
+  assert.ok(row.erasureIncompleteSteps.some(step => step.startsWith('BigQuery')), 'the unreachable analytics step is recorded');
+  assert.equal(rowsOf(LIVE.TABLE_MED_RECON).find(candidate => candidate.reconId === 'recon-by-doctor').performedBy, 'ANONYMIZED');
+  assert.equal(rowsOf(LIVE.TABLE_GRAPH).some(candidate => candidate.SK === `DOCTOR#${DOCTOR}`), false, 'care links removed');
+  assertNoRejected();
+  const again = await call(server, 'DELETE', `/doctors/${DOCTOR}`, DOCTOR);
+  assert.equal(again.status, 409, 'a run started minutes ago is not restarted');
 });
