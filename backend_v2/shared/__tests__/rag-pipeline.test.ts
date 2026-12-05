@@ -208,24 +208,17 @@ describe('Model Router Config — Defaults', () => {
     assert(config.planning !== undefined, 'Planning config exists');
     assert(config.evaluation !== undefined, 'Evaluation config exists');
 
-    assert(typeof config.generation.bedrock.modelId === 'string' && config.generation.bedrock.modelId.length > 0,
-        'Generation bedrock modelId is a non-empty string');
-    assert(config.generation.bedrock.maxTokens > 0,
-        'Generation bedrock maxTokens is positive');
-
-    assert(typeof config.validation.vertex.modelName === 'string' && config.validation.vertex.modelName.length > 0,
-        'Validation vertex modelName is a non-empty string');
-    assert(config.validation.vertex.maxTokens > 0,
-        'Validation vertex maxTokens is positive');
-
-    assert(typeof config.planning.azure.deployment === 'string' && config.planning.azure.deployment.length > 0,
-        'Planning azure deployment is a non-empty string');
-    assert(config.planning.azure.maxTokens > 0,
-        'Planning azure maxTokens is positive');
+    // Anthropic primary and OpenRouter backup per task (Phase 6, 2026-12-05).
+    for (const [task, taskConfig] of Object.entries(config)) {
+        assert(typeof taskConfig.primaryModel === 'string' && taskConfig.primaryModel.length > 0, `${task} primary model is set`);
+        assert(typeof taskConfig.backupModel === 'string' && taskConfig.backupModel.length > 0, `${task} backup model is set`);
+        assert(taskConfig.maxTokens > 0, `${task} maxTokens is positive`);
+        assert(['low', 'medium', 'high', 'xhigh', 'max'].includes(taskConfig.effort), `${task} effort is a valid level`);
+    }
 
     // Validation should use fewer tokens than generation
-    assert(config.validation.bedrock.maxTokens <= config.generation.bedrock.maxTokens,
-        `Validation maxTokens (${config.validation.bedrock.maxTokens}) <= generation (${config.generation.bedrock.maxTokens})`);
+    assert(config.validation.maxTokens <= config.generation.maxTokens,
+        `Validation maxTokens (${config.validation.maxTokens}) <= generation (${config.generation.maxTokens})`);
 });
 
 // ═══════════════════════════════════════════════════════════════════════

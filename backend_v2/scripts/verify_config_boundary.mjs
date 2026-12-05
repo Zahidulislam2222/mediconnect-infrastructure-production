@@ -139,6 +139,10 @@ const backendReferences = collectMatches(maintainedBackendFiles, [
   /setting\(["']([A-Z][A-Z0-9_]*)["']\)/g,
   /requiredResourceName\(["']([A-Z][A-Z0-9_]*)["']\)/g,
   /requireEnv\(["']([A-Z][A-Z0-9_]*)["']\)/g,
+  // Typed settings helpers in shared/settings.ts (requiredEnv, requiredPositiveInteger, requiredUnitInterval, ...).
+  /\brequired[A-Z][A-Za-z]*\(["']([A-Z][A-Z0-9_]*)["']\)/g,
+  /\brequiredEnv\(["']([A-Z][A-Z0-9_]*)["']\)/g,
+  /optionalSetting\(["']([A-Z][A-Z0-9_]*)["']\)/g,
   /required_resource_name\(["']([A-Z][A-Z0-9_]*)["']\)/g,
   // Model-router keys are passed through a small typed loader, so they are
   // configuration names even when the helper call receives a variable.

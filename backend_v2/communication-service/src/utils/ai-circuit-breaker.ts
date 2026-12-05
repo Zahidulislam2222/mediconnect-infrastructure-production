@@ -1,7 +1,7 @@
 import { safeError } from '../../../shared/logger';
 import { scrubPII } from "./fhir-mapper";
 import { AIUnavailableError } from './clinical-assessment';
-import { AIProvider, AIResponse, ModelConfig, ModelTask, imageMediaType, loadModelConfig } from './ai-provider';
+import { AIProvider, AIResponse, ModelConfig, ModelTask, UnsupportedImageError, imageMediaType, loadModelConfig } from './ai-provider';
 
 export type { AIResponse, ModelConfig } from './ai-provider';
 
@@ -22,10 +22,7 @@ export class AICircuitBreaker {
     public async generateVisionResponse(prompt: string, imageBase64: string, region: string): Promise<AIResponse> {
         const data = imageBase64.replace(/^data:image\/[a-z+.-]+;base64,/i, '');
         const mediaType = imageMediaType(data);
-        if (!mediaType) {
-            safeError('AI vision request refused: unsupported image format');
-            throw new AIUnavailableError();
-        }
+        if (!mediaType) throw new UnsupportedImageError();
         const response = await this.provider.generate([
             { type: 'image', source: { type: 'base64', media_type: mediaType, data } },
             { type: 'text', text: scrubPII(prompt) },

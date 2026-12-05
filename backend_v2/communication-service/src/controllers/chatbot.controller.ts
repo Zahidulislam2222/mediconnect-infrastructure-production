@@ -20,7 +20,7 @@ import { safeLog, safeError } from '../../../shared/logger';
 import { publishEvent, EventType } from '../../../shared/event-bus';
 import { scrubPII } from '../utils/fhir-mapper';
 import { modelRouter } from '../utils/model-router';
-import { scoreConfidence, rerankByRelevance, validateResponse, ConfidenceScore, ValidationResult } from '../utils/rag-validators';
+import { scoreConfidence, rerankByRelevance, validateResponse, skippedValidation, ConfidenceScore, ValidationResult } from '../utils/rag-validators';
 import { planQuery, executeQueryPlan } from '../utils/query-planner';
 import { publishMetric, MetricName } from '../../../shared/metrics';
 import { randomUUID } from 'crypto';
@@ -210,7 +210,7 @@ async function generateAIResponse(
     ragContext: string,
     conversationHistory: Array<{ role: string; content: string }>,
     region: string,
-): Promise<string> {
+): Promise<{ text: string; available: boolean }> {
     try {
         const systemParts = [SYSTEM_PROMPT];
         if (ragContext) {
@@ -227,10 +227,11 @@ async function generateAIResponse(
         ].join('\n');
 
         const result = await modelRouter.route('generation', prompt, region);
-        return result.text || 'I apologize, I was unable to generate a response. Please try again.';
+        if (!result.text) return { text: 'I apologize, I was unable to generate a response. Please try again.', available: false };
+        return { text: result.text, available: true };
     } catch (err: any) {
         safeError(`AI generation failed: ${err.message}`);
-        return 'Our AI assistant is temporarily unavailable. Please try again in a few minutes or contact support.';
+        return { text: 'Our AI assistant is temporarily unavailable. Please try again in a few minutes or contact support.', available: false };
     }
 }
 
@@ -386,13 +387,14 @@ export const sendMessage = catchAsync(async (req: Request, res: Response) => {
         }));
     } catch { /* No history yet */ }
 
-    let aiResponse = await generateAIResponse(scrubbedMessage, ragContext, history, region);
+    const generated = await generateAIResponse(scrubbedMessage, ragContext, history, region);
+    let aiResponse = generated.text;
 
     // ── Step 12: Validation (auditor + strategist combined) ────────
-    const validation = await validateResponse(
-        scrubbedMessage, ragContext, aiResponse, intent,
-        confidenceResult.score, region,
-    );
+    // A fallback text (no model answer: cap reached, provider down) is neither validated (a billed call) nor cached.
+    const validation = generated.available
+        ? await validateResponse(scrubbedMessage, ragContext, aiResponse, intent, confidenceResult.score, region)
+        : skippedValidation('No model answer to validate');
 
     if (validation.overallVerdict === 'fail') {
         aiResponse = "I'm not fully confident in my answer. Please contact our support team at support@mediconnect.health for accurate information.";
@@ -406,8 +408,8 @@ export const sendMessage = catchAsync(async (req: Request, res: Response) => {
     // ── Step 13: Response Pipeline ──────────────────────────────────
     const estimatedTokens = Math.ceil((scrubbedMessage.length + aiResponse.length + (ragContext?.length || 0)) / 4);
 
-    // Cache the response
-    await setCache(cacheKey, aiResponse);
+    // Cache the response (model answers only: a cached "unavailable" text would outlive the outage or the daily cap)
+    if (generated.available) await setCache(cacheKey, aiResponse);
 
     // Update usage
     await updateUsage(db, patientId, today, 1, estimatedTokens);

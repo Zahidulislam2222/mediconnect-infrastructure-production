@@ -240,6 +240,19 @@ Check:
 Respond ONLY with valid JSON (no markdown, no explanation):
 {"hallucination":{"detected":false,"details":""},"contradiction":{"detected":false,"details":""},"coherence":{"answersQuestion":true,"appropriateForIntent":true,"followsRules":true},"verdict":"pass"}`;
 
+/** A validation result for an answer that is not validated (no billed validation call is made). */
+export function skippedValidation(reason: string): ValidationResult {
+    return {
+        passed: true,
+        hallucination: { detected: false, details: '' },
+        contradiction: { detected: false, details: '' },
+        coherence: { answersQuestion: true, appropriateForIntent: true, followsRules: true },
+        overallVerdict: 'pass',
+        skipped: true,
+        skipReason: reason,
+    };
+}
+
 export async function validateResponse(
     query: string,
     ragContext: string,
@@ -250,15 +263,7 @@ export async function validateResponse(
 ): Promise<ValidationResult> {
     // Skip validation if confidence is high enough
     if (confidenceScore >= VALIDATION_SKIP_THRESHOLD) {
-        return {
-            passed: true,
-            hallucination: { detected: false, details: '' },
-            contradiction: { detected: false, details: '' },
-            coherence: { answersQuestion: true, appropriateForIntent: true, followsRules: true },
-            overallVerdict: 'pass',
-            skipped: true,
-            skipReason: `Confidence ${confidenceScore.toFixed(2)} >= threshold ${VALIDATION_SKIP_THRESHOLD}`,
-        };
+        return skippedValidation(`Confidence ${confidenceScore.toFixed(2)} >= threshold ${VALIDATION_SKIP_THRESHOLD}`);
     }
 
     try {

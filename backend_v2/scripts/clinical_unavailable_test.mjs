@@ -29,7 +29,7 @@ for (const mode of ['generateResponse', 'generateWithConfig']) {
     const failing = { async create() { calls.push('call'); throw new Error('test unavailable'); } };
     const provider = new AIProvider({
       loadKey: async () => 'test-key', createClient: () => ({ messages: failing }),
-      reserveCall: async () => true, recordTokens: async () => undefined,
+      reserveCall: async () => true, recordUsage: async () => undefined,
     });
     const service = new AICircuitBreaker(provider);
     await assert.rejects(service[mode]('Synthetic symptoms', [], 'EU', {
