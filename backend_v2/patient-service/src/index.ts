@@ -23,6 +23,7 @@ import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import { createRateLimitStore } from '../../shared/rate-limit-store'; // 🟢 FIX #9: Redis distributed rate limiting
 
 import { recordVitalAnalytics } from './modules/iot/vitals';
+import { mountApiRoutes } from './api-routes';
 import { projectVitalData } from '../../shared/vital-data';
 
 import { setting, getMonitoringSettings, getCryptoStartupSettings } from '../../shared/settings';
@@ -254,8 +255,7 @@ const startServer = async () => {
         app.use('/care-plans', sensitiveDataLimiter);
         app.use('/bluebutton', sensitiveDataLimiter);
         app.use('/fhir', sensitiveDataLimiter);
-        app.use('/', patientRoutes);
-        app.use('/', iotRoutes);
+        mountApiRoutes(app, { patientRoutes, iotRoutes });
 
         app.use('*', (req, res) => {
             res.status(404).json({ 

@@ -5,11 +5,9 @@ import { authMiddleware } from "../../middleware/auth.middleware";
 
 const router = Router();
 
-// 🟢 SECURITY: Apply Auth Middleware Globally for this Module
-router.use(authMiddleware);
-
-// Routes
-router.get('/vitals', getVitals);
-router.post('/emergency', triggerEmergency);
+// Authentication per route, not router.use: this router is mounted before the patient router (api-routes.ts), and a
+// router-wide check would also run for every request passing through it, including the public SMART on FHIR routes.
+router.get('/vitals', authMiddleware, getVitals);
+router.post('/emergency', authMiddleware, triggerEmergency);
 
 export default router;

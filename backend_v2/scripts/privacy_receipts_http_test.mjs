@@ -10,6 +10,10 @@ for (const line of (await readFile(new URL('../.env.example', import.meta.url), 
   if (match) process.env[match[1]] = match[2] || `test-${match[1].toLowerCase()}`;
 }
 process.env.AWS_EC2_METADATA_DISABLED = 'true';
+// Every example table name is the same placeholder; the fake answers these two tables by name, so they need their own
+// (other tables now use filtered Scans and must not receive the transaction rows).
+process.env.TABLE_APPOINTMENTS = 'test-appointments-table';
+process.env.TABLE_TRANSACTIONS = 'test-transactions-table';
 const require = createRequire(new URL('../patient-service/package.json', import.meta.url));
 const express = require('express');
 const aws = require('./dist/shared/aws-config.js');

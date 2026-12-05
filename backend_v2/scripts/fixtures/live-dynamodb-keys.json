@@ -1,0 +1,358 @@
+{
+ "only_eu": [],
+ "only_us": [
+  "mediconnect-terraform-locks"
+ ],
+ "recorded": "2026-12-05",
+ "source": "DescribeTable us-east-1 and eu-central-1 (identical for every common table)",
+ "tables": {
+  "mediconnect-allergies": {
+   "indexes": {},
+   "key": [
+    "patientId",
+    "allergyId"
+   ]
+  },
+  "mediconnect-appointments": {
+   "indexes": {
+    "DoctorIndex": "doctorId",
+    "PatientIndex": "patientId",
+    "StatusIndex": "status"
+   },
+   "key": [
+    "appointmentId"
+   ]
+  },
+  "mediconnect-audit-logs": {
+   "indexes": {},
+   "key": [
+    "logId"
+   ]
+  },
+  "mediconnect-billing-audit": {
+   "indexes": {},
+   "key": [
+    "auditId"
+   ]
+  },
+  "mediconnect-bluebutton-connections": {
+   "indexes": {},
+   "key": [
+    "connectionId",
+    "patientId"
+   ]
+  },
+  "mediconnect-booking-locks": {
+   "indexes": {},
+   "key": [
+    "lockId"
+   ]
+  },
+  "mediconnect-bulk-exports": {
+   "indexes": {},
+   "key": [
+    "exportId"
+   ]
+  },
+  "mediconnect-care-plans": {
+   "indexes": {},
+   "key": [
+    "carePlanId",
+    "patientId"
+   ]
+  },
+  "mediconnect-chat-connections": {
+   "indexes": {
+    "UserIdIndex": "userId"
+   },
+   "key": [
+    "connectionId"
+   ]
+  },
+  "mediconnect-chat-history": {
+   "indexes": {},
+   "key": [
+    "conversationId",
+    "timestamp"
+   ]
+  },
+  "mediconnect-chat-sessions": {
+   "indexes": {
+    "PatientIndex": "patientId"
+   },
+   "key": [
+    "sessionId",
+    "messageIndex"
+   ]
+  },
+  "mediconnect-chatbot-usage": {
+   "indexes": {},
+   "key": [
+    "patientId",
+    "date"
+   ]
+  },
+  "mediconnect-clinical-notes": {
+   "indexes": {},
+   "key": [
+    "patientId",
+    "timestamp"
+   ]
+  },
+  "mediconnect-consent-ledger": {
+   "indexes": {},
+   "key": [
+    "patientId",
+    "consentId"
+   ]
+  },
+  "mediconnect-content-cache": {
+   "indexes": {},
+   "key": [
+    "cacheKey"
+   ]
+  },
+  "mediconnect-dicom-studies": {
+   "indexes": {},
+   "key": [
+    "patientId",
+    "studyInstanceUID"
+   ]
+  },
+  "mediconnect-doctor-payouts": {
+   "indexes": {
+    "StatusIndex": "status"
+   },
+   "key": [
+    "doctorId",
+    "periodEndPayoutId"
+   ]
+  },
+  "mediconnect-doctor-schedules": {
+   "indexes": {},
+   "key": [
+    "doctorId"
+   ]
+  },
+  "mediconnect-doctors": {
+   "indexes": {},
+   "key": [
+    "doctorId"
+   ]
+  },
+  "mediconnect-drug-interactions": {
+   "indexes": {},
+   "key": [
+    "drugName"
+   ]
+  },
+  "mediconnect-ecr-reports": {
+   "indexes": {},
+   "key": [
+    "reportId",
+    "patientId"
+   ]
+  },
+  "mediconnect-eligibility-checks": {
+   "indexes": {},
+   "key": [
+    "checkId"
+   ]
+  },
+  "mediconnect-elr-reports": {
+   "indexes": {},
+   "key": [
+    "reportId"
+   ]
+  },
+  "mediconnect-emergency-access": {
+   "indexes": {},
+   "key": [
+    "overrideId"
+   ]
+  },
+  "mediconnect-graph-data": {
+   "indexes": {},
+   "key": [
+    "PK",
+    "SK"
+   ]
+  },
+  "mediconnect-health-records": {
+   "indexes": {},
+   "key": [
+    "patientId",
+    "recordId"
+   ]
+  },
+  "mediconnect-hl7-messages": {
+   "indexes": {},
+   "key": [
+    "messageId"
+   ]
+  },
+  "mediconnect-immunizations": {
+   "indexes": {},
+   "key": [
+    "patientId",
+    "immunizationId"
+   ]
+  },
+  "mediconnect-iot-vitals": {
+   "indexes": {},
+   "key": [
+    "patientId",
+    "timestamp"
+   ]
+  },
+  "mediconnect-knowledge-base": {
+   "indexes": {},
+   "key": [
+    "topic"
+   ]
+  },
+  "mediconnect-lab-orders": {
+   "indexes": {},
+   "key": [
+    "orderId",
+    "patientId"
+   ]
+  },
+  "mediconnect-med-reconciliations": {
+   "indexes": {},
+   "key": [
+    "reconId",
+    "patientId"
+   ]
+  },
+  "mediconnect-medical-records": {
+   "indexes": {},
+   "key": [
+    "patientId",
+    "recordId"
+   ]
+  },
+  "mediconnect-mpi-links": {
+   "indexes": {
+    "soundexLastName-index": "soundexLastName"
+   },
+   "key": [
+    "mpiId"
+   ]
+  },
+  "mediconnect-patients": {
+   "indexes": {},
+   "key": [
+    "patientId"
+   ]
+  },
+  "mediconnect-pharmacy-inventory": {
+   "indexes": {},
+   "key": [
+    "pharmacyId",
+    "drugId"
+   ]
+  },
+  "mediconnect-predictions": {
+   "indexes": {},
+   "key": [
+    "predictionId"
+   ]
+  },
+  "mediconnect-prescriptions": {
+   "indexes": {
+    "DoctorIndex": "doctorId",
+    "PatientIndex": "patientId"
+   },
+   "key": [
+    "prescriptionId"
+   ]
+  },
+  "mediconnect-prior-auth": {
+   "indexes": {},
+   "key": [
+    "authId",
+    "patientId"
+   ]
+  },
+  "mediconnect-referrals": {
+   "indexes": {
+    "patientId-index": "patientId"
+   },
+   "key": [
+    "referralId"
+   ]
+  },
+  "mediconnect-reminders": {
+   "indexes": {},
+   "key": [
+    "reminderId",
+    "appointmentId"
+   ]
+  },
+  "mediconnect-sdoh-assessments": {
+   "indexes": {},
+   "key": [
+    "assessmentId",
+    "patientId"
+   ]
+  },
+  "mediconnect-staff-announcements": {
+   "indexes": {},
+   "key": [
+    "announcementId"
+   ]
+  },
+  "mediconnect-staff-shifts": {
+   "indexes": {
+    "StaffIndex": "staffId"
+   },
+   "key": [
+    "shiftId"
+   ]
+  },
+  "mediconnect-staff-tasks": {
+   "indexes": {},
+   "key": [
+    "taskId"
+   ]
+  },
+  "mediconnect-subscriptions": {
+   "indexes": {
+    "StatusIndex": "status",
+    "StripeSubIndex": "stripeSubscriptionId"
+   },
+   "key": [
+    "patientId"
+   ]
+  },
+  "mediconnect-symptom-logs": {
+   "indexes": {},
+   "key": [
+    "sessionId",
+    "timestamp"
+   ]
+  },
+  "mediconnect-transactions": {
+   "indexes": {
+    "DoctorIndex": "doctorId",
+    "PatientIndex": "patientId"
+   },
+   "key": [
+    "billId"
+   ]
+  },
+  "mediconnect-video-sessions": {
+   "indexes": {},
+   "key": [
+    "appointmentId"
+   ]
+  },
+  "mediconnect-webhook-events": {
+   "indexes": {},
+   "key": [
+    "eventId"
+   ]
+  }
+ }
+}

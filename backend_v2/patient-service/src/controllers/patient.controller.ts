@@ -7,7 +7,7 @@ import { completePrivacyClient, eraseS3Versions, eraseSubjectDlqVersions, Erasur
 import { Request, Response, NextFunction } from 'express';
 
 // AWS SDK v3
-import { GetCommand, PutCommand, UpdateCommand, ScanCommand, QueryCommand, DeleteCommand, BatchWriteCommand } from "@aws-sdk/lib-dynamodb";
+import { GetCommand, PutCommand, UpdateCommand, ScanCommand, QueryCommand, DeleteCommand, BatchWriteCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
 import { PutObjectCommand, GetObjectCommand, DeleteObjectCommand, ListObjectVersionsCommand, DeleteObjectsCommand, ListObjectsV2Command } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { CompareFacesCommand } from "@aws-sdk/client-rekognition";
@@ -26,6 +26,7 @@ import { encryptPHI, decryptPHI, decryptToken } from '../../../shared/kms-crypto
 import axios from 'axios';
 import { publishEvent, EventType } from '../../../shared/event-bus';
 import { TABLE_NAMES, requiredEnv, setting, getPrivacySettings, getPrivacyAnalyticsSettings } from '../../../shared/settings';
+import { PATIENT_ROWS_TABLES, patientRowsCommand, patientRowsTableName, rowPrimaryKey } from '../../../shared/patient-data-tables';
 
 // Shared Clients
 import { getRegionalClient, getRegionalS3Client, getRegionalRekognitionClient, getRegionalSNSClient } from '../../../shared/aws-config';
@@ -689,7 +690,7 @@ await workflow.stage('chat', async () => {
 await workflow.stage('graph', async () => {
 
     const graphQuery = await dynamicDb.send(new QueryCommand({
-        TableName: 'mediconnect-graph-data',
+        TableName: setting("TABLE_GRAPH"),
         KeyConditionExpression: 'PK = :pk',
         ExpressionAttributeValues: { ':pk': `PATIENT#${userId}` }
     }));
@@ -698,14 +699,14 @@ await workflow.stage('graph', async () => {
         const batch = graphItems.slice(i, i + 25).map((item: any) => ({
             DeleteRequest: { Key: { PK: item.PK, SK: item.SK } }
         }));
-        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { 'mediconnect-graph-data': batch } }));
+        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [setting("TABLE_GRAPH")]: batch } }));
     }
 
 });
 await workflow.stage('reverse-graph', async () => {
 
     const reverseGraphScan = await dynamicDb.send(new ScanCommand({
-        TableName: 'mediconnect-graph-data',
+        TableName: setting("TABLE_GRAPH"),
         FilterExpression: 'SK = :patientSk',
         ExpressionAttributeValues: { ':patientSk': `PATIENT#${userId}` }
     }));
@@ -714,14 +715,14 @@ await workflow.stage('reverse-graph', async () => {
         const batch = reverseItems.slice(i, i + 25).map((item: any) => ({
             DeleteRequest: { Key: { PK: item.PK, SK: item.SK } }
         }));
-        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { 'mediconnect-graph-data': batch } }));
+        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [setting("TABLE_GRAPH")]: batch } }));
     }
 
 });
 await workflow.stage('prescriptions', async () => {
 
     const rxQuery = await dynamicDb.send(new QueryCommand({
-        TableName: 'mediconnect-prescriptions',
+        TableName: setting("TABLE_PRESCRIPTIONS"),
         IndexName: 'PatientIndex',
         KeyConditionExpression: 'patientId = :pid',
         ExpressionAttributeValues: { ':pid': userId }
@@ -740,7 +741,7 @@ await workflow.stage('prescriptions', async () => {
     }
     for (const rx of (rxQuery.Items || [])) {
         await dynamicDb.send(new UpdateCommand({
-            TableName: 'mediconnect-prescriptions',
+            TableName: setting("TABLE_PRESCRIPTIONS"),
             Key: { prescriptionId: rx.prescriptionId },
             UpdateExpression: 'SET patientName = :anon, lastUpdated = :now',
             ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':now': new Date().toISOString() }
@@ -751,16 +752,17 @@ await workflow.stage('prescriptions', async () => {
 await workflow.stage('mpi', async () => {
 
     const mpiQuery = await dynamicDb.send(new ScanCommand({
-        TableName: setting("TABLE_MPI"),
+        TableName: patientRowsTableName(PATIENT_ROWS_TABLES.mpiLinks),
         FilterExpression: 'sourcePatientId = :pid OR targetPatientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
+        ExpressionAttributeValues: { ':pid': userId },
+        ConsistentRead: true
     }));
     const mpiItems = mpiQuery.Items || [];
     for (let i = 0; i < mpiItems.length; i += 25) {
         const batch = mpiItems.slice(i, i + 25).map((item: any) => ({
-            DeleteRequest: { Key: { linkId: item.linkId } }
+            DeleteRequest: { Key: rowPrimaryKey(PATIENT_ROWS_TABLES.mpiLinks, item) }
         }));
-        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [setting("TABLE_MPI")]: batch } }));
+        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [patientRowsTableName(PATIENT_ROWS_TABLES.mpiLinks)]: batch } }));
     }
 
 });
@@ -798,32 +800,23 @@ await workflow.stage('immunizations', async () => {
 });
 await workflow.stage('care-plans', async () => {
 
-    const cpQuery = await dynamicDb.send(new QueryCommand({
-        TableName: setting("TABLE_CARE_PLANS"),
-        KeyConditionExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const cpQuery = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.carePlans, userId));
     const cpItems = cpQuery.Items || [];
     for (let i = 0; i < cpItems.length; i += 25) {
         const batch = cpItems.slice(i, i + 25).map((item: any) => ({
-            DeleteRequest: { Key: { patientId: item.patientId, planId: item.planId || item.carePlanId } }
+            DeleteRequest: { Key: rowPrimaryKey(PATIENT_ROWS_TABLES.carePlans, item) }
         }));
-        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [setting("TABLE_CARE_PLANS")]: batch } }));
+        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [patientRowsTableName(PATIENT_ROWS_TABLES.carePlans)]: batch } }));
     }
 
 });
 await workflow.stage('labs', async () => {
 
-    const labQuery = await dynamicDb.send(new QueryCommand({
-        TableName: setting("TABLE_LAB_ORDERS"),
-        IndexName: 'PatientIndex',
-        KeyConditionExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const labQuery = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.labOrders, userId));
     for (const lab of (labQuery.Items || [])) {
         await dynamicDb.send(new UpdateCommand({
-            TableName: setting("TABLE_LAB_ORDERS"),
-            Key: { labOrderId: lab.labOrderId },
+            TableName: patientRowsTableName(PATIENT_ROWS_TABLES.labOrders),
+            Key: rowPrimaryKey(PATIENT_ROWS_TABLES.labOrders, lab),
             UpdateExpression: 'SET patientName = :anon, patientDob = :null, patientGender = :null, lastUpdated = :now',
             ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':null': null, ':now': new Date().toISOString() }
         }));
@@ -832,16 +825,11 @@ await workflow.stage('labs', async () => {
 });
 await workflow.stage('referrals', async () => {
 
-    const refQuery = await dynamicDb.send(new QueryCommand({
-        TableName: setting("TABLE_REFERRALS"),
-        IndexName: 'PatientIndex',
-        KeyConditionExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const refQuery = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.referrals, userId));
     for (const ref of (refQuery.Items || [])) {
         await dynamicDb.send(new UpdateCommand({
-            TableName: setting("TABLE_REFERRALS"),
-            Key: { referralId: ref.referralId },
+            TableName: patientRowsTableName(PATIENT_ROWS_TABLES.referrals),
+            Key: rowPrimaryKey(PATIENT_ROWS_TABLES.referrals, ref),
             UpdateExpression: 'SET patientName = :anon, lastUpdated = :now',
             ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':now': new Date().toISOString() }
         }));
@@ -850,16 +838,11 @@ await workflow.stage('referrals', async () => {
 });
 await workflow.stage('medications', async () => {
 
-    const reconQuery = await dynamicDb.send(new QueryCommand({
-        TableName: setting("TABLE_MED_RECON"),
-        IndexName: 'PatientIndex',
-        KeyConditionExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const reconQuery = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.medicationReconciliations, userId));
     for (const recon of (reconQuery.Items || [])) {
         await dynamicDb.send(new UpdateCommand({
-            TableName: setting("TABLE_MED_RECON"),
-            Key: { reconciliationId: recon.reconciliationId },
+            TableName: patientRowsTableName(PATIENT_ROWS_TABLES.medicationReconciliations),
+            Key: rowPrimaryKey(PATIENT_ROWS_TABLES.medicationReconciliations, recon),
             UpdateExpression: 'SET patientName = :anon, lastUpdated = :now',
             ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':now': new Date().toISOString() }
         }));
@@ -902,54 +885,39 @@ await workflow.stage('ehr', async () => {
 });
 await workflow.stage('sdoh', async () => {
 
-    const sdohQuery = await dynamicDb.send(new QueryCommand({
-        TableName: setting("TABLE_SDOH"),
-        IndexName: 'patientId-index',
-        KeyConditionExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const sdohQuery = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.sdohAssessments, userId));
     const sdohItems = sdohQuery.Items || [];
     for (let i = 0; i < sdohItems.length; i += 25) {
         const batch = sdohItems.slice(i, i + 25).map((item: any) => ({
-            DeleteRequest: { Key: { assessmentId: item.assessmentId } }
+            DeleteRequest: { Key: rowPrimaryKey(PATIENT_ROWS_TABLES.sdohAssessments, item) }
         }));
-        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [setting("TABLE_SDOH")]: batch } }));
+        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [patientRowsTableName(PATIENT_ROWS_TABLES.sdohAssessments)]: batch } }));
     }
     safeLog(`[GDPR] Deleted ${sdohItems.length} SDOH assessments for patient ${userId}`);
 
 });
 await workflow.stage('eligibility', async () => {
 
-    const eligQuery = await dynamicDb.send(new QueryCommand({
-        TableName: setting("TABLE_ELIGIBILITY"),
-        IndexName: 'patientId-index',
-        KeyConditionExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const eligQuery = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.eligibilityChecks, userId));
     const eligItems = eligQuery.Items || [];
     for (let i = 0; i < eligItems.length; i += 25) {
         const batch = eligItems.slice(i, i + 25).map((item: any) => ({
-            DeleteRequest: { Key: { checkId: item.checkId } }
+            DeleteRequest: { Key: rowPrimaryKey(PATIENT_ROWS_TABLES.eligibilityChecks, item) }
         }));
-        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [setting("TABLE_ELIGIBILITY")]: batch } }));
+        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [patientRowsTableName(PATIENT_ROWS_TABLES.eligibilityChecks)]: batch } }));
     }
     safeLog(`[GDPR] Deleted ${eligItems.length} eligibility checks for patient ${userId}`);
 
 });
 await workflow.stage('prior-authorization', async () => {
 
-    const priorAuthQuery = await dynamicDb.send(new QueryCommand({
-        TableName: setting("TABLE_PRIOR_AUTH"),
-        IndexName: 'patientId-index',
-        KeyConditionExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const priorAuthQuery = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.priorAuthorizations, userId));
     const priorAuthItems = priorAuthQuery.Items || [];
     for (let i = 0; i < priorAuthItems.length; i += 25) {
         const batch = priorAuthItems.slice(i, i + 25).map((item: any) => ({
-            DeleteRequest: { Key: { authId: item.authId } }
+            DeleteRequest: { Key: rowPrimaryKey(PATIENT_ROWS_TABLES.priorAuthorizations, item) }
         }));
-        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [setting("TABLE_PRIOR_AUTH")]: batch } }));
+        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [patientRowsTableName(PATIENT_ROWS_TABLES.priorAuthorizations)]: batch } }));
     }
     safeLog(`[GDPR] Deleted ${priorAuthItems.length} prior auth records for patient ${userId}`);
 
@@ -963,8 +931,8 @@ await workflow.stage('video-sessions', async () => {
     }));
     for (const session of (videoQuery.Items || [])) {
         await dynamicDb.send(new DeleteCommand({
-            TableName: setting("TABLE_SESSIONS"),
-            Key: { sessionId: session.sessionId }
+            TableName: patientRowsTableName(PATIENT_ROWS_TABLES.videoSessions),
+            Key: rowPrimaryKey(PATIENT_ROWS_TABLES.videoSessions, session)
         }));
     }
     safeLog(`[GDPR] Deleted ${(videoQuery.Items || []).length} video sessions for patient ${userId}`);
@@ -972,15 +940,11 @@ await workflow.stage('video-sessions', async () => {
 });
 await workflow.stage('blue-button', async () => {
 
-    const bbQuery = await dynamicDb.send(new QueryCommand({
-        TableName: setting("TABLE_BB_CONNECTIONS"),
-        KeyConditionExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const bbQuery = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.blueButtonConnections, userId));
     for (const conn of (bbQuery.Items || [])) {
         await dynamicDb.send(new DeleteCommand({
-            TableName: setting("TABLE_BB_CONNECTIONS"),
-            Key: { patientId: conn.patientId }
+            TableName: patientRowsTableName(PATIENT_ROWS_TABLES.blueButtonConnections),
+            Key: rowPrimaryKey(PATIENT_ROWS_TABLES.blueButtonConnections, conn)
         }));
     }
     safeLog(`[GDPR] Deleted ${(bbQuery.Items || []).length} Blue Button connections for patient ${userId}`);
@@ -1004,15 +968,11 @@ await workflow.stage('exports', async () => {
 });
 await workflow.stage('reminders', async () => {
 
-    const reminderQuery = await dynamicDb.send(new ScanCommand({
-        TableName: setting("TABLE_REMINDERS"),
-        FilterExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const reminderQuery = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.reminders, userId));
     for (const rem of (reminderQuery.Items || [])) {
         await dynamicDb.send(new DeleteCommand({
-            TableName: setting("TABLE_REMINDERS"),
-            Key: { reminderId: rem.reminderId }
+            TableName: patientRowsTableName(PATIENT_ROWS_TABLES.reminders),
+            Key: rowPrimaryKey(PATIENT_ROWS_TABLES.reminders, rem)
         }));
     }
     safeLog(`[GDPR] Deleted ${(reminderQuery.Items || []).length} reminders for patient ${userId}`);
@@ -1068,18 +1028,15 @@ await workflow.stage('dicom-metadata', async () => {
 });
 await workflow.stage('ecr', async () => {
 
-    const ecrScan = await dynamicDb.send(new ScanCommand({
-        TableName: setting("TABLE_ECR"),
-        FilterExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const ecrScan = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.ecrReports, userId));
+    const ecrTable = patientRowsTableName(PATIENT_ROWS_TABLES.ecrReports);
     for (const ecr of (ecrScan.Items || [])) {
-        await dynamicDb.send(new UpdateCommand({
-            TableName: setting("TABLE_ECR"),
-            Key: { reportId: ecr.reportId },
-            UpdateExpression: 'SET patientId = :anon, lastUpdated = :now',
-            ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':now': new Date().toISOString() }
-        }));
+        // patientId is part of this table's key, so the report moves to an anonymized key in one transaction.
+        await dynamicDb.send(new TransactWriteCommand({ TransactItems: [
+            { Put: { TableName: ecrTable, Item: { ...ecr, patientId: 'ANONYMIZED_GDPR', lastUpdated: new Date().toISOString() },
+                ConditionExpression: 'attribute_not_exists(reportId)' } },
+            { Delete: { TableName: ecrTable, Key: rowPrimaryKey(PATIENT_ROWS_TABLES.ecrReports, ecr) } },
+        ] }));
     }
     safeLog(`[GDPR] Anonymized ${(ecrScan.Items || []).length} eCR reports for patient ${userId}`);
 
@@ -1462,7 +1419,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let carePlans: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: setting("TABLE_CARE_PLANS"), KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.carePlans, userId));
         carePlans = r.Items || [];
     }
     catch {
@@ -1470,7 +1427,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let prescriptions: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: 'mediconnect-prescriptions', IndexName: 'PatientIndex', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(new QueryCommand({ TableName: setting("TABLE_PRESCRIPTIONS"), IndexName: 'PatientIndex', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
         prescriptions = r.Items || [];
     }
     catch {
@@ -1478,7 +1435,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let labOrders: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: setting("TABLE_LAB_ORDERS"), IndexName: 'PatientIndex', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.labOrders, userId));
         labOrders = r.Items || [];
     }
     catch {
@@ -1486,7 +1443,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let referrals: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: setting("TABLE_REFERRALS"), IndexName: 'PatientIndex', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.referrals, userId));
         referrals = r.Items || [];
     }
     catch {
@@ -1519,7 +1476,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let reconciliations: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: setting("TABLE_MED_RECON"), IndexName: 'PatientIndex', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.medicationReconciliations, userId));
         reconciliations = r.Items || [];
     }
     catch {
@@ -1535,7 +1492,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let sdohAssessments: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: setting("TABLE_SDOH"), IndexName: 'patientId-index', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.sdohAssessments, userId));
         sdohAssessments = r.Items || [];
     }
     catch {
@@ -1551,7 +1508,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let eligibilityChecks: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: setting("TABLE_ELIGIBILITY"), IndexName: 'patientId-index', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.eligibilityChecks, userId));
         eligibilityChecks = r.Items || [];
     }
     catch {
@@ -1559,7 +1516,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let priorAuths: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: setting("TABLE_PRIOR_AUTH"), IndexName: 'patientId-index', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.priorAuthorizations, userId));
         priorAuths = r.Items || [];
     }
     catch {
@@ -1609,7 +1566,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let bluebuttonConnections: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: setting("TABLE_BB_CONNECTIONS"), KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.blueButtonConnections, userId));
         bluebuttonConnections = r.Items || [];
     }
     catch {
@@ -1617,7 +1574,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let reminders: any[] = [];
     try {
-        const r = await dynamicDb.send(new ScanCommand({ TableName: setting("TABLE_REMINDERS"), FilterExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.reminders, userId));
         reminders = r.Items || [];
     }
     catch {
@@ -1633,7 +1590,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let mpiLinks: any[] = [];
     try {
-        const r = await dynamicDb.send(new ScanCommand({ TableName: setting("TABLE_MPI"), FilterExpression: 'sourcePatientId = :pid OR targetPatientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(new ScanCommand({ TableName: patientRowsTableName(PATIENT_ROWS_TABLES.mpiLinks), FilterExpression: 'sourcePatientId = :pid OR targetPatientId = :pid', ExpressionAttributeValues: { ':pid': userId }, ConsistentRead: true }));
         mpiLinks = r.Items || [];
     }
     catch {
@@ -1641,7 +1598,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let ecrReports: any[] = [];
     try {
-        const r = await dynamicDb.send(new ScanCommand({ TableName: setting("TABLE_ECR"), FilterExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.ecrReports, userId));
         ecrReports = r.Items || [];
     }
     catch {

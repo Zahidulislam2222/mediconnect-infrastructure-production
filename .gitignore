@@ -103,3 +103,5 @@ cloud-vs-code-*.md
 
 # Reviewed public registry cleanup policy; other JSON exclusions remain.
 !environments/prod/config/artifact-retention.json
+# Live-schema test fixtures (DescribeTable key schemas and table names; no secrets) must be tracked.
+!backend_v2/scripts/fixtures/live-*.json
