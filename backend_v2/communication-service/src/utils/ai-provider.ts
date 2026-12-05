@@ -140,21 +140,37 @@ function openRouterRouting(): Record<string, unknown> {
     return parsed as Record<string, unknown>;
 }
 
+/**
+ * Highest call cap a ledger row may have: each settled reservation adds a 36-character id to the row's settled-id set,
+ * so 5000 ids (~180 KB with the other attributes) keep it well under DynamoDB's 400 KB item limit (review 4 #3).
+ */
+export const MAX_LEDGER_CALL_CAP = 5000;
+
+function ledgerCallCap(name: string): number {
+    const cap = requiredPositiveInteger(name);
+    if (cap > MAX_LEDGER_CALL_CAP) throw new Error(`Invalid configuration: ${name}`);
+    return cap;
+}
+
 export function loadProviderRuntime(purpose: LedgerPurpose = 'service'): ProviderRuntime {
     const primaryRetries = Number(requiredEnv('AI_MAX_RETRIES'));
     if (!Number.isInteger(primaryRetries) || primaryRetries < 0 || primaryRetries > 2) throw new Error('Invalid configuration: AI_MAX_RETRIES');
+    const timeoutMs = requiredPositiveInteger('AI_REQUEST_TIMEOUT_MS');
+    const timeoutToleranceMs = requiredNonNegativeNumber('AI_TIMEOUT_TOLERANCE_MS');
+    // A tolerance as large as the timeout would treat every early connection failure as an abandoned generation.
+    if (timeoutToleranceMs >= timeoutMs) throw new Error('Invalid configuration: AI_TIMEOUT_TOLERANCE_MS');
     const toMicro = (usd: number) => Math.round(usd * 1_000_000);
     return {
         providers: [
             { name: 'Anthropic', baseURL: requiredEnv('AI_ANTHROPIC_BASE_URL'), keyParameter: requiredEnv('AI_ANTHROPIC_KEY_PARAMETER') },
             { name: 'OpenRouter', baseURL: requiredEnv('AI_OPENROUTER_BASE_URL'), keyParameter: requiredEnv('AI_OPENROUTER_KEY_PARAMETER'), routing: { provider: openRouterRouting() } },
         ],
-        timeoutMs: requiredPositiveInteger('AI_REQUEST_TIMEOUT_MS'),
+        timeoutMs,
         maxInputTokens: requiredPositiveInteger('AI_MAX_INPUT_TOKENS'),
         imageInputTokens: requiredPositiveInteger('AI_IMAGE_INPUT_TOKENS'),
         inputOverheadTokens: requiredPositiveInteger('AI_INPUT_OVERHEAD_TOKENS'),
         settleTimeoutMs: requiredPositiveInteger('AI_USAGE_SETTLE_TIMEOUT_MS'),
-        timeoutToleranceMs: requiredNonNegativeNumber('AI_TIMEOUT_TOLERANCE_MS'),
+        timeoutToleranceMs,
         cacheWritePriceMultiplier: requiredNonNegativeNumber('AI_CACHE_WRITE_PRICE_MULTIPLIER'),
         primaryRetries,
         // USD per million tokens equals micro-USD per token.
@@ -165,12 +181,12 @@ export function loadProviderRuntime(purpose: LedgerPurpose = 'service'): Provide
         ledger: purpose === 'build-eval'
             ? {
                 counterId: requiredEnv('AI_BUILD_EVAL_COUNTER_ID'), period: 'cumulative',
-                callCap: requiredPositiveInteger('AI_BUILD_EVAL_CALL_CAP'),
+                callCap: ledgerCallCap('AI_BUILD_EVAL_CALL_CAP'),
                 costCapMicroUsd: toMicro(requiredNonNegativeNumber('AI_BUILD_EVAL_CAP_USD')),
             }
             : {
                 counterId: requiredEnv('AI_USAGE_COUNTER_ID'), period: 'daily',
-                callCap: requiredPositiveInteger('AI_DAILY_CALL_CAP'),
+                callCap: ledgerCallCap('AI_DAILY_CALL_CAP'),
                 costCapMicroUsd: toMicro(requiredNonNegativeNumber('AI_DAILY_COST_CAP_USD')),
                 ttlSeconds: requiredPositiveInteger('AI_USAGE_COUNTER_TTL_DAYS') * 24 * 60 * 60,
             },

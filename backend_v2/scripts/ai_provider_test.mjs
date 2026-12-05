@@ -164,6 +164,7 @@ for (const status of [400, 401, 403, 404]) {
 
 test('a request that ran to the client timeout is never sent again: no retry, no backup, full reservation kept', async () => {
   process.env.AI_REQUEST_TIMEOUT_MS = '5';
+  process.env.AI_TIMEOUT_TOLERANCE_MS = '0';
   const { state, provider } = world({ script: { anthropic: [delayed(new Anthropic.APIConnectionTimeoutError(), 20)], openrouter: [textMessage('never')] } });
   await assert.rejects(provider.generate('Synthetic prompt', 'US', generation()), AIUnavailableError);
   assert.deepEqual(providersOf(state), ['anthropic']);
@@ -288,11 +289,17 @@ test('missing primary key -> no call and no silent switch to the other provider'
 
 test('missing or invalid settings -> fail closed with no call', async () => {
   const { state, provider } = world({ script: { anthropic: [textMessage('never')] } });
-  for (const [name, value] of [['AI_DAILY_CALL_CAP', undefined], ['AI_DAILY_COST_CAP_USD', 'lots'], ['AI_OPENROUTER_PROVIDER_JSON', '[]'], ['AI_MAX_RETRIES', '5']]) {
+  for (const [name, value] of [['AI_DAILY_CALL_CAP', undefined], ['AI_DAILY_COST_CAP_USD', 'lots'], ['AI_OPENROUTER_PROVIDER_JSON', '[]'], ['AI_MAX_RETRIES', '5'],
+    ['AI_TIMEOUT_TOLERANCE_MS', process.env.AI_REQUEST_TIMEOUT_MS], ['AI_DAILY_CALL_CAP', '5001']]) {
     Object.assign(process.env, savedEnv);
     if (value === undefined) delete process.env[name]; else process.env[name] = value;
     await assert.rejects(provider.generate('Synthetic prompt', 'US', generation()), AIUnavailableError, name);
   }
+  Object.assign(process.env, savedEnv);
+  process.env.AI_BUILD_EVAL_CALL_CAP = String(providerModule.MAX_LEDGER_CALL_CAP + 1);
+  assert.throws(() => providerModule.loadProviderRuntime('build-eval'), /AI_BUILD_EVAL_CALL_CAP/, 'call caps are bounded so the settled-id set stays small');
+  process.env.AI_BUILD_EVAL_CALL_CAP = String(providerModule.MAX_LEDGER_CALL_CAP);
+  assert.equal(providerModule.loadProviderRuntime('build-eval').ledger.callCap, 5000);
   Object.assign(process.env, savedEnv);
   process.env.MODEL_GENERATION_EFFORT = 'extreme';
   assert.throws(() => loadModelConfig('GENERATION'), /MODEL_GENERATION_EFFORT/);

@@ -366,6 +366,26 @@ async function handleMessage(req: Request, res: Response, aiUsage: AiTurnUsage) 
         });
     }
 
+    // ── Step 7b: Claim today's message before any model call (review 4 #1) ──
+    // One conditional write, so concurrent requests from one user cannot all pass the read in Step 1 and each spend
+    // model attempts from the global daily cap.
+    let claimedCount: number | undefined;
+    try {
+        claimedCount = await claimMessage(db, patientId, today, limits.messages);
+    } catch (err: any) {
+        safeError(`Chatbot message claim failed: ${err.message}`);
+        return res.status(503).json({ error: 'ASSISTANT_UNAVAILABLE', message: 'The assistant is temporarily unavailable. Please try again later.' });
+    }
+    if (claimedCount === undefined) {
+        publishEvent(EventType.CHATBOT_RATE_LIMITED, { patientId, tier, messagesUsed: limits.messages }, region).catch(() => {});
+        return res.status(429).json({
+            error: 'RATE_LIMIT_EXCEEDED',
+            message: `You've used all ${limits.messages} messages today.${tier === 'free' ? ' Upgrade to Plus for 50 messages/day.' : ''}`,
+            remaining: 0,
+            resetsAt: `${today}T23:59:59Z`,
+        });
+    }
+
     // ── Step 8: Query Planning ────────────────────────────────────
     const plan = await planQuery(scrubbedMessage, intent, region);
     const ragMode = intent === 'faq' || intent === 'action' ? 'naive' : 'mix';
@@ -428,7 +448,9 @@ async function handleMessage(req: Request, res: Response, aiUsage: AiTurnUsage) 
     const estimatedTokens = Math.ceil((scrubbedMessage.length + aiResponse.length + (ragContext?.length || 0)) / 4);
     const persist = turnPersistence(generated.available, validation, aiUsage.reserved);
     if (persist.cache) await setCache(cacheKey, aiResponse);
-    if (persist.countUsage) await updateUsage(db, patientId, today, 1, estimatedTokens);
+    // The message was claimed in Step 7b: add the tokens, or give the message back when no call reserved.
+    if (persist.countUsage) await updateUsage(db, patientId, today, 0, estimatedTokens);
+    else await releaseMessage(db, patientId, today);
     if (persist.saveHistory) await saveChatMessage(db, sessionId, messagesUsed * 2, patientId, message, aiResponse, intent, false, region);
 
     // Audit log (enriched with confidence + validation)
@@ -467,7 +489,7 @@ async function handleMessage(req: Request, res: Response, aiUsage: AiTurnUsage) 
         message: aiResponse,
         intent,
         cached: false,
-        remaining: limits.messages - messagesUsed - (persist.countUsage ? 1 : 0),
+        remaining: Math.max(0, limits.messages - claimedCount + (persist.countUsage ? 0 : 1)),
         responseTimeMs,
     });
 }
@@ -521,6 +543,45 @@ export const getUsage = catchAsync(async (req: Request, res: Response) => {
 });
 
 // ─── Internal Helpers ───────────────────────────────────────────────────
+
+const USAGE_TTL_SECONDS = 365 * 24 * 60 * 60; // 1 year, as updateUsage
+
+/**
+ * Claims one of today's messages atomically: increments messagesUsed only while it is below the limit. Returns the new
+ * count, or undefined when the limit is reached. Store errors are thrown (the caller fails closed).
+ */
+async function claimMessage(db: any, patientId: string, date: string, limit: number): Promise<number | undefined> {
+    try {
+        const result = await db.send(new UpdateCommand({
+            TableName: TABLE_CHATBOT_USAGE,
+            Key: { patientId, date },
+            UpdateExpression: 'SET messagesUsed = if_not_exists(messagesUsed, :zero) + :one, #ttl = if_not_exists(#ttl, :ttl)',
+            ConditionExpression: 'attribute_not_exists(messagesUsed) OR messagesUsed < :limit',
+            ExpressionAttributeNames: { '#ttl': 'ttl' },
+            ExpressionAttributeValues: { ':zero': 0, ':one': 1, ':limit': limit, ':ttl': Math.floor(Date.now() / 1000) + USAGE_TTL_SECONDS },
+            ReturnValues: 'UPDATED_NEW',
+        }));
+        return Number(result?.Attributes?.messagesUsed ?? limit);
+    } catch (err: any) {
+        if (err?.name === 'ConditionalCheckFailedException') return undefined;
+        throw err;
+    }
+}
+
+/** Gives back a claimed message (never below 0). Best effort: a failure keeps the message counted. */
+async function releaseMessage(db: any, patientId: string, date: string) {
+    try {
+        await db.send(new UpdateCommand({
+            TableName: TABLE_CHATBOT_USAGE,
+            Key: { patientId, date },
+            UpdateExpression: 'SET messagesUsed = messagesUsed - :one',
+            ConditionExpression: 'messagesUsed >= :one',
+            ExpressionAttributeValues: { ':one': 1 },
+        }));
+    } catch (err: any) {
+        if (err?.name !== 'ConditionalCheckFailedException') safeError(`Usage release failed: ${err.message}`);
+    }
+}
 
 async function updateUsage(db: any, patientId: string, date: string, messages: number, tokens: number) {
     const ttl = Math.floor(Date.now() / 1000) + 365 * 24 * 60 * 60; // 1 year
