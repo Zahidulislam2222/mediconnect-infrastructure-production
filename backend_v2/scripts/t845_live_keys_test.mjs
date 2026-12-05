@@ -651,6 +651,9 @@ test('doctor erasure: final write failure still answers 200; a missing Cognito u
   assert.doesNotMatch(JSON.stringify(profile), /doctor@example\.test|\+15550100/, 'no erased contact data in the audit store');
   const reads = app([['get', '/doctors/:id', doctorController.getDoctor], ['get', '/doctors/:id/schedule', doctorController.getSchedule]]);
   assert.equal((await call(reads, 'GET', `/doctors/${DOCTOR}`, STRANGER)).status, 404, 'an erased doctor is not served (no rebuilt active PractitionerRole)');
+  // T8-53: the owner view skips the APPROVED rule, so only the DELETED check stops a still-valid token of the erased
+  // doctor from reading the anonymized row.
+  assert.equal((await call(reads, 'GET', `/doctors/${DOCTOR}`, DOCTOR)).status, 404, 'nor to the erased doctor themself');
   assert.equal((await call(reads, 'GET', `/doctors/${DOCTOR}/schedule`, STRANGER)).status, 404, 'nor their working hours');
 });
 
@@ -700,4 +703,45 @@ test('doctor-service refuses to start without a valid erasure restart window or 
   } finally {
     restore();
   }
+});
+
+test('doctor profile: others see only the public card of an approved doctor; the doctor sees their own without internal fields (T8-53)', async () => {
+  const doctor = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(row => row.doctorId === DOCTOR);
+  Object.assign(doctor, { email: 'doctor@example.test', phone: '+15550100', address: '1 Test Street', gender: 'female',
+    licenseNumber: 'LIC-1', aiExtractedText: 'diploma text', diplomaUrl: 's3://test/diploma', consentDetails: { ipAddress: '192.0.2.1' },
+    googleRefreshToken: 'phi:aes1:test:TOKEN', erasureIncompleteSteps: [], specialization: 'Cardiology', bio: 'Bio',
+    consultationFee: 50, schedule: { Monday: { startTime: '09:00', endTime: '17:00' } },
+    resource: { resourceType: 'Practitioner', id: DOCTOR, telecom: [{ value: 'doctor@example.test' }] } });
+  const reads = app([['get', '/doctors/:id', doctorController.getDoctor], ['get', '/register-doctor', doctorController.getDoctor],
+    ['get', '/doctors', doctorController.getDoctors]]);
+  const card = ['avatar', 'bio', 'consultationFee', 'doctorId', 'name', 'practitionerRole', 'schedule', 'specialization', 'verificationStatus'];
+  const secrets = /doctor@example\.test|\+15550100|Test Street|LIC-1|diploma|192\.0\.2\.1|TOKEN|female/;
+
+  for (const path of [`/doctors/${DOCTOR}`, `/register-doctor?id=${DOCTOR}`]) {
+    const seen = await call(reads, 'GET', path, PATIENT);
+    assert.equal(seen.status, 200, path);
+    assert.deepEqual(Object.keys(seen.body).filter(key => seen.body[key] !== undefined).sort(),
+      card.filter(key => key !== 'avatar' || seen.body.avatar !== undefined), `${path}: only the public card`);
+    assert.doesNotMatch(JSON.stringify(seen.body), secrets, `${path}: no private doctor data for another user`);
+    assert.equal(seen.body.name, 'Mehz');
+    assert.equal(seen.body.practitionerRole.specialty[0].coding[0].display, 'Cardiology');
+  }
+
+  const own = await call(reads, 'GET', `/doctors/${DOCTOR}`, DOCTOR);
+  assert.equal(own.status, 200);
+  assert.equal(own.body.email, 'doctor@example.test', 'the doctor reads their own contact details');
+  assert.equal(own.body.name, 'Mehz');
+  for (const internal of ['googleRefreshToken', 'erasureStartedAt', 'erasureIncompleteSteps']) {
+    assert.equal(internal in own.body, false, `internal ${internal} is never returned`);
+  }
+  assert.ok(doctor.googleRefreshToken, 'the stored row is not changed by a read');
+
+  const pendingByOther = await call(reads, 'GET', `/doctors/${PENDING}`, PATIENT);
+  assert.equal(pendingByOther.status, 404, 'a doctor who is not approved is not shown to others');
+  assert.equal((await call(reads, 'GET', `/doctors/${PENDING}`, PENDING)).status, 200, 'a pending doctor reads their own profile');
+
+  const list = await call(reads, 'GET', '/doctors', PATIENT);
+  const listed = list.body.doctors.find(entry => entry.doctorId === DOCTOR);
+  assert.deepEqual(Object.keys(listed).sort(), card.filter(key => key !== 'practitionerRole'), 'list and card share one field list');
+  assert.doesNotMatch(JSON.stringify(list.body), secrets);
 });

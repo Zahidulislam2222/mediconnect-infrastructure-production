@@ -263,54 +263,87 @@ const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : 
     return res.json({ verified: true, message: "Doctor Identity Verified" });
 });
 
+/** Fields any signed-in user may see about a doctor: the booking card (T8-53). One list for getDoctors and getDoctor. */
+async function publicDoctorCard(doc: any, name: string, region: string) {
+    return {
+        doctorId: doc.doctorId,
+        name,
+        specialization: doc.specialization,
+        avatar: await signAvatarUrl(doc.avatar, region),
+        bio: doc.bio,
+        consultationFee: doc.consultationFee,
+        verificationStatus: doc.verificationStatus,
+        schedule: doc.schedule,
+    };
+}
+
+/** Stored for the service itself, never returned, not even to the doctor (T8-53). */
+const INTERNAL_DOCTOR_FIELDS = ['googleRefreshToken', 'erasureStartedAt', 'erasureIncompleteSteps'] as const;
+
+/** FHIR PractitionerRole built only from public card fields. */
+function practitionerRoleOf(doctor: { doctorId: string; specialization?: string; schedule?: Record<string, any> }) {
+    return {
+        resourceType: "PractitionerRole",
+        id: `role-${doctor.doctorId}`,
+        active: true,
+        practitioner: { reference: `Practitioner/${doctor.doctorId}` },
+        code: [{ coding: [{ system: "http://terminology.hl7.org/CodeSystem/practitioner-role", code: "doctor", display: "Doctor" }] }],
+        specialty: [{ coding: [{ system: "http://snomed.info/sct", code: doctor.specialization || "394814009", display: doctor.specialization || "General practice" }] }],
+        availableTime: doctor.schedule ? Object.entries(doctor.schedule).map(([day, times]: [string, any]) => ({
+            daysOfWeek: [day.toLowerCase()],
+            availableStartTime: times.startTime,
+            availableEndTime: times.endTime
+        })) : [],
+    };
+}
+
+/**
+ * GET /doctors/:id and GET /register-doctor?id= (T8-53). The doctor reads their own profile without internal fields;
+ * anyone else gets only the public booking card of an APPROVED doctor (others 404, as in the list and booking).
+ * An erased doctor is 404 for everyone (T8-45 review 4).
+ */
 export const getDoctor = catchAsync(async (req: Request, res: Response) => {
     const region = extractRegion(req) as string;
     const docClient = getRegionalClient(region);
     const id = req.params.id || req.query.id;
 
-    if (!id) return res.status(400).json({ error: 'Missing Doctor ID' });
+    if (!id || typeof id !== 'string') return res.status(400).json({ error: 'Missing Doctor ID' });
 
     const result = await docClient.send(new GetCommand({
         TableName: CONFIG.DYNAMO_TABLE,
-        Key: { doctorId: String(id) }
+        Key: { doctorId: id }
     }));
 
-    // An erased doctor is not served (the PractitionerRole rebuilt below would otherwise show it active; T8-45 review 4).
-    if (!result.Item || result.Item.verificationStatus === 'DELETED') return res.status(404).json({ error: 'Doctor not found' });
-
+    const caller = (req as any).user?.sub;
+    const isOwner = Boolean(caller) && caller === id;
     const doctor = result.Item;
-
-    // 🟢 FIX #8: Decrypt PHI (doctor name) before returning to client
-    try {
-        const decrypted = await decryptPHI({ name: doctor.name }, region);
-        if (decrypted.name) doctor.name = decrypted.name;
-    } catch { return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'Protected data is temporarily unavailable.' }); }
-
-    doctor.avatar = await signAvatarUrl(doctor.avatar, region);
-
-    // Include PractitionerRole FHIR resource in response
-    if (!doctor.practitionerRole && doctor.resource) {
-        doctor.practitionerRole = {
-            resourceType: "PractitionerRole",
-            id: `role-${doctor.doctorId}`,
-            active: true,
-            practitioner: { reference: `Practitioner/${doctor.doctorId}` },
-            code: [{ coding: [{ system: "http://terminology.hl7.org/CodeSystem/practitioner-role", code: "doctor", display: "Doctor" }] }],
-            specialty: [{ coding: [{ system: "http://snomed.info/sct", code: doctor.specialization || "394814009", display: doctor.specialization || "General practice" }] }],
-            availableTime: doctor.schedule ? Object.entries(doctor.schedule).map(([day, times]: [string, any]) => ({
-                daysOfWeek: [day.toLowerCase()],
-                availableStartTime: times.startTime,
-                availableEndTime: times.endTime
-            })) : [],
-        };
+    if (!doctor || doctor.verificationStatus === 'DELETED' || (!isOwner && doctor.verificationStatus !== 'APPROVED')) {
+        return res.status(404).json({ error: 'Doctor not found' });
     }
 
-    await writeAuditLog((req as any).user?.sub || "SYSTEM", String(id), "READ_DOCTOR", "Profile viewed", {
+    // 🟢 FIX #8: Decrypt PHI (doctor name) before returning to client
+    let name = doctor.name;
+    try {
+        const decrypted = await decryptPHI({ name: doctor.name }, region);
+        if (decrypted.name) name = decrypted.name;
+    } catch { return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'Protected data is temporarily unavailable.' }); }
+
+    let body: Record<string, any>;
+    if (isOwner) {
+        body = { ...doctor, name, avatar: await signAvatarUrl(doctor.avatar, region) };
+        for (const field of INTERNAL_DOCTOR_FIELDS) delete body[field];
+        if (!body.practitionerRole && body.resource) body.practitionerRole = practitionerRoleOf(body as any);
+    } else {
+        const card = await publicDoctorCard(doctor, name, region);
+        body = { ...card, practitionerRole: practitionerRoleOf(card) };
+    }
+
+    await writeAuditLog(caller || "SYSTEM", id, "READ_DOCTOR", isOwner ? "Own profile viewed" : "Public profile viewed", {
         region: region,
         ipAddress: req.ip
     });
 
-    res.status(200).json(doctor);
+    res.status(200).json(body);
 });
 
 export const updateDoctor = catchAsync(async (req: Request, res: Response) => {
@@ -480,16 +513,7 @@ export const getDoctors = catchAsync(async (req: Request, res: Response) => {
             return null;
         }
 
-        return {
-            doctorId: doc.doctorId,
-            name: decryptedName,
-            specialization: doc.specialization,
-            avatar: await signAvatarUrl(doc.avatar, region),
-            bio: doc.bio,
-            consultationFee: doc.consultationFee,
-            verificationStatus: doc.verificationStatus,
-            schedule: doc.schedule
-        };
+        return publicDoctorCard(doc, decryptedName, region);
     }));
 
     if (decryptionFailed) {
