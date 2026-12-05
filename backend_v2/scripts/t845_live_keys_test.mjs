@@ -94,6 +94,16 @@ function matches(expression, values = {}, names = {}, row) {
 }
 const clone = value => structuredClone(value);
 
+/** Real DynamoDB returns only the attributes a ProjectionExpression lists (top level; #names resolved). */
+function project(row, input) {
+  if (!row || !input.ProjectionExpression) return row;
+  const attributes = input.ProjectionExpression.split(',').map(part => {
+    const top = part.trim().split(/[.[]/)[0];
+    return input.ExpressionAttributeNames?.[top] ?? top;
+  });
+  return Object.fromEntries(attributes.filter(attribute => attribute in row).map(attribute => [attribute, row[attribute]]));
+}
+
 /** Real DynamoDB rejects a request that references an undefined :value or #name, or defines one it never uses. */
 function checkPlaceholders(input) {
   const text = ['UpdateExpression', 'ConditionExpression', 'KeyConditionExpression', 'FilterExpression', 'ProjectionExpression']
@@ -126,7 +136,7 @@ function execute(command) {
   const rows = rowsOf(input.TableName);
   if (kind === 'GetCommand') {
     assertKey(input.TableName, input.Key);
-    return { Item: clone(rows.find(row => sameKey(schema, row, input.Key))) };
+    return { Item: clone(project(rows.find(row => sameKey(schema, row, input.Key)), input)) };
   }
   if (kind === 'PutCommand') {
     for (const attribute of schema.key) if (input.Item[attribute] === undefined) throw dynamoError('ValidationException', `Missing the key ${attribute}`);
@@ -147,7 +157,7 @@ function execute(command) {
     if (attribute !== hash) throw dynamoError('ValidationException', 'Query condition missed key schema element: ' + hash);
     const items = rows.filter(row => row[hash] === input.ExpressionAttributeValues[found[2]])
       .filter(row => matches(input.FilterExpression, input.ExpressionAttributeValues, input.ExpressionAttributeNames, row));
-    return { Items: clone(input.Limit ? items.slice(0, input.Limit) : items) };
+    return { Items: clone((input.Limit ? items.slice(0, input.Limit) : items).map(row => project(row, input))) };
   }
   if (kind === 'ScanCommand') {
     // One row per page, so pagination is exercised; Limit applies before the filter, as in DynamoDB.
@@ -155,7 +165,8 @@ function execute(command) {
     const read = rows.slice(start, start + Math.min(input.Limit ?? 1, 1));
     const last = start + read.length < rows.length ? Object.fromEntries(schema.key.map(a => [a, read.at(-1)[a]])) : undefined;
     return {
-      Items: clone(read.filter(row => matches(input.FilterExpression, input.ExpressionAttributeValues, input.ExpressionAttributeNames, row))),
+      Items: clone(read.filter(row => matches(input.FilterExpression, input.ExpressionAttributeValues, input.ExpressionAttributeNames, row))
+        .map(row => project(row, input))),
       LastEvaluatedKey: last,
     };
   }
@@ -656,4 +667,19 @@ test('doctor erasure without its restart-window setting fails before any change'
   const row = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(candidate => candidate.doctorId === DOCTOR);
   assert.equal(row.verificationStatus, 'APPROVED');
   assert.equal(row.email, 'doctor@example.test');
+});
+
+test('doctor-service refuses to start without a valid erasure restart window (startup check, review 6)', () => {
+  const { assertDoctorStartupSettings } = doctorRequire('./dist/doctor-service/src/startup-settings.js');
+  const saved = process.env.DOCTOR_ERASURE_STALE_MINUTES;
+  try {
+    assert.doesNotThrow(() => assertDoctorStartupSettings(), 'the documented example settings start the service');
+    for (const bad of [undefined, '0', '-5', 'fifteen', '1.5']) {
+      if (bad === undefined) delete process.env.DOCTOR_ERASURE_STALE_MINUTES;
+      else process.env.DOCTOR_ERASURE_STALE_MINUTES = bad;
+      assert.throws(() => assertDoctorStartupSettings(), /DOCTOR_ERASURE_STALE_MINUTES/, `refused: ${bad}`);
+    }
+  } finally {
+    process.env.DOCTOR_ERASURE_STALE_MINUTES = saved;
+  }
 });
