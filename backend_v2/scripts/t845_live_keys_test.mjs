@@ -454,7 +454,7 @@ test('imaging scans: refused without the care rule; an approved doctor\'s break-
   }
   const treating = await call(server, 'GET', `/ehr/${PATIENT}/scans`, DOCTOR);
   assert.equal(treating.status, 200);
-  assert.equal(treating.body.length, 1);
+  assert.equal(treating.body.length, 1, 'removed scans are not served');
   assert.equal((await call(server, 'POST', '/emergency-access', PENDING, { patientId: PATIENT, reasonCode: 'life_threatening' })).status, 403);
   const reasons = emergency.EMERGENCY_REASONS ?? [];
   const reasonCode = reasons[0]?.code ?? 'life_threatening';
@@ -596,7 +596,7 @@ test('break-glass: no scans without a stored audit record (503) and none for a c
     if (action === 'READ_IMAGING_BREAK_GLASS' && meta?.requirePersistence) throw new Error(services[0].audit.AUDIT_PERSISTENCE_REQUIRED);
   });
   const unaudited = await call(server, 'GET', `/ehr/${PATIENT}/scans`, STRANGER);
-  assert.equal(unaudited.status, 503);
+  assert.equal(unaudited.status, 503, 'break-glass scans need a stored audit record');
   assert.equal(Array.isArray(unaudited.body), false, 'no scan data in the response');
   services[0].audit.writeAuditLog.mock.mockImplementation(async () => undefined);
   rowsOf(LIVE.TABLE_PATIENTS).find(row => row.patientId === PATIENT).isIdentityVerified = false;
@@ -661,7 +661,8 @@ test('doctor erasure without its restart-window setting fails before any change'
   try {
     assert.equal((await call(server, 'DELETE', `/doctors/${DOCTOR}`, DOCTOR)).status, 503);
   } finally {
-    process.env.DOCTOR_ERASURE_STALE_MINUTES = saved;
+    if (saved === undefined) delete process.env.DOCTOR_ERASURE_STALE_MINUTES;
+    else process.env.DOCTOR_ERASURE_STALE_MINUTES = saved;
   }
   assert.deepEqual(outbound, []);
   const row = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(candidate => candidate.doctorId === DOCTOR);
@@ -692,6 +693,9 @@ test('doctor-service refuses to start without a valid erasure restart window or 
       restore();
       delete process.env[name];
       assert.throws(() => assertDoctorStartupSettings(), new RegExp(name), `refused without ${name}`);
+      // Each must also be a Parameter Store path, not just present.
+      process.env[name] = 'not-a-path';
+      assert.throws(() => assertDoctorStartupSettings(), new RegExp(name), `refused with an invalid ${name}`);
     }
   } finally {
     restore();
