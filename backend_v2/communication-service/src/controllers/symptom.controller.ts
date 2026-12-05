@@ -44,7 +44,7 @@ export const checkSymptoms = async (req: Request, res: Response) => {
             return res.status(400).json({ error: "No medical symptoms detected." });
         }
 
-        // 3. AI CIRCUIT BREAKER (Azure -> Bedrock -> Vertex)
+        // 3. AI (Anthropic -> OpenRouter, daily call cap; ai-provider.ts)
         const prompt = `Analyze these symptoms: ${symptoms.join(", ")}. Determine risk: High, Medium, or Low. Return ONLY JSON: {"risk": "High|Medium|Low", "reason": "Short explanation"}`;
         const aiResponse = await aiService.generateResponse(prompt, [], userRegion);
         const analysis = parseClinicalAssessment(aiResponse.text);

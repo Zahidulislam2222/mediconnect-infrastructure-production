@@ -33,7 +33,7 @@ test('the MPI controller loads when no soundex index is configured', () => {
 });
 
 test('the communication service loads with no AI model configured and AI calls fail closed', async () => {
-  const names = Object.keys(process.env).filter(name => /^MODEL_[A-Z]+_(BEDROCK|VERTEX|AZURE)$/.test(name));
+  const names = Object.keys(process.env).filter(name => /^MODEL_[A-Z]+_(PRIMARY|BACKUP)$/.test(name));
   const saved = Object.fromEntries(names.map(name => [name, process.env[name]]));
   for (const name of names) delete process.env[name];
   try {
@@ -43,7 +43,7 @@ test('the communication service loads with no AI model configured and AI calls f
     let router;
     assert.doesNotThrow(() => { router = commRequire(routerPath); });
     await assert.rejects(router.modelRouter.route('generation', 'synthetic prompt', 'US'),
-      /Missing required configuration: MODEL_GENERATION_BEDROCK/);
+      { name: 'AIUnavailableError' });
   } finally {
     Object.assign(process.env, saved);
   }

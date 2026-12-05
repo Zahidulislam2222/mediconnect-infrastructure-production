@@ -77,7 +77,7 @@ app.use(morgan((tokens, req, res) => {
 
 // ─── RATE LIMIT FIX: AI endpoint rate limiter ────────────────────────────
 // ORIGINAL: /ai/* endpoints had no per-user rate limiting, only the global
-// 100 req/15min limiter. AI calls are expensive (Bedrock/Vertex/Azure)
+// 100 req/15min limiter. AI calls are billed (Anthropic/OpenRouter; global daily cap in ai-provider.ts)
 // and could be abused to burn API credits or cause provider throttling.
 // FIX: 5 req/min per authenticated user on all /ai/* routes.
 // ─────────────────────────────────────────────────────────────────────────

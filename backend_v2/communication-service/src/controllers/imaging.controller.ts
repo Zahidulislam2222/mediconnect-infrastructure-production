@@ -11,7 +11,7 @@ import autoTable from 'jspdf-autotable';
 
 const aiService = new AICircuitBreaker();
 
-// 🟢 GDPR FIX: Extract region for Azure Cosmos DB routing
+// Region of the request (jurisdiction routing)
 const extractRegion = (req: Request): string => requestJurisdiction(req);
 
 export const analyzeClinicalImage = async (req: Request, res: Response) => {
