@@ -65,6 +65,7 @@ test('real local HTTP controller returns503 with no report or persistence on una
       assert.deepEqual(await response.json(), { success: false, status: 'unavailable', code: 'AI_ASSESSMENT_UNAVAILABLE' });
     }
   } finally {
+    server.closeAllConnections(); // keep-alive sockets would hold server.close() open (review 3 #7)
     await new Promise(resolve => server.close(resolve));
     mock.restoreAll();
   }

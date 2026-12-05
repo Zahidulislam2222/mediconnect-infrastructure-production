@@ -21,6 +21,8 @@
  *   - Backup calls carry the configured OpenRouter provider routing (pinned upstream, no data collection).
  * Model IDs, effort, limits, prices, caps, URLs, key parameter names, timeouts and routing are settings (.env.example).
  */
+import { AsyncLocalStorage } from 'async_hooks';
+import { randomUUID } from 'crypto';
 import Anthropic from '@anthropic-ai/sdk';
 import { UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { getRegionalClient, getSSMParameter } from '../../../shared/aws-config';
@@ -91,17 +93,38 @@ export interface ProviderRuntime {
     inputOverheadTokens: number;
     /** Upper bound on waiting for a usage settlement before answering (the reservation stays if it does not land). */
     settleTimeoutMs: number;
+    /** A client timeout within this margin of timeoutMs counts as a request that ran to the timeout (timer jitter). */
+    timeoutToleranceMs: number;
+    /** Price of a cache-creation input token relative to a plain input token (assumption, see .env.example). */
+    cacheWritePriceMultiplier: number;
     /** Extra attempts at the primary after a transient error, each with its own slot. */
     primaryRetries: number;
-    dailyCallCap: number;
-    dailyCostCapMicroUsd: number;
     inputMicroUsdPerToken: number;
     outputMicroUsdPerToken: number;
     usageTable: string;
-    counterId: string;
     counterRegion: string;
-    counterTtlSeconds: number;
+    ledger: Ledger;
 }
+
+/**
+ * Which budget a provider spends from. 'service': the production daily ledger (one row per UTC day, call and spend caps
+ * per day, expires after AI_USAGE_COUNTER_TTL_DAYS). 'build-eval': the owner's one-time build/eval budget (one cumulative
+ * row that never expires); every eval or smoke script must use createBuildEvalProvider() (review 3 #6).
+ */
+export type LedgerPurpose = 'service' | 'build-eval';
+
+export interface Ledger {
+    counterId: string;
+    /** The row's sort key: the UTC day for the daily ledger, a fixed key for the cumulative one. */
+    period: 'daily' | 'cumulative';
+    callCap: number;
+    costCapMicroUsd: number;
+    /** Daily rows expire; the cumulative row does not (its total must outlive any TTL). */
+    ttlSeconds?: number;
+}
+
+/** Sort key of the cumulative build/eval ledger row (protocol constant of the counter table layout). */
+export const CUMULATIVE_LEDGER_KEY = 'all-time';
 
 function requiredNonNegativeNumber(name: string): number {
     const value = Number(requiredEnv(name));
@@ -117,7 +140,7 @@ function openRouterRouting(): Record<string, unknown> {
     return parsed as Record<string, unknown>;
 }
 
-export function loadProviderRuntime(): ProviderRuntime {
+export function loadProviderRuntime(purpose: LedgerPurpose = 'service'): ProviderRuntime {
     const primaryRetries = Number(requiredEnv('AI_MAX_RETRIES'));
     if (!Number.isInteger(primaryRetries) || primaryRetries < 0 || primaryRetries > 2) throw new Error('Invalid configuration: AI_MAX_RETRIES');
     const toMicro = (usd: number) => Math.round(usd * 1_000_000);
@@ -131,16 +154,26 @@ export function loadProviderRuntime(): ProviderRuntime {
         imageInputTokens: requiredPositiveInteger('AI_IMAGE_INPUT_TOKENS'),
         inputOverheadTokens: requiredPositiveInteger('AI_INPUT_OVERHEAD_TOKENS'),
         settleTimeoutMs: requiredPositiveInteger('AI_USAGE_SETTLE_TIMEOUT_MS'),
+        timeoutToleranceMs: requiredNonNegativeNumber('AI_TIMEOUT_TOLERANCE_MS'),
+        cacheWritePriceMultiplier: requiredNonNegativeNumber('AI_CACHE_WRITE_PRICE_MULTIPLIER'),
         primaryRetries,
-        dailyCallCap: requiredPositiveInteger('AI_DAILY_CALL_CAP'),
-        dailyCostCapMicroUsd: toMicro(requiredNonNegativeNumber('AI_DAILY_COST_CAP_USD')),
         // USD per million tokens equals micro-USD per token.
         inputMicroUsdPerToken: requiredNonNegativeNumber('AI_PRICE_INPUT_USD_PER_MTOK'),
         outputMicroUsdPerToken: requiredNonNegativeNumber('AI_PRICE_OUTPUT_USD_PER_MTOK'),
         usageTable: requiredEnv('TABLE_CHATBOT_USAGE'),
-        counterId: requiredEnv('AI_USAGE_COUNTER_ID'),
         counterRegion: requiredEnv('AI_USAGE_COUNTER_REGION'),
-        counterTtlSeconds: requiredPositiveInteger('AI_USAGE_COUNTER_TTL_DAYS') * 24 * 60 * 60,
+        ledger: purpose === 'build-eval'
+            ? {
+                counterId: requiredEnv('AI_BUILD_EVAL_COUNTER_ID'), period: 'cumulative',
+                callCap: requiredPositiveInteger('AI_BUILD_EVAL_CALL_CAP'),
+                costCapMicroUsd: toMicro(requiredNonNegativeNumber('AI_BUILD_EVAL_CAP_USD')),
+            }
+            : {
+                counterId: requiredEnv('AI_USAGE_COUNTER_ID'), period: 'daily',
+                callCap: requiredPositiveInteger('AI_DAILY_CALL_CAP'),
+                costCapMicroUsd: toMicro(requiredNonNegativeNumber('AI_DAILY_COST_CAP_USD')),
+                ttlSeconds: requiredPositiveInteger('AI_USAGE_COUNTER_TTL_DAYS') * 24 * 60 * 60,
+            },
     };
 }
 
@@ -149,8 +182,9 @@ export interface MessagesClient {
     messages: { create(body: Anthropic.MessageCreateParamsNonStreaming): Promise<Anthropic.Message> };
 }
 
-/** One attempt's hold on the daily counter: the row (UTC day) it was taken on and the worst-case cost it added. */
+/** One attempt's hold on a ledger: its id, the row (sort key) it was taken on and the worst-case cost it added. */
 export interface Reservation {
+    id: string;
     date: string;
     reserveMicroUsd: number;
 }
@@ -158,50 +192,87 @@ export interface Reservation {
 export interface ProviderDependencies {
     loadKey(parameter: string, region: string): Promise<string | undefined>;
     createClient(options: { apiKey: string; baseURL: string; timeout: number; maxRetries: number }): MessagesClient;
-    /** Reserves one call and its worst-case cost on today's counter; undefined when either cap would be passed. */
+    /** Reserves one call and its worst-case cost on the ledger row; undefined when either cap would be passed. */
     reserveCall(runtime: ProviderRuntime, reserveMicroUsd: number): Promise<Reservation | undefined>;
-    /** Replaces a reservation by the actual cost (adds actual - reserve, which may be negative) and records the tokens. */
+    /**
+     * Replaces a reservation by the actual cost (adds actual - reserve, which may be negative) and records the tokens.
+     * Idempotent per reservation id: a retried or replayed settlement is applied once.
+     */
     settleUsage(runtime: ProviderRuntime, reservation: Reservation, inputTokens: number, outputTokens: number, actualMicroUsd: number): Promise<void>;
 }
 
 const utcDate = () => new Date().toISOString().slice(0, 10);
+const ledgerKey = (ledger: Ledger) => ledger.period === 'daily' ? utcDate() : CUMULATIVE_LEDGER_KEY;
 
 export const defaultProviderDependencies: ProviderDependencies = {
     loadKey: (parameter, region) => getSSMParameter(parameter, region, true),
     createClient: options => new Anthropic(options),
     async reserveCall(runtime, reserveMicroUsd) {
-        // A single call that could cost more than the whole daily cap is refused without a write (cap 0 = no paid calls).
-        if (reserveMicroUsd > runtime.dailyCostCapMicroUsd) return undefined;
-        const date = utcDate();
+        const { ledger } = runtime;
+        // A single call that could cost more than the whole cap is refused without a write (cap 0 = no paid calls).
+        if (reserveMicroUsd > ledger.costCapMicroUsd) return undefined;
+        const date = ledgerKey(ledger);
+        // A lost response retried by the SDK can apply this twice: that over-counts, the safe direction.
         try {
             await getRegionalClient(runtime.counterRegion).send(new UpdateCommand({
                 TableName: runtime.usageTable,
-                Key: { patientId: runtime.counterId, date },
-                UpdateExpression: 'SET #ttl = if_not_exists(#ttl, :ttl) ADD aiCalls :one, aiCostMicroUsd :reserve',
+                Key: { patientId: ledger.counterId, date },
+                UpdateExpression: ledger.ttlSeconds
+                    ? 'SET #ttl = if_not_exists(#ttl, :ttl) ADD aiCalls :one, aiCostMicroUsd :reserve'
+                    : 'ADD aiCalls :one, aiCostMicroUsd :reserve',
                 ConditionExpression: '(attribute_not_exists(aiCalls) OR aiCalls < :cap) AND (attribute_not_exists(aiCostMicroUsd) OR aiCostMicroUsd <= :costLimit)',
-                ExpressionAttributeNames: { '#ttl': 'ttl' },
+                ...(ledger.ttlSeconds ? { ExpressionAttributeNames: { '#ttl': 'ttl' } } : {}),
                 ExpressionAttributeValues: {
-                    ':one': 1, ':reserve': reserveMicroUsd, ':cap': runtime.dailyCallCap,
-                    ':costLimit': runtime.dailyCostCapMicroUsd - reserveMicroUsd,
-                    ':ttl': Math.floor(Date.now() / 1000) + runtime.counterTtlSeconds,
+                    ':one': 1, ':reserve': reserveMicroUsd, ':cap': ledger.callCap,
+                    ':costLimit': ledger.costCapMicroUsd - reserveMicroUsd,
+                    ...(ledger.ttlSeconds ? { ':ttl': Math.floor(Date.now() / 1000) + ledger.ttlSeconds } : {}),
                 },
             }));
-            return { date, reserveMicroUsd };
+            return { id: randomUUID(), date, reserveMicroUsd };
         } catch (error: any) {
             if (error?.name === 'ConditionalCheckFailedException') return undefined;
             throw error;
         }
     },
     async settleUsage(runtime, reservation, inputTokens, outputTokens, actualMicroUsd) {
-        await getRegionalClient(runtime.counterRegion).send(new UpdateCommand({
-            TableName: runtime.usageTable,
-            // The reservation's own row, so a call that ends after midnight UTC settles the day it was charged to.
-            Key: { patientId: runtime.counterId, date: reservation.date },
-            UpdateExpression: 'ADD aiInputTokens :in, aiOutputTokens :out, aiCostMicroUsd :delta',
-            ExpressionAttributeValues: { ':in': inputTokens, ':out': outputTokens, ':delta': actualMicroUsd - reservation.reserveMicroUsd },
-        }));
+        try {
+            await getRegionalClient(runtime.counterRegion).send(new UpdateCommand({
+                TableName: runtime.usageTable,
+                // The reservation's own row, so a call that ends after midnight UTC settles the day it was charged to.
+                Key: { patientId: runtime.ledger.counterId, date: reservation.date },
+                // The id joins the settled set in the same write, so a retry of a write that landed is refused.
+                UpdateExpression: 'ADD aiInputTokens :in, aiOutputTokens :out, aiCostMicroUsd :delta, settledIds :ids',
+                ConditionExpression: 'NOT contains(settledIds, :id)',
+                ExpressionAttributeValues: {
+                    ':in': inputTokens, ':out': outputTokens, ':delta': actualMicroUsd - reservation.reserveMicroUsd,
+                    ':ids': new Set([reservation.id]), ':id': reservation.id,
+                },
+            }));
+        } catch (error: any) {
+            // Already applied (an earlier attempt of this settlement landed): nothing more to do.
+            if (error?.name === 'ConditionalCheckFailedException') return;
+            throw error;
+        }
     },
 };
+
+/** Per-request record of whether any model attempt reserved on a ledger (the chatbot counts such turns; review 3 #2). */
+export interface AiTurnUsage {
+    reserved: boolean;
+}
+
+const turnUsage = new AsyncLocalStorage<AiTurnUsage>();
+
+/** Runs a request's work so that every reservation made inside it marks `usage.reserved`. */
+export function runAiTurn<T>(usage: AiTurnUsage, work: () => Promise<T>): Promise<T> {
+    return turnUsage.run(usage, work);
+}
+
+/** Marks the current request as having reserved on a ledger (no-op outside runAiTurn). */
+export function markAiReservation(): void {
+    const usage = turnUsage.getStore();
+    if (usage) usage.reserved = true;
+}
 
 /**
  * Upper bound of the input tokens of one request. Text counts its UTF-8 bytes (a byte-level tokenizer never makes more
@@ -244,7 +315,9 @@ function nextStepAfter(error: unknown, abandoned: boolean): NextStep {
 function refusedWithoutWork(error: unknown): boolean {
     if (!(error instanceof Anthropic.APIError) || error instanceof Anthropic.APIConnectionError) return false;
     const status = error.status;
-    return status !== undefined && ((status >= 400 && status < 500) || status === 529);
+    // 408/409 are transient and may follow work already done (an OpenRouter 408 can be billed): keep those.
+    // Assumption (unverified, dossier section 3): other 4xx and 529 are not billed.
+    return status !== undefined && ((status >= 400 && status < 500 && status !== 408 && status !== 409) || status === 529);
 }
 
 const describeError = (error: unknown) => error instanceof Anthropic.APIError
@@ -254,12 +327,12 @@ const describeError = (error: unknown) => error instanceof Anthropic.APIError
 export class AIProvider {
     private clients = new Map<string, MessagesClient>();
 
-    constructor(private readonly deps: ProviderDependencies = defaultProviderDependencies) {}
+    constructor(private readonly deps: ProviderDependencies = defaultProviderDependencies, private readonly purpose: LedgerPurpose = 'service') {}
 
     public async generate(content: MessageContent, region: string, config: ModelConfig, logs: string[] = []): Promise<AIResponse> {
         let runtime: ProviderRuntime;
         try {
-            runtime = loadProviderRuntime();
+            runtime = loadProviderRuntime(this.purpose);
         } catch (error) {
             safeError('AI provider settings are missing or invalid', error);
             throw new AIUnavailableError();
@@ -292,9 +365,10 @@ export class AIProvider {
                 throw new AIUnavailableError();
             }
             if (!reservation) {
-                safeLog('AI daily call or spend cap reached; no model call made');
+                safeLog(`AI ${this.purpose} call or spend cap reached; no model call made`);
                 throw new AIUnavailableError();
             }
+            markAiReservation();
 
             let message: Anthropic.Message;
             const startedAt = Date.now();
@@ -309,10 +383,11 @@ export class AIProvider {
                 message = await this.client(attempt.provider, apiKey, runtime, region).messages.create(body);
             } catch (error) {
                 logs.push(`${attempt.provider.name} failed: ${describeError(error)}`);
-                const abandoned = error instanceof Anthropic.APIConnectionTimeoutError && Date.now() - startedAt >= runtime.timeoutMs;
+                const abandoned = error instanceof Anthropic.APIConnectionTimeoutError
+                    && Date.now() - startedAt >= runtime.timeoutMs - runtime.timeoutToleranceMs;
                 const step = nextStepAfter(error, abandoned);
                 // Refused without work: release the reservation. Otherwise it stays in full (the request may be billed).
-                if (refusedWithoutWork(error)) await this.settle(runtime, reservation, 0, 0);
+                if (refusedWithoutWork(error)) await this.settle(runtime, reservation, 0, 0, 0);
                 const next = step === 'retry' ? index + 1 : step === 'backup' && index < backupIndex ? backupIndex : attempts.length;
                 if (next < attempts.length) {
                     safeError(`AI ${attempt.provider.name} attempt failed (${describeError(error)}); trying ${attempts[next].provider.name}`);
@@ -325,9 +400,13 @@ export class AIProvider {
 
             const usage = message?.usage;
             if (usage && Number.isFinite(usage.input_tokens) && Number.isFinite(usage.output_tokens)) {
-                // Cache reads/writes are billed input too (no cache_control is sent, so they are normally 0).
-                const inputTokens = usage.input_tokens + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0);
-                await this.settle(runtime, reservation, inputTokens, usage.output_tokens);
+                // Cache reads/writes are billed input too (no cache_control is sent, so they are normally 0). Reads are
+                // counted at the full input price (over-counts); writes at the configured multiplier.
+                const cacheWrite = usage.cache_creation_input_tokens ?? 0;
+                const plainInput = usage.input_tokens + (usage.cache_read_input_tokens ?? 0);
+                const actual = Math.ceil((plainInput + cacheWrite * runtime.cacheWritePriceMultiplier) * runtime.inputMicroUsdPerToken
+                    + usage.output_tokens * runtime.outputMicroUsdPerToken);
+                await this.settle(runtime, reservation, plainInput + cacheWrite, usage.output_tokens, actual);
             } else {
                 safeError(`AI ${attempt.provider.name} answer carried no token usage; full reservation kept`);
             }
@@ -347,8 +426,7 @@ export class AIProvider {
     }
 
     /** Settles a reservation to the actual cost; waits at most settleTimeoutMs. On failure the reservation stays. */
-    private async settle(runtime: ProviderRuntime, reservation: Reservation, inputTokens: number, outputTokens: number) {
-        const actual = Math.ceil(inputTokens * runtime.inputMicroUsdPerToken + outputTokens * runtime.outputMicroUsdPerToken);
+    private async settle(runtime: ProviderRuntime, reservation: Reservation, inputTokens: number, outputTokens: number, actual: number) {
         let timer: NodeJS.Timeout | undefined;
         const timeout = new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), runtime.settleTimeoutMs); });
         try {
@@ -371,6 +449,11 @@ export class AIProvider {
         }
         return client;
     }
+}
+
+/** The provider every eval or smoke script must use: it spends only from the one-time build/eval ledger. */
+export function createBuildEvalProvider(deps: ProviderDependencies = defaultProviderDependencies): AIProvider {
+    return new AIProvider(deps, 'build-eval');
 }
 
 /** Media type of a base64 image from its leading bytes; undefined when it is not a supported format. */

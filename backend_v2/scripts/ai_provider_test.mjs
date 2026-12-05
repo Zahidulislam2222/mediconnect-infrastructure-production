@@ -60,7 +60,7 @@ function world({ keys = { anthropic: 'test-anthropic-key', openrouter: 'test-ope
       state.used += 1;
       state.cost += reserve;
       state.reserves.push(reserve);
-      return { date: '2026-12-05', reserveMicroUsd: reserve };
+      return { id: `test-reservation-${state.used}`, date: '2026-12-05', reserveMicroUsd: reserve };
     },
     settleUsage: settleUsage ?? (async (_runtime, reservation, input, output, actual) => {
       state.usage.push([input, output, actual]);
@@ -121,7 +121,8 @@ test('primary success: Anthropic is called with the configured model, effort and
 });
 
 for (const [label, failure] of [['connection error', () => new Anthropic.APIConnectionError({ message: 'test' })],
-  ['server 500', () => apiError(500)], ['early connect timeout', () => new Anthropic.APIConnectionTimeoutError()]]) {
+  ['server 500', () => apiError(500)], ['request timeout 408', () => apiError(408)], ['conflict 409', () => apiError(409)],
+  ['early connect timeout', () => new Anthropic.APIConnectionTimeoutError()]]) {
   test(`primary ${label}: one more primary attempt, then OpenRouter with routing, its key and model; every attempt holds a slot`, async () => {
     const logs = [];
     const { state, provider } = world({ script: { anthropic: [failure(), failure()], openrouter: [textMessage('Backup answer')] } });
@@ -168,6 +169,33 @@ test('a request that ran to the client timeout is never sent again: no retry, no
   assert.deepEqual(providersOf(state), ['anthropic']);
   assert.deepEqual(state.usage, [], 'nothing settled');
   assert.equal(state.cost, reserveFor('Synthetic prompt'), 'input and max_tokens output stay charged');
+});
+
+test('a timeout within AI_TIMEOUT_TOLERANCE_MS of the limit counts as a request that ran to the timeout', async () => {
+  process.env.AI_REQUEST_TIMEOUT_MS = '60';
+  process.env.AI_TIMEOUT_TOLERANCE_MS = '50';
+  const { state, provider } = world({ script: { anthropic: [delayed(new Anthropic.APIConnectionTimeoutError(), 20)], openrouter: [textMessage('never')] } });
+  await assert.rejects(provider.generate('Synthetic prompt', 'US', generation()), AIUnavailableError);
+  assert.deepEqual(providersOf(state), ['anthropic'], '20 ms >= 60 - 50 ms: abandoned, not retried');
+});
+
+test('cache tokens: writes priced at AI_CACHE_WRITE_PRICE_MULTIPLIER, reads at the full input price', async () => {
+  const { state, provider } = world({ script: { anthropic: [textMessage('Answer', { usage: { input_tokens: 11, output_tokens: 7, cache_creation_input_tokens: 100, cache_read_input_tokens: 40 } })] } });
+  await provider.generate('Synthetic prompt', 'US', generation());
+  const multiplier = Number(process.env.AI_CACHE_WRITE_PRICE_MULTIPLIER);
+  assert.deepEqual(state.usage, [[151, 7, Math.ceil((51 + 100 * multiplier) * price.input() + 7 * price.output())]]);
+});
+
+test('turn usage: a request is marked only when an attempt reserved on the ledger', async () => {
+  const { runAiTurn } = providerModule;
+  const refused = { reserved: false };
+  const capped = world({ cap: 0, script: { anthropic: [textMessage('never')] } });
+  await assert.rejects(runAiTurn(refused, () => capped.provider.generate('Synthetic prompt', 'US', generation())), AIUnavailableError);
+  assert.equal(refused.reserved, false, 'refused before reserving');
+  const failed = { reserved: false };
+  const failing = world({ script: { anthropic: [apiError(500), apiError(500)], openrouter: [apiError(500)] } });
+  await assert.rejects(runAiTurn(failed, () => failing.provider.generate('Synthetic prompt', 'US', generation())), AIUnavailableError);
+  assert.equal(failed.reserved, true, 'reserved, then failed: the turn counts');
 });
 
 test('a malformed answer or one without usage keeps the full reservation and is not retried', async () => {
@@ -369,8 +397,17 @@ function fakeCounterSend(rows, command, onCost = () => {}) {
   const key = JSON.stringify(command.input.Key);
   const row = rows.get(key) ?? {};
   const values = command.input.ExpressionAttributeValues;
-  if (command.input.ConditionExpression) {
-    assert.equal(command.input.UpdateExpression, 'SET #ttl = if_not_exists(#ttl, :ttl) ADD aiCalls :one, aiCostMicroUsd :reserve');
+  if (command.input.ConditionExpression?.startsWith('NOT contains')) {
+    assert.equal(command.input.UpdateExpression, 'ADD aiInputTokens :in, aiOutputTokens :out, aiCostMicroUsd :delta, settledIds :ids');
+    assert.equal(command.input.ConditionExpression, 'NOT contains(settledIds, :id)');
+    assert.ok(values[':ids'] instanceof Set && values[':ids'].has(values[':id']));
+    if (row.settledIds?.has(values[':id'])) throw Object.assign(new Error('The conditional request failed'), { name: 'ConditionalCheckFailedException' });
+    row.settledIds = new Set([...(row.settledIds ?? []), ...values[':ids']]);
+    row.aiInputTokens = (row.aiInputTokens ?? 0) + values[':in'];
+    row.aiOutputTokens = (row.aiOutputTokens ?? 0) + values[':out'];
+    row.aiCostMicroUsd = (row.aiCostMicroUsd ?? 0) + values[':delta'];
+  } else if (command.input.ConditionExpression) {
+    assert.match(command.input.UpdateExpression, /^(SET #ttl = if_not_exists\(#ttl, :ttl\) )?ADD aiCalls :one, aiCostMicroUsd :reserve$/);
     assert.equal(command.input.ConditionExpression,
       '(attribute_not_exists(aiCalls) OR aiCalls < :cap) AND (attribute_not_exists(aiCostMicroUsd) OR aiCostMicroUsd <= :costLimit)');
     const callsOk = row.aiCalls === undefined || row.aiCalls < values[':cap'];
@@ -380,10 +417,7 @@ function fakeCounterSend(rows, command, onCost = () => {}) {
     row.aiCalls = (row.aiCalls ?? 0) + values[':one'];
     row.aiCostMicroUsd = (row.aiCostMicroUsd ?? 0) + values[':reserve'];
   } else {
-    assert.equal(command.input.UpdateExpression, 'ADD aiInputTokens :in, aiOutputTokens :out, aiCostMicroUsd :delta');
-    row.aiInputTokens = (row.aiInputTokens ?? 0) + values[':in'];
-    row.aiOutputTokens = (row.aiOutputTokens ?? 0) + values[':out'];
-    row.aiCostMicroUsd = (row.aiCostMicroUsd ?? 0) + values[':delta'];
+    assert.fail(`unexpected counter command ${command.input.UpdateExpression}`);
   }
   onCost(row.aiCostMicroUsd ?? 0);
   rows.set(key, row);
@@ -412,24 +446,46 @@ test('the real counter: one conditional update per attempt reserves the call and
   assert.equal(await reserveCall(runtime, 4_001), undefined, '6000 + 4001 would pass the 10000 cap');
   assert.ok(await reserveCall(runtime, 4_000), '6000 + 4000 fits exactly');
   await settleUsage(runtime, a, 100, 200, 4_400);
+  await settleUsage(runtime, a, 100, 200, 4_400);
   const row = [...rows.values()][0];
-  assert.equal(row.aiCostMicroUsd, 8_400, 'settled 6000 -> 4400');
+  assert.equal(row.aiCostMicroUsd, 8_400, 'settled 6000 -> 4400 once, although the settlement was applied twice (SDK retry)');
   assert.equal(row.aiInputTokens, 100);
   const settleCommand = commands.at(-1);
   assert.equal(settleCommand.input.Key.date, a.date, 'settles the reservation\'s own day');
   assert.equal(settleCommand.input.ExpressionAttributeValues[':delta'], -1_600);
+  assert.equal(settleCommand.input.ExpressionAttributeValues[':id'], a.id);
   assert.equal(await reserveCall(runtime, 10_001), undefined, 'a reserve above the whole cap is refused without a write');
   const writes = commands.length;
   process.env.AI_DAILY_COST_CAP_USD = '0';
   assert.equal(await reserveCall(providerModule.loadProviderRuntime(), 1), undefined, 'cost cap 0: no paid call');
   assert.equal(commands.length, writes, 'no write for a refused oversize reserve');
   const [firstCommand] = commands;
+  assert.ok(firstCommand.input.UpdateExpression.startsWith('SET #ttl'), 'daily rows expire');
   assert.equal(firstCommand.region, process.env.AI_USAGE_COUNTER_REGION);
   assert.equal(firstCommand.input.TableName, process.env.TABLE_CHATBOT_USAGE);
   assert.equal(firstCommand.input.Key.patientId, process.env.AI_USAGE_COUNTER_ID);
   assert.equal(firstCommand.input.ExpressionAttributeValues[':costLimit'], 6_000);
   const ttl = firstCommand.input.ExpressionAttributeValues[':ttl'] - Math.floor(Date.now() / 1000);
   assert.ok(Math.abs(ttl - Number(process.env.AI_USAGE_COUNTER_TTL_DAYS) * 86_400) < 5, 'TTL from the setting');
+});
+
+test('build/eval ledger: one cumulative row without TTL, its own caps; the daily ledger is untouched', async () => {
+  const rows = new Map();
+  const commands = [];
+  mock.method(awsConfig, 'getRegionalClient', () => ({ async send(command) { commands.push(command.input); return fakeCounterSend(rows, command); } }));
+  const reserve = reserveFor('Synthetic prompt');
+  process.env.AI_BUILD_EVAL_CAP_USD = String((2 * reserve + 10) / 1_000_000);
+  const sent = [];
+  const deps = { ...providerModule.defaultProviderDependencies, loadKey: async () => 'test-key',
+    createClient: () => ({ messages: { create: async body => { sent.push(body); return textMessage('Eval answer', { usage: { input_tokens: 20, output_tokens: 4096 } }); } } }) };
+  const evalProvider = providerModule.createBuildEvalProvider(deps);
+  await evalProvider.generate('Synthetic prompt', 'US', generation());
+  await evalProvider.generate('Synthetic prompt', 'US', generation());
+  await assert.rejects(evalProvider.generate('Synthetic prompt', 'US', generation()), AIUnavailableError, 'cumulative spend reaches the build/eval cap');
+  assert.equal(sent.length, 2, 'two settled calls (2 x 0.082 USD) leave less than one worst case under the cap');
+  const keys = new Set(commands.map(input => JSON.stringify(input.Key)));
+  assert.deepEqual([...keys], [JSON.stringify({ patientId: process.env.AI_BUILD_EVAL_COUNTER_ID, date: providerModule.CUMULATIVE_LEDGER_KEY })]);
+  assert.ok(commands.every(input => !String(input.UpdateExpression).includes('#ttl')), 'the cumulative row never expires');
 });
 
 test('old providers are gone from the service source and dependencies', async () => {

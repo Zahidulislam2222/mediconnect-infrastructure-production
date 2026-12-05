@@ -20,6 +20,7 @@ import { safeLog, safeError } from '../../../shared/logger';
 import { publishEvent, EventType } from '../../../shared/event-bus';
 import { scrubPII } from '../utils/fhir-mapper';
 import { modelRouter } from '../utils/model-router';
+import { AiTurnUsage, runAiTurn } from '../utils/ai-provider';
 import { scoreConfidence, rerankByRelevance, validateResponse, skippedValidation, ConfidenceScore, ValidationResult } from '../utils/rag-validators';
 import { planQuery, executeQueryPlan } from '../utils/query-planner';
 import { publishMetric, MetricName } from '../../../shared/metrics';
@@ -236,14 +237,16 @@ async function generateAIResponse(
 }
 
 /**
- * What a generated turn may persist (review 2 #7). Only answers that passed validation or skipped it for high
- * confidence are cached (a fallback text, a failed or an unrun validation must not be served for 24 h). A turn with no
- * model answer (cap reached, provider down) does not use up one of the user's daily messages. Fallback texts are not
- * saved to the session history, so they are never fed back into later prompts.
+ * What a generated turn may persist (reviews 2 #7 and 3 #2). Only answers that passed validation or skipped it for high
+ * confidence are cached (a fallback text, a failed or an unrun validation must not be served for 24 h). A turn counts
+ * against the user's daily messages whenever any model attempt in it (planning, generation, validation) reserved on the
+ * AI ledger, even if no answer came back, so one client cannot drain the global cap for free; it is not counted only
+ * when every call was refused before reserving (cap reached, provider settings missing). Fallback texts are not saved
+ * to the session history, so they are never fed back into later prompts.
  */
-export function turnPersistence(available: boolean, validation: ValidationResult): { cache: boolean; countUsage: boolean; saveHistory: boolean } {
+export function turnPersistence(available: boolean, validation: ValidationResult, reserved: boolean): { cache: boolean; countUsage: boolean; saveHistory: boolean } {
     const modelAnswered = available && validation.overallVerdict !== 'fail';
-    return { cache: modelAnswered && validation.trusted, countUsage: available, saveHistory: modelAnswered };
+    return { cache: modelAnswered && validation.trusted, countUsage: reserved || available, saveHistory: modelAnswered };
 }
 
 // ─── Main Endpoint ──────────────────────────────────────────────────────
@@ -252,7 +255,12 @@ export function turnPersistence(available: boolean, validation: ValidationResult
  * POST /chatbot/message
  * Main chatbot endpoint — 10-step pipeline.
  */
-export const sendMessage = catchAsync(async (req: Request, res: Response) => {
+export const sendMessage = catchAsync((req: Request, res: Response) => {
+    const aiUsage: AiTurnUsage = { reserved: false };
+    return runAiTurn(aiUsage, () => handleMessage(req, res, aiUsage));
+});
+
+async function handleMessage(req: Request, res: Response, aiUsage: AiTurnUsage) {
     const region = getRegion(req);
     const db = getRegionalClient(region);
     const user = (req as any).user;
@@ -418,7 +426,7 @@ export const sendMessage = catchAsync(async (req: Request, res: Response) => {
 
     // ── Step 13: Response Pipeline ──────────────────────────────────
     const estimatedTokens = Math.ceil((scrubbedMessage.length + aiResponse.length + (ragContext?.length || 0)) / 4);
-    const persist = turnPersistence(generated.available, validation);
+    const persist = turnPersistence(generated.available, validation, aiUsage.reserved);
     if (persist.cache) await setCache(cacheKey, aiResponse);
     if (persist.countUsage) await updateUsage(db, patientId, today, 1, estimatedTokens);
     if (persist.saveHistory) await saveChatMessage(db, sessionId, messagesUsed * 2, patientId, message, aiResponse, intent, false, region);
@@ -462,7 +470,7 @@ export const sendMessage = catchAsync(async (req: Request, res: Response) => {
         remaining: limits.messages - messagesUsed - (persist.countUsage ? 1 : 0),
         responseTimeMs,
     });
-});
+}
 
 /**
  * GET /chatbot/history/:sessionId

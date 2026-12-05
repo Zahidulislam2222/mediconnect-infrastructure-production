@@ -14,6 +14,9 @@ for (const line of (await readFile(new URL('../.env.example', import.meta.url), 
 }
 process.env.AWS_EC2_METADATA_DISABLED = 'true';
 process.env.NODE_ENV = 'test';
+// Distinct table names (.env.example has the same placeholder for both), read by the controller at import.
+process.env.TABLE_CHAT_SESSIONS = 'test-chat-sessions';
+process.env.TABLE_CHATBOT_USAGE = 'test-chatbot-usage';
 
 const require = createRequire(new URL('../communication-service/package.json', import.meta.url));
 const awsConfig = require('./dist/shared/aws-config.js');
@@ -23,25 +26,31 @@ const metrics = require('./dist/shared/metrics.js');
 const { modelRouter } = require('./dist/communication-service/src/utils/model-router.js');
 const { AIUnavailableError } = require('./dist/communication-service/src/utils/clinical-assessment.js');
 const { skippedValidation } = require('./dist/communication-service/src/utils/rag-validators.js');
+const { markAiReservation } = require('./dist/communication-service/src/utils/ai-provider.js');
 const chatbot = require('./dist/communication-service/src/controllers/chatbot.controller.js');
 
 const realFetch = globalThis.fetch;
 const realLookup = dns.lookup.bind(dns);
 afterEach(() => { mock.restoreAll(); globalThis.fetch = realFetch; });
 
-test('turnPersistence: only validated or high-confidence answers are cached; fallbacks are not saved or counted', () => {
+test('turnPersistence: only validated or high-confidence answers are cached; fallbacks are not saved; reserved turns count', () => {
   const { turnPersistence } = chatbot;
   const validated = { ...skippedValidation('unused'), skipped: false, overallVerdict: 'pass', trusted: true };
-  assert.deepEqual(turnPersistence(true, validated), { cache: true, countUsage: true, saveHistory: true });
-  assert.deepEqual(turnPersistence(true, skippedValidation('high confidence', true)), { cache: true, countUsage: true, saveHistory: true });
-  assert.deepEqual(turnPersistence(true, { ...validated, overallVerdict: 'warn', trusted: false }), { cache: false, countUsage: true, saveHistory: true },
+  assert.deepEqual(turnPersistence(true, validated, true), { cache: true, countUsage: true, saveHistory: true });
+  assert.deepEqual(turnPersistence(true, skippedValidation('high confidence', true), true), { cache: true, countUsage: true, saveHistory: true });
+  assert.deepEqual(turnPersistence(true, { ...validated, overallVerdict: 'warn', trusted: false }, true), { cache: false, countUsage: true, saveHistory: true },
     'validation could not run (cap reached): shown with its warning, never cached');
-  assert.deepEqual(turnPersistence(true, { ...validated, overallVerdict: 'fail', passed: false, trusted: false }), { cache: false, countUsage: true, saveHistory: false },
+  assert.deepEqual(turnPersistence(true, { ...validated, overallVerdict: 'fail', passed: false, trusted: false }, true), { cache: false, countUsage: true, saveHistory: false },
     'failed validation: the fallback text is not saved to history');
-  assert.deepEqual(turnPersistence(false, skippedValidation('No model answer to validate')), { cache: false, countUsage: false, saveHistory: false });
+  const noAnswer = skippedValidation('No model answer to validate');
+  assert.deepEqual(turnPersistence(false, noAnswer, true), { cache: false, countUsage: true, saveHistory: false },
+    'reserved (possibly billed) but no answer: the turn still counts');
+  assert.deepEqual(turnPersistence(false, noAnswer, false), { cache: false, countUsage: false, saveHistory: false },
+    'refused before any reservation: not counted');
 });
 
-test('real local HTTP: with no model answer the turn saves no history, uses no daily message and makes no validation call', async () => {
+for (const [label, reserveFirst] of [['refused before reserving', false], ['reserved then failed', true]]) {
+test(`real local HTTP (${label}): no history, no validation call; the turn counts only if a reservation was made`, async () => {
   const blocked = [];
   mock.method(dns, 'lookup', (host, ...rest) => {
     if (['localhost', '127.0.0.1', '::1'].includes(host)) return realLookup(host, ...rest);
@@ -61,7 +70,11 @@ test('real local HTTP: with no model answer the turn saves no history, uses no d
   mock.method(eventBus, 'publishEvent', async () => {});
   mock.method(metrics, 'publishMetric', async () => {});
   const routed = [];
-  mock.method(modelRouter, 'route', async task => { routed.push(task); throw new AIUnavailableError(); });
+  mock.method(modelRouter, 'route', async task => {
+    routed.push(task);
+    if (reserveFirst) markAiReservation();
+    throw new AIUnavailableError();
+  });
   globalThis.fetch = async (url, init) => {
     if (String(url).startsWith(process.env.LIGHTRAG_URL)) return new Response(JSON.stringify({ response: '' }), { status: 200 });
     if (String(url).startsWith('http://127.0.0.1:')) return realFetch(url, init);
@@ -86,10 +99,13 @@ test('real local HTTP: with no model answer the turn saves no history, uses no d
     assert.equal(routed.includes('validation'), false, 'no billed validation of a fallback text');
     const tables = writes.map(write => write.table);
     assert.equal(tables.includes(process.env.TABLE_CHAT_SESSIONS), false, 'fallback text not saved to the session history');
-    assert.equal(tables.includes(process.env.TABLE_CHATBOT_USAGE), false, 'no daily message used');
+    assert.equal(tables.includes(process.env.TABLE_CHATBOT_USAGE), reserveFirst, 'a daily message is used only after a reservation');
     assert.equal(typeof body.remaining, 'number');
   } finally {
+    // Close the keep-alive connection fetch left open, so the process can exit at once (review 3 #7).
+    server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
   }
   assert.deepEqual(blocked, [], 'no network host was contacted');
 });
+}
