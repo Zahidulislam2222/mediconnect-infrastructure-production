@@ -289,11 +289,16 @@ test('missing primary key -> no call and no silent switch to the other provider'
 
 test('missing or invalid settings -> fail closed with no call', async () => {
   const { state, provider } = world({ script: { anthropic: [textMessage('never')] } });
-  for (const [name, value] of [['AI_DAILY_CALL_CAP', undefined], ['AI_DAILY_COST_CAP_USD', 'lots'], ['AI_OPENROUTER_PROVIDER_JSON', '[]'], ['AI_MAX_RETRIES', '5'],
-    ['AI_TIMEOUT_TOLERANCE_MS', process.env.AI_REQUEST_TIMEOUT_MS], ['AI_DAILY_CALL_CAP', '5001']]) {
+  for (const [name, value] of [['AI_DAILY_CALL_CAP', undefined], ['AI_DAILY_COST_CAP_USD', 'lots'], ['AI_OPENROUTER_PROVIDER_JSON', '[]'], ['AI_MAX_RETRIES', '5']]) {
     Object.assign(process.env, savedEnv);
     if (value === undefined) delete process.env[name]; else process.env[name] = value;
     await assert.rejects(provider.generate('Synthetic prompt', 'US', generation()), AIUnavailableError, name);
+  }
+  // Bounds checked at load, asserted on the loader itself so the right setting is the reason (review 5 #2).
+  for (const [name, value] of [['AI_TIMEOUT_TOLERANCE_MS', process.env.AI_REQUEST_TIMEOUT_MS], ['AI_DAILY_CALL_CAP', String(providerModule.MAX_LEDGER_CALL_CAP + 1)]]) {
+    Object.assign(process.env, savedEnv);
+    process.env[name] = value;
+    assert.throws(() => providerModule.loadProviderRuntime(), new RegExp(`Invalid configuration: ${name}`), name);
   }
   Object.assign(process.env, savedEnv);
   process.env.AI_BUILD_EVAL_CALL_CAP = String(providerModule.MAX_LEDGER_CALL_CAP + 1);
