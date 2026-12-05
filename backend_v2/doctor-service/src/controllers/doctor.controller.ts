@@ -21,7 +21,7 @@ import { AdminDeleteUserCommand } from "@aws-sdk/client-cognito-identity-provide
 import { createHash, randomUUID } from 'crypto';
 import { safeLog, safeError } from '../../../shared/logger';
 import { publishEvent, EventType } from '../../../shared/event-bus';
-import { TABLE_NAMES, requiredEnv, setting } from '../../../shared/settings';
+import { TABLE_NAMES, requiredEnv, requiredPositiveInteger, setting } from '../../../shared/settings';
 
 // 🟢 FIX 1: Use Getter to prevent loading race condition
 const CONFIG = {
@@ -275,7 +275,8 @@ export const getDoctor = catchAsync(async (req: Request, res: Response) => {
         Key: { doctorId: String(id) }
     }));
 
-    if (!result.Item) return res.status(404).json({ error: 'Doctor not found' });
+    // An erased doctor is not served (the PractitionerRole rebuilt below would otherwise show it active; T8-45 review 4).
+    if (!result.Item || result.Item.verificationStatus === 'DELETED') return res.status(404).json({ error: 'Doctor not found' });
 
     const doctor = result.Item;
 
@@ -819,19 +820,19 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
     // Mark the doctor DELETED and wipe personal data BEFORE any sweep, outside the sweep error handling: if this write
     // fails nothing destructive has run and the request fails (T8-45 review 3). The stored FHIR resource is replaced by a
     // minimal one (the original carried the licence identifier and the email in telecom). A run already in progress
-    // (started less than ERASURE_STALE_MS ago) is not restarted; a stale marker from a cut-off run may be resumed.
+    // (started less than DOCTOR_ERASURE_STALE_MINUTES ago; a setting kept above the request timeout) is not restarted; a stale marker from a cut-off run may be resumed.
     const erasureStartedAt = Date.now();
     const anonymizedResource = { resourceType: "Practitioner", id, active: false, name: [{ use: "official", text: "ANONYMIZED_GDPR" }] };
     try {
         await docClient.send(new UpdateCommand({
             TableName: CONFIG.DYNAMO_TABLE,
             Key: { doctorId: id },
-            UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, bio = :null, phone = :null, address = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, practitionerRole = :null, erasureIncompleteSteps = :running, erasureStartedAt = :started",
+            UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, bio = :null, phone = :null, address = :null, gender = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, practitionerRole = :null, erasureIncompleteSteps = :running, erasureStartedAt = :started",
             ConditionExpression: "attribute_not_exists(erasureStartedAt) OR erasureStartedAt < :stale",
             ExpressionAttributeNames: { "#v": "verificationStatus", "#res": "resource", "#n": "name", "#e": "email", "#a": "avatar" },
             ExpressionAttributeValues: {
                 ":status": "DELETED", ":safeFhir": anonymizedResource, ":del": "ANONYMIZED_GDPR", ":null": null,
-                ":running": ["IN_PROGRESS"], ":started": erasureStartedAt, ":stale": erasureStartedAt - ERASURE_STALE_MS
+                ":running": ["IN_PROGRESS"], ":started": erasureStartedAt, ":stale": erasureStartedAt - requiredPositiveInteger("DOCTOR_ERASURE_STALE_MINUTES") * 60_000
             }
         }));
     } catch (startErr: any) {
@@ -839,7 +840,9 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
             return res.status(409).json({ error: "Account deletion is already in progress." });
         }
         safeError("Doctor erasure could not start", startErr);
-        return res.status(503).json({ error: "Account deletion could not start. Nothing was changed; please try again." });
+        // The write may or may not have been applied (a timeout can follow a committed write), so the answer does not
+        // claim that nothing changed (T8-45 review 4).
+        return res.status(503).json({ error: "Account deletion could not be confirmed. Please try again in a few minutes." });
     }
 
     try {
@@ -1346,7 +1349,7 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         await docClient.send(new UpdateCommand({
             TableName: CONFIG.DYNAMO_TABLE,
             Key: { doctorId: id },
-            UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, bio = :null, phone = :null, address = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, practitionerRole = :null, erasureIncompleteSteps = :inc",
+            UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, bio = :null, phone = :null, address = :null, gender = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, practitionerRole = :null, erasureIncompleteSteps = :inc",
             ExpressionAttributeNames: { "#v": "verificationStatus", "#res": "resource", "#n": "name", "#e": "email", "#a": "avatar" },
             ExpressionAttributeValues: { ":status": "DELETED", ":safeFhir": anonymizedResource, ":del": "ANONYMIZED_GDPR", ":null": null, ":inc": incompleteSweeps }
         }));
@@ -1373,9 +1376,6 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
 
     res.status(200).json({ message: "Identity erased. Credentials tagged for legal audit." });
 });
-
-/** A deletion run longer than this is treated as cut off (Cloud Run request timeout is 300 s). */
-const ERASURE_STALE_MS = 15 * 60 * 1000;
 
 const logDoctorOnboarding = async (doctorId: string, eventType: string, status: string, region: string) => {
     try {

@@ -3,7 +3,7 @@ import { Request, Response } from "express";
 import { PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { v4 as uuidv4 } from "uuid";
-import { PutCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { GetCommand, PutCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 
 // 🟢 ARCHITECTURE FIX: Import Shared Factories (Prevents Socket Exhaustion)
 import { getRegionalClient, getRegionalS3Client } from '../../../../shared/aws-config';
@@ -254,17 +254,18 @@ export const handleEhrAction = async (req: Request, res: Response) => {
                 if (!recordIdToDelete) return res.status(400).json({ error: "Missing recordId" });
                 
 
-                // The record must exist (no phantom rows). A patient may remove only a file they uploaded themselves, never a
-                // clinician's locked note or upload: clinicians would otherwise lose records from their view (T8-45 review 3).
+                // The record must exist (no phantom rows) and not be removed already (the first remover stays recorded).
+                // Locked clinical records cannot be removed by anyone: a correction is a new note, not a hidden one.
+                // A patient may remove only a file they uploaded themselves (T8-45 reviews 3 and 4). Uploads saved
+                // before uploadedBy existed cannot be removed by the patient (decision recorded in the T8-45 notes).
                 const isClinician = authUser.isDoctor === true;
+                const open = "attribute_exists(recordId) AND (attribute_not_exists(isDeleted) OR isDeleted <> :true) AND (attribute_not_exists(isLocked) OR isLocked <> :true)";
                 try {
                     await regionalDb.send(new UpdateCommand({
                         TableName: TABLE_EHR,
                         Key: { patientId, recordId: recordIdToDelete },
                         UpdateExpression: "SET isDeleted = :true, deletedAt = :now, deletedBy = :who",
-                        ConditionExpression: isClinician
-                            ? "attribute_exists(recordId)"
-                            : "attribute_exists(recordId) AND uploadedBy = :who AND (attribute_not_exists(isLocked) OR isLocked <> :true)",
+                        ConditionExpression: isClinician ? open : `${open} AND uploadedBy = :who`,
                         ExpressionAttributeValues: {
                             ":true": true,
                             ":now": new Date().toISOString(),
@@ -272,10 +273,13 @@ export const handleEhrAction = async (req: Request, res: Response) => {
                         }
                     }));
                 } catch (error: any) {
-                    if (error?.name === "ConditionalCheckFailedException") {
-                        return res.status(isClinician ? 404 : 403).json({ error: isClinician ? "Record not found" : "You can remove only files you uploaded" });
-                    }
-                    throw error;
+                    if (error?.name !== "ConditionalCheckFailedException") throw error;
+                    const current = (await regionalDb.send(new GetCommand({
+                        TableName: TABLE_EHR, Key: { patientId, recordId: recordIdToDelete }, ConsistentRead: true,
+                    }))).Item;
+                    if (!current || current.isDeleted === true) return res.status(404).json({ error: "Record not found" });
+                    if (current.isLocked === true) return res.status(403).json({ error: "Locked clinical records cannot be removed" });
+                    return res.status(403).json({ error: "You can remove only files you uploaded" });
                 }
 
                 await writeAuditLog(authUser.sub, patientId, "DELETE_RECORD", `Soft deleted record ${recordIdToDelete}`, { region: userRegion, ipAddress: req.ip });

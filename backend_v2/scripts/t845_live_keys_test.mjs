@@ -94,9 +94,21 @@ function matches(expression, values = {}, names = {}, row) {
 }
 const clone = value => structuredClone(value);
 
+/** Real DynamoDB rejects a request that references an undefined :value or #name, or defines one it never uses. */
+function checkPlaceholders(input) {
+  const text = ['UpdateExpression', 'ConditionExpression', 'KeyConditionExpression', 'FilterExpression', 'ProjectionExpression']
+    .map(field => input[field] ?? '').join(' ');
+  for (const [prefix, defined] of [[':', input.ExpressionAttributeValues ?? {}], ['#', input.ExpressionAttributeNames ?? {}]]) {
+    const used = new Set(text.match(new RegExp(`${prefix}[A-Za-z0-9_]+`, 'g')) ?? []);
+    for (const token of used) if (!(token in defined)) throw dynamoError('ValidationException', `An expression attribute ${prefix === ':' ? 'value' : 'name'} used in expression is not defined; ${token}`);
+    for (const token of Object.keys(defined)) if (!used.has(token)) throw dynamoError('ValidationException', `Value provided in ExpressionAttribute${prefix === ':' ? 'Values' : 'Names'} unused in expressions: ${token}`);
+  }
+}
+
 function execute(command) {
   const kind = command.constructor.name;
   const input = command.input;
+  if (kind !== 'BatchWriteCommand') checkPlaceholders(input);
   if (kind === 'BatchWriteCommand') {
     for (const [name, requests] of Object.entries(input.RequestItems)) {
       const schema = schemaOf(name); const rows = rowsOf(name);
@@ -119,6 +131,9 @@ function execute(command) {
   if (kind === 'PutCommand') {
     for (const attribute of schema.key) if (input.Item[attribute] === undefined) throw dynamoError('ValidationException', `Missing the key ${attribute}`);
     const index = rows.findIndex(row => sameKey(schema, row, input.Item));
+    if (!matches(input.ConditionExpression, input.ExpressionAttributeValues, input.ExpressionAttributeNames, index >= 0 ? rows[index] : {})) {
+      throw dynamoError('ConditionalCheckFailedException', 'The conditional request failed');
+    }
     if (index >= 0) rows.splice(index, 1);
     rows.push(clone(input.Item));
     return {};
@@ -189,8 +204,10 @@ beforeEach(() => {
       requestedBy: TARGET, requestingProviderId: TARGET, createdAt: '2026-12-02T00:00:00Z', items: [] },
     { authId: 'auth-own', patientId: PATIENT, status: 'pending', category: 'imaging', categoryDisplay: 'Imaging',
       requestedBy: DOCTOR, requestingProviderId: DOCTOR, createdAt: '2026-12-03T00:00:00Z', items: [] });
-  rowsOf(LIVE.TABLE_EHR).push({ patientId: PATIENT, recordId: 'note-1', type: 'NOTE', summary: 'Synthetic note', isLocked: true, uploadedBy: DOCTOR },
-    { patientId: PATIENT, recordId: 'own-file', type: 'DOCUMENT', uploadedBy: PATIENT });
+  // Notes written by add_clinical_note carry isLocked and no uploadedBy (as live rows do).
+  rowsOf(LIVE.TABLE_EHR).push({ patientId: PATIENT, recordId: 'note-1', type: 'NOTE', summary: 'Synthetic note', isLocked: true },
+    { patientId: PATIENT, recordId: 'own-file', type: 'DOCUMENT', uploadedBy: PATIENT },
+    { patientId: PATIENT, recordId: 'own-locked', type: 'DOCUMENT', uploadedBy: PATIENT, isLocked: true });
   rowsOf(LIVE.TABLE_ELIGIBILITY).push(
     { checkId: 'check-other', patientId: OUTSIDER, createdAt: '2026-12-01T00:00:00Z', result: {} },
     { checkId: 'check-1', patientId: PATIENT, payerId: 'BCBS-001', createdAt: '2026-12-02T00:00:00Z', result: { eligible: true } });
@@ -462,9 +479,16 @@ test('POST /ehr through the real doctor-service router: validation keeps every f
       fileType: 'application/pdf', s3Key: `${OUTSIDER}/x.pdf` })).status, 400);
     assert.equal((await post(PATIENT, { action: 'add_clinical_note', patientId: PATIENT, note: 'x', fileName: 'x' })).status, 403,
       'patients do not author clinical notes');
-    const removed = await post(DOCTOR, { action: 'delete_record', patientId: PATIENT, recordIdToDelete: 'note-1' });
+    const removed = await post(DOCTOR, { action: 'delete_record', patientId: PATIENT, recordIdToDelete: 'own-file' });
     assert.equal(removed.status, 200, JSON.stringify(removed.body));
-    assert.equal(rowsOf(LIVE.TABLE_EHR).find(row => row.recordId === 'note-1').isDeleted, true, 'recordIdToDelete reaches the handler');
+    assert.equal(rowsOf(LIVE.TABLE_EHR).find(row => row.recordId === 'own-file').isDeleted, true, 'recordIdToDelete reaches the handler');
+    // Upload without a type and a note titled through fileName (the hub's field) keep their data (T8-45 review 3/4).
+    const untyped = await post(PATIENT, { action: 'save_record_metadata', patientId: PATIENT, fileName: 'scan.dcm', s3Key: `${PATIENT}/scan.dcm` });
+    assert.equal(untyped.status, 200, JSON.stringify(untyped.body));
+    assert.equal(rowsOf(LIVE.TABLE_EHR).find(row => row.s3Key === `${PATIENT}/scan.dcm`).fileType, 'application/octet-stream');
+    const note = await post(DOCTOR, { action: 'add_clinical_note', patientId: PATIENT, note: 'Synthetic follow-up', fileName: 'Follow-up visit' });
+    assert.ok([200, 201].includes(note.status), JSON.stringify(note.body));
+    assert.ok(rowsOf(LIVE.TABLE_EHR).some(row => row.title === 'Follow-up visit' && row.isLocked === true), 'the hub title is kept');
     assert.equal((await post(STRANGER, { action: 'get_view_url', s3Key: `${PATIENT}/scan.pdf` })).status, 403,
       'a view link without patientId passes validation and meets the shared rule');
     assert.equal((await post(OUTSIDER, { action: 'list_records', patientId: PATIENT })).status, 403);
@@ -473,12 +497,19 @@ test('POST /ehr through the real doctor-service router: validation keeps every f
   } finally { listener.close(); }
 });
 
-test('EHR delete: a patient removes only their own upload, never a clinician note; no phantom rows', async () => {
+test('EHR delete: a patient removes only their own unlocked upload; locked records stay for everyone; no phantom rows', async () => {
   const server = app([['post', '/ehr', ehr.handleEhrAction]]);
-  assert.equal((await call(server, 'POST', '/ehr', PATIENT, { action: 'delete_record', patientId: PATIENT, recordIdToDelete: 'note-1' })).status, 403);
+  const remove = (caller, recordIdToDelete) => call(server, 'POST', '/ehr', caller, { action: 'delete_record', patientId: PATIENT, recordIdToDelete });
+  assert.equal((await remove(PATIENT, 'note-1')).status, 403);
+  assert.equal((await remove(DOCTOR, 'note-1')).status, 403, 'a locked clinician note cannot be hidden by another clinician');
   assert.equal(rowsOf(LIVE.TABLE_EHR).find(row => row.recordId === 'note-1').isDeleted, undefined);
-  assert.equal((await call(server, 'POST', '/ehr', PATIENT, { action: 'delete_record', patientId: PATIENT, recordIdToDelete: 'own-file' })).status, 200);
-  assert.equal((await call(server, 'POST', '/ehr', PATIENT, { action: 'delete_record', patientId: PATIENT, recordIdToDelete: 'made-up' })).status, 403);
+  assert.equal((await remove(PATIENT, 'own-locked')).status, 403, "the lock applies to the patient's own upload too");
+  assert.equal((await remove(PATIENT, 'own-file')).status, 200);
+  const first = rowsOf(LIVE.TABLE_EHR).find(row => row.recordId === 'own-file').deletedBy;
+  assert.equal((await remove(DOCTOR, 'own-file')).status, 404, 'an already removed record is not removed again');
+  assert.equal(rowsOf(LIVE.TABLE_EHR).find(row => row.recordId === 'own-file').deletedBy, first, 'the first remover stays recorded');
+  assert.equal((await call(server, 'POST', '/ehr', PATIENT, { action: 'delete_record', patientId: PATIENT, recordIdToDelete: 'made-up' })).status, 404,
+    'a missing record is 404 for the patient too (only their own record set is visible to them)');
   assert.equal((await call(server, 'POST', '/ehr', DOCTOR, { action: 'delete_record', patientId: PATIENT, recordIdToDelete: 'made-up' })).status, 404);
   assert.equal(rowsOf(LIVE.TABLE_EHR).some(row => row.recordId === 'made-up'), false, 'no phantom row');
 });
@@ -525,4 +556,72 @@ test('doctor erasure: personal data and FHIR identifiers wiped, rows anonymized 
   assertNoRejected();
   const again = await call(server, 'DELETE', `/doctors/${DOCTOR}`, DOCTOR);
   assert.equal(again.status, 409, 'a run started minutes ago is not restarted');
+});
+
+test('break-glass: no scans without a stored audit record (503) and none for a closed patient record', async () => {
+  const server = app([['get', '/ehr/:patientId/scans', emergency.emergencyAccessMiddleware, imaging.getPatientScans],
+    ['post', '/emergency-access', emergency.requestEmergencyAccess]]);
+  rowsOf(LIVE.TABLE_EHR).push({ patientId: PATIENT, recordId: 'scan-3', type: 'IMAGING_STUDY' });
+  const granted = await call(server, 'POST', '/emergency-access', STRANGER, { patientId: PATIENT, reasonCode: emergency.EMERGENCY_REASONS[0].code });
+  assert.ok([200, 201].includes(granted.status), JSON.stringify(granted.body));
+  // shared/audit.ts throws AUDIT_PERSISTENCE_REQUIRED when a requirePersistence record cannot be stored.
+  services[0].audit.writeAuditLog.mock.mockImplementation(async (_actor, _patient, action, _detail, meta) => {
+    if (action === 'READ_IMAGING_BREAK_GLASS' && meta?.requirePersistence) throw new Error('AUDIT_PERSISTENCE_REQUIRED');
+  });
+  const unaudited = await call(server, 'GET', `/ehr/${PATIENT}/scans`, STRANGER);
+  assert.equal(unaudited.status, 503);
+  assert.equal(Array.isArray(unaudited.body), false, 'no scan data in the response');
+  services[0].audit.writeAuditLog.mock.mockImplementation(async () => undefined);
+  rowsOf(LIVE.TABLE_PATIENTS).find(row => row.patientId === PATIENT).isIdentityVerified = false;
+  assert.equal((await call(server, 'GET', `/ehr/${PATIENT}/scans`, STRANGER)).status, 403, 'an override does not open a closed record');
+});
+
+function prepareErasure() {
+  const doctor = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(row => row.doctorId === DOCTOR);
+  Object.assign(doctor, { closureStatus: 'APPROVED_FOR_DELETION', email: 'doctor@example.test', phone: '+15550100', gender: 'female',
+    licenseNumber: 'LIC-1', resource: { resourceType: 'Practitioner', id: DOCTOR, identifier: [{ value: 'LIC-1' }] } });
+  return app([['delete', '/doctors/:id', doctorController.deleteDoctor]]);
+}
+
+test('doctor erasure: a failed first write stops before any sweep or account deletion (503, nothing changed)', async () => {
+  const server = prepareErasure();
+  beforeUpdate = input => {
+    if (input.TableName === LIVE.DYNAMO_TABLE_DOCTORS && input.ExpressionAttributeValues?.[':running']) throw new Error('test: throttled');
+  };
+  const response = await call(server, 'DELETE', `/doctors/${DOCTOR}`, DOCTOR);
+  assert.equal(response.status, 503);
+  assert.doesNotMatch(response.body.error, /Nothing was changed/, 'the outcome of a failed write is not claimed');
+  assert.deepEqual(outbound, [], 'no Cognito, S3, SNS or analytics call');
+  const row = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(candidate => candidate.doctorId === DOCTOR);
+  assert.equal(row.verificationStatus, 'APPROVED');
+  assert.equal(row.email, 'doctor@example.test');
+  assert.equal(rowsOf(LIVE.TABLE_GRAPH).some(candidate => candidate.SK === `DOCTOR#${DOCTOR}`), true, 'care links untouched');
+});
+
+test('doctor erasure: final write failure still answers 200; a missing Cognito user is not a failure; audit holds no contact data', async () => {
+  const server = prepareErasure();
+  services[0].aws.getRegionalCognitoClient.mock.mockImplementation(() => ({ send: async command => {
+    outbound.push(command.constructor.name);
+    throw Object.assign(new Error('User does not exist.'), { name: 'UserNotFoundException' });
+  } }));
+  const audits = [];
+  services[0].audit.writeAuditLog.mock.mockImplementation(async (...args) => { audits.push(args); });
+  beforeUpdate = input => {
+    if (input.TableName === LIVE.DYNAMO_TABLE_DOCTORS && input.ExpressionAttributeValues?.[':inc']) throw new Error('test: final write failed');
+  };
+  const response = await call(server, 'DELETE', `/doctors/${DOCTOR}`, DOCTOR);
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  const row = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(candidate => candidate.doctorId === DOCTOR);
+  assert.equal(row.verificationStatus, 'DELETED', 'the first write already marked the account');
+  assert.equal(row.gender, null);
+  assert.deepEqual(row.erasureIncompleteSteps, ['IN_PROGRESS'], 'the run stays visibly unfinished for the retry path (T8-47)');
+  const incomplete = audits.find(([, , action]) => action === 'DOCTOR_ERASURE_INCOMPLETE');
+  assert.ok(incomplete, 'incomplete steps are audited');
+  assert.match(incomplete[3], /Final erasure record write failed/);
+  assert.doesNotMatch(incomplete[3], /Cognito/, 'a user already gone from Cognito is not a failed step');
+  const profile = audits.find(([, , action]) => action === 'DELETE_PROFILE');
+  assert.ok(profile);
+  assert.doesNotMatch(JSON.stringify(profile), /doctor@example\.test|\+15550100/, 'no erased contact data in the audit store');
+  const gone = await call(app([['get', '/doctors/:id', doctorController.getDoctor]]), 'GET', `/doctors/${DOCTOR}`, STRANGER);
+  assert.equal(gone.status, 404, 'an erased doctor is not served (no rebuilt active PractitionerRole)');
 });

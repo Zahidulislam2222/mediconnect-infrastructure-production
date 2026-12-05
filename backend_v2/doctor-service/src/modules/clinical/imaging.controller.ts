@@ -98,6 +98,11 @@ export const getPatientScans = async (req: Request, res: Response) => {
 
         res.status(200).json(result.Items);
     } catch (err: any) {
+        // A break-glass read whose audit record could not be stored is refused as retryable, like the normal access
+        // path (T8-45 review 4).
+        if (err?.message === 'AUDIT_PERSISTENCE_REQUIRED') {
+            return res.status(503).json({ error: 'Access verification is temporarily unavailable' });
+        }
         res.status(500).json({ error: "Failed to fetch scans" });
     }
 };
