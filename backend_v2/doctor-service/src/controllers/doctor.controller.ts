@@ -280,6 +280,13 @@ async function publicDoctorCard(doc: any, name: string, region: string) {
 /** Stored for the service itself, never returned, not even to the doctor (T8-53). */
 const INTERNAL_DOCTOR_FIELDS = ['googleRefreshToken', 'erasureStartedAt', 'erasureIncompleteSteps'] as const;
 
+function withoutInternalFields<T extends Record<string, any> | undefined>(row: T): T {
+    if (!row) return row;
+    const copy: Record<string, any> = { ...row };
+    for (const field of INTERNAL_DOCTOR_FIELDS) delete copy[field];
+    return copy as T;
+}
+
 /** FHIR PractitionerRole built only from public card fields. */
 function practitionerRoleOf(doctor: { doctorId: string; specialization?: string; schedule?: Record<string, any> }) {
     return {
@@ -289,12 +296,27 @@ function practitionerRoleOf(doctor: { doctorId: string; specialization?: string;
         practitioner: { reference: `Practitioner/${doctor.doctorId}` },
         code: [{ coding: [{ system: "http://terminology.hl7.org/CodeSystem/practitioner-role", code: "doctor", display: "Doctor" }] }],
         specialty: [{ coding: [{ system: "http://snomed.info/sct", code: doctor.specialization || "394814009", display: doctor.specialization || "General practice" }] }],
-        availableTime: doctor.schedule ? Object.entries(doctor.schedule).map(([day, times]: [string, any]) => ({
-            daysOfWeek: [day.toLowerCase()],
-            availableStartTime: times.startTime,
-            availableEndTime: times.endTime
-        })) : [],
+        availableTime: availableTimeOf(doctor.schedule),
     };
+}
+
+const SCHEDULE_TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+/** FHIR availableTime from a stored schedule. The hub saves each day as "HH:MM-HH:MM" or "OFF" (Settings.tsx); older
+ * rows may hold { startTime, endTime }. OFF days, nulls and anything malformed are left out, never thrown on, because
+ * this runs on every public profile read (T8-53 review: a { Monday: null } schedule must not turn the read into a 500). */
+function availableTimeOf(schedule: unknown) {
+    if (!schedule || typeof schedule !== 'object' || Array.isArray(schedule)) return [];
+    const slots: Array<{ daysOfWeek: string[]; availableStartTime: string; availableEndTime: string }> = [];
+    for (const [day, value] of Object.entries(schedule as Record<string, unknown>)) {
+        let start: unknown;
+        let end: unknown;
+        if (typeof value === 'string') [start, end] = value.split('-');
+        else if (value && typeof value === 'object') ({ startTime: start, endTime: end } = value as { startTime?: unknown; endTime?: unknown });
+        if (typeof start !== 'string' || typeof end !== 'string' || !SCHEDULE_TIME.test(start) || !SCHEDULE_TIME.test(end)) continue;
+        slots.push({ daysOfWeek: [day.toLowerCase()], availableStartTime: start, availableEndTime: end });
+    }
+    return slots;
 }
 
 /**
@@ -330,8 +352,7 @@ export const getDoctor = catchAsync(async (req: Request, res: Response) => {
 
     let body: Record<string, any>;
     if (isOwner) {
-        body = { ...doctor, name, avatar: await signAvatarUrl(doctor.avatar, region) };
-        for (const field of INTERNAL_DOCTOR_FIELDS) delete body[field];
+        body = withoutInternalFields({ ...doctor, name, avatar: await signAvatarUrl(doctor.avatar, region) });
         if (!body.practitionerRole && body.resource) body.practitionerRole = practitionerRoleOf(body as any);
     } else {
         const card = await publicDoctorCard(doctor, name, region);
@@ -473,7 +494,7 @@ export const updateDoctor = catchAsync(async (req: Request, res: Response) => {
 
         res.status(200).json({
             message: requiresReverification ? "Profile updated. Your account is suspended pending Admin review." : "Doctor profile updated",
-            profile: response.Attributes
+            profile: withoutInternalFields(response.Attributes)
         });
     } catch (dbError: any) {
         safeError("DynamoDB Update Error:", dbError.message);

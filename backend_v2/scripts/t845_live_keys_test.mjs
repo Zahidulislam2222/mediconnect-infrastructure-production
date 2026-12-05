@@ -184,7 +184,8 @@ function execute(command) {
       if (schema.key.includes(name)) throw dynamoError('ValidationException', `Cannot update attribute ${name}. This attribute is part of the key`);
       target[name] = input.ExpressionAttributeValues[right];
     }
-    return {};
+    // Real DynamoDB returns the whole updated item for ALL_NEW (updateDoctor answers with it); other modes stay unmodelled.
+    return input.ReturnValues === 'ALL_NEW' ? { Attributes: clone(target) } : {};
   }
   throw new Error(`test fake does not handle ${kind}`);
 }
@@ -709,12 +710,16 @@ test('doctor profile: others see only the public card of an approved doctor; the
   const doctor = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(row => row.doctorId === DOCTOR);
   Object.assign(doctor, { email: 'doctor@example.test', phone: '+15550100', address: '1 Test Street', gender: 'female',
     licenseNumber: 'LIC-1', aiExtractedText: 'diploma text', diplomaUrl: 's3://test/diploma', consentDetails: { ipAddress: '192.0.2.1' },
-    googleRefreshToken: 'phi:aes1:test:TOKEN', erasureIncompleteSteps: [], specialization: 'Cardiology', bio: 'Bio',
-    consultationFee: 50, schedule: { Monday: { startTime: '09:00', endTime: '17:00' } },
+    googleRefreshToken: 'phi:aes1:test:TOKEN', erasureIncompleteSteps: [], erasureStartedAt: '2026-01-01T00:00:00Z',
+    specialization: 'Cardiology', bio: 'Bio', consultationFee: 50,
+    // The hub saves "HH:MM-HH:MM" or "OFF" per day (Settings.tsx); older rows hold objects; a null day must not break reads.
+    schedule: { Monday: '09:00-17:00', Tuesday: 'OFF', Wednesday: null, Thursday: { startTime: '10:00', endTime: '12:00' }, Friday: '9-5' },
     resource: { resourceType: 'Practitioner', id: DOCTOR, telecom: [{ value: 'doctor@example.test' }] } });
   const reads = app([['get', '/doctors/:id', doctorController.getDoctor], ['get', '/register-doctor', doctorController.getDoctor],
     ['get', '/doctors', doctorController.getDoctors]]);
   const card = ['avatar', 'bio', 'consultationFee', 'doctorId', 'name', 'practitionerRole', 'schedule', 'specialization', 'verificationStatus'];
+  const audits = [];
+  services[0].audit.writeAuditLog.mock.mockImplementation(async (...args) => { audits.push(args); });
   const secrets = /doctor@example\.test|\+15550100|Test Street|LIC-1|diploma|192\.0\.2\.1|TOKEN|female/;
 
   for (const path of [`/doctors/${DOCTOR}`, `/register-doctor?id=${DOCTOR}`]) {
@@ -725,7 +730,13 @@ test('doctor profile: others see only the public card of an approved doctor; the
     assert.doesNotMatch(JSON.stringify(seen.body), secrets, `${path}: no private doctor data for another user`);
     assert.equal(seen.body.name, 'Mehz');
     assert.equal(seen.body.practitionerRole.specialty[0].coding[0].display, 'Cardiology');
+    assert.deepEqual(seen.body.practitionerRole.availableTime, [
+      { daysOfWeek: ['monday'], availableStartTime: '09:00', availableEndTime: '17:00' },
+      { daysOfWeek: ['thursday'], availableStartTime: '10:00', availableEndTime: '12:00' }], 'OFF, null and malformed days left out');
   }
+  const publicReads = audits.filter(([actor, target, action, detail]) =>
+    actor === PATIENT && target === DOCTOR && action === 'READ_DOCTOR' && detail === 'Public profile viewed');
+  assert.equal(publicReads.length, 2, 'each public read is audited');
 
   const own = await call(reads, 'GET', `/doctors/${DOCTOR}`, DOCTOR);
   assert.equal(own.status, 200);
@@ -735,6 +746,27 @@ test('doctor profile: others see only the public card of an approved doctor; the
     assert.equal(internal in own.body, false, `internal ${internal} is never returned`);
   }
   assert.ok(doctor.googleRefreshToken, 'the stored row is not changed by a read');
+  assert.ok(audits.some(([actor, target, action, detail]) =>
+    actor === DOCTOR && target === DOCTOR && action === 'READ_DOCTOR' && detail === 'Own profile viewed'), 'the own read is audited');
+  const ownByQuery = await call(reads, 'GET', `/register-doctor?id=${DOCTOR}`, DOCTOR);
+  assert.equal(ownByQuery.status, 200);
+  assert.equal(ownByQuery.body.email, 'doctor@example.test', 'the owner view through /register-doctor?id=');
+  for (const internal of ['googleRefreshToken', 'erasureStartedAt', 'erasureIncompleteSteps']) {
+    assert.equal(internal in ownByQuery.body, false, `/register-doctor?id=: internal ${internal} is never returned`);
+  }
+
+  doctor.verificationStatus = 'SUSPENDED';
+  assert.equal((await call(reads, 'GET', `/doctors/${DOCTOR}`, PATIENT)).status, 404, 'a suspended doctor is not shown to others');
+  assert.equal((await call(reads, 'GET', `/doctors/${DOCTOR}`, DOCTOR)).status, 200, 'a suspended doctor reads their own profile');
+  doctor.verificationStatus = 'APPROVED';
+
+  const saved = await call(app([['put', '/doctors/:id', doctorController.updateDoctor]]), 'PUT', `/doctors/${DOCTOR}`, DOCTOR, { bio: 'New bio' });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  for (const internal of ['googleRefreshToken', 'erasureStartedAt', 'erasureIncompleteSteps']) {
+    assert.equal(internal in saved.body.profile, false, `profile save: internal ${internal} is never returned`);
+  }
+  assert.ok(rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(row => row.doctorId === DOCTOR).googleRefreshToken, 'the save keeps the stored token');
+
 
   const pendingByOther = await call(reads, 'GET', `/doctors/${PENDING}`, PATIENT);
   assert.equal(pendingByOther.status, 404, 'a doctor who is not approved is not shown to others');
@@ -744,4 +776,12 @@ test('doctor profile: others see only the public card of an approved doctor; the
   const listed = list.body.doctors.find(entry => entry.doctorId === DOCTOR);
   assert.deepEqual(Object.keys(listed).sort(), card.filter(key => key !== 'practitionerRole'), 'list and card share one field list');
   assert.doesNotMatch(JSON.stringify(list.body), secrets);
+
+  // Last: decryption stays broken for the rest of this test.
+  services[0].crypto.decryptPHI.mock.mockImplementation(async () => { throw new Error('test: KMS unavailable'); });
+  for (const caller of [PATIENT, DOCTOR]) {
+    const failed = await call(reads, 'GET', `/doctors/${DOCTOR}`, caller);
+    assert.equal(failed.status, 503, `${caller}: a decrypt failure is 503`);
+    assert.doesNotMatch(JSON.stringify(failed.body), secrets, `${caller}: no profile data with the 503`);
+  }
 });
