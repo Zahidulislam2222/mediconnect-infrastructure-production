@@ -330,6 +330,23 @@ export const updateDoctor = catchAsync(async (req: Request, res: Response) => {
         if (match) updates.avatar = match[0];
     }
 
+    // Only a real change of name or specialization is a credential change. The settings page sends both with every
+    // save, so an unchanged value must not suspend the doctor (a schedule save did, 2026-12-05: booking then 404).
+    if (updates.name !== undefined || updates.specialization !== undefined) {
+        const current = (await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: id } }))).Item;
+        if (!current) return res.status(404).json({ error: "Doctor not found" });
+        if (updates.specialization !== undefined && updates.specialization === current.specialization) delete updates.specialization;
+        if (updates.name !== undefined) {
+            let currentName: unknown;
+            try {
+                currentName = (await decryptPHI({ name: current.name }, region)).name;
+            } catch {
+                return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'Protected data is temporarily unavailable.' });
+            }
+            if (updates.name === currentName) delete updates.name;
+        }
+    }
+
     // 🟢 FIX #8: Encrypt name PHI if being updated
     if (updates.name) {
         try {
@@ -360,7 +377,11 @@ export const updateDoctor = catchAsync(async (req: Request, res: Response) => {
         }
     });
 
-    if (parts.length === 0) return res.status(400).json({ error: "No valid fields to update" });
+    if (parts.length === 0) {
+        // Everything sent matched the stored profile (unchanged name/specialization are dropped above).
+        if (Object.keys(updates).length === 0) return res.status(200).json({ message: "No changes" });
+        return res.status(400).json({ error: "No valid fields to update" });
+    }
 
     if (requiresReverification) {
         parts.push("verificationStatus = :pending", "isOfficerApproved = :officer");
@@ -429,22 +450,33 @@ export const getDoctors = catchAsync(async (req: Request, res: Response) => {
     const region = extractRegion(req) as string;
     const docClient = getRegionalClient(region);
 
-    const response = await docClient.send(new ScanCommand({
-        TableName: CONFIG.DYNAMO_TABLE,
-        FilterExpression: "verificationStatus <> :unverified AND verificationStatus <> :rejected",
-        ExpressionAttributeValues: {
-            ":unverified": "UNVERIFIED",
-            ":rejected": "REJECTED_AUTO"
-        }
-    }));
+    // Patients book from this list, and booking accepts only APPROVED doctors (booking-service createBooking), so the
+    // list shows only those: a pending doctor used to be listed and every booking with them failed at payment (404).
+    const items: any[] = [];
+    let ExclusiveStartKey: Record<string, any> | undefined;
+    do {
+        const page = await docClient.send(new ScanCommand({
+            TableName: CONFIG.DYNAMO_TABLE,
+            FilterExpression: "verificationStatus = :approved",
+            ExpressionAttributeValues: { ":approved": "APPROVED" },
+            ExclusiveStartKey,
+        }));
+        items.push(...(page.Items || []));
+        ExclusiveStartKey = page.LastEvaluatedKey;
+    } while (ExclusiveStartKey);
 
-    const safeDoctors = await Promise.all((response.Items ||[]).map(async (doc: any) => {
+    let decryptionFailed = false;
+    const listed = await Promise.all(items.map(async (doc: any) => {
         // 🟢 FIX #8: Decrypt PHI (doctor name) before returning in list
         let decryptedName = doc.name;
         try {
             const decrypted = await decryptPHI({ name: doc.name }, region);
             if (decrypted.name) decryptedName = decrypted.name;
-        } catch { return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'Protected data is temporarily unavailable.' }); }
+        } catch {
+            // Answering from inside the map sent a response per failed row and then a second one below.
+            decryptionFailed = true;
+            return null;
+        }
 
         return {
             doctorId: doc.doctorId,
@@ -458,7 +490,10 @@ export const getDoctors = catchAsync(async (req: Request, res: Response) => {
         };
     }));
 
-    res.status(200).json({ doctors: safeDoctors });
+    if (decryptionFailed) {
+        return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'Protected data is temporarily unavailable.' });
+    }
+    res.status(200).json({ doctors: listed });
 });
 
 // =============================================================================
