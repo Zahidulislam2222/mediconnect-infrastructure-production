@@ -1,10 +1,12 @@
+// Settings first: the model router reads MODEL_* on use and has no defaults (review 2 #8).
+import './load-env-example';
 import { ModelRouter } from '../../communication-service/src/utils/model-router';
 export {};
 // ─── RAG Pipeline Unit Tests ─────────────────────────────────────────────
 // Tests: Confidence scoring math, reranking logic, query complexity
 // detection heuristics, model router config loading, validation structure.
 // No real AI/AWS calls — tests pure business logic only.
-// Run: npx ts-node shared/__tests__/rag-pipeline.test.ts
+// Run (from backend_v2): npx ts-node --transpile-only -O '{"module":"commonjs","moduleResolution":"node"}' shared/__tests__/rag-pipeline.test.ts
 // ─────────────────────────────────────────────────────────────────────────
 
 let passed = 0;
@@ -198,7 +200,7 @@ describe('Query Complexity — Edge cases', () => {
 // 4. MODEL ROUTER CONFIG
 // ═══════════════════════════════════════════════════════════════════════
 
-describe('Model Router Config — Defaults', () => {
+describe('Model Router Config — settings from .env.example', () => {
     // Import the config loading logic
     const router = new ModelRouter();
     const config = router.getConfig();

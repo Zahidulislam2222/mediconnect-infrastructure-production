@@ -235,6 +235,17 @@ async function generateAIResponse(
     }
 }
 
+/**
+ * What a generated turn may persist (review 2 #7). Only answers that passed validation or skipped it for high
+ * confidence are cached (a fallback text, a failed or an unrun validation must not be served for 24 h). A turn with no
+ * model answer (cap reached, provider down) does not use up one of the user's daily messages. Fallback texts are not
+ * saved to the session history, so they are never fed back into later prompts.
+ */
+export function turnPersistence(available: boolean, validation: ValidationResult): { cache: boolean; countUsage: boolean; saveHistory: boolean } {
+    const modelAnswered = available && validation.overallVerdict !== 'fail';
+    return { cache: modelAnswered && validation.trusted, countUsage: available, saveHistory: modelAnswered };
+}
+
 // ─── Main Endpoint ──────────────────────────────────────────────────────
 
 /**
@@ -407,15 +418,10 @@ export const sendMessage = catchAsync(async (req: Request, res: Response) => {
 
     // ── Step 13: Response Pipeline ──────────────────────────────────
     const estimatedTokens = Math.ceil((scrubbedMessage.length + aiResponse.length + (ragContext?.length || 0)) / 4);
-
-    // Cache the response (model answers only: a cached "unavailable" text would outlive the outage or the daily cap)
-    if (generated.available) await setCache(cacheKey, aiResponse);
-
-    // Update usage
-    await updateUsage(db, patientId, today, 1, estimatedTokens);
-
-    // Save chat messages (user + assistant)
-    await saveChatMessage(db, sessionId, messagesUsed * 2, patientId, message, aiResponse, intent, false, region);
+    const persist = turnPersistence(generated.available, validation);
+    if (persist.cache) await setCache(cacheKey, aiResponse);
+    if (persist.countUsage) await updateUsage(db, patientId, today, 1, estimatedTokens);
+    if (persist.saveHistory) await saveChatMessage(db, sessionId, messagesUsed * 2, patientId, message, aiResponse, intent, false, region);
 
     // Audit log (enriched with confidence + validation)
     await writeAuditLog(patientId, patientId, 'CHATBOT_MESSAGE',
@@ -453,7 +459,7 @@ export const sendMessage = catchAsync(async (req: Request, res: Response) => {
         message: aiResponse,
         intent,
         cached: false,
-        remaining: limits.messages - messagesUsed - 1,
+        remaining: limits.messages - messagesUsed - (persist.countUsage ? 1 : 0),
         responseTimeMs,
     });
 });

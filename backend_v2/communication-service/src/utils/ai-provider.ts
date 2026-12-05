@@ -5,12 +5,15 @@
  * OpenRouter serves an Anthropic Messages-compatible endpoint at its configured base URL. No other provider is called.
  *
  * Cost and safety rules (memory/ai-cost-20261205/COST-ESTIMATE.md, memory/assistant-20261205/ACCEPTANCE.md):
- *   - Every HTTP request to a model is one attempt, and every attempt first takes a slot from ONE global daily counter
- *     under two cap conditions: billed calls (AI_DAILY_CALL_CAP) and recorded spend (AI_DAILY_COST_CAP_USD, from the
- *     token usage of finished calls at the configured prices). The SDK's own retries are switched off (maxRetries 0)
- *     so no request is sent without a slot; retries are attempts made here.
- *   - A timed-out request is never sent again (the abandoned request may still be billed); its worst case is charged
- *     to the spend counter.
+ *   - Every HTTP request to a model is one attempt, and every attempt first reserves on ONE global daily counter row,
+ *     in one conditional update: one call (AI_DAILY_CALL_CAP) and its worst-case cost (AI_DAILY_COST_CAP_USD), where the
+ *     worst case is the estimated input tokens plus max_tokens of output at the configured prices. A known outcome
+ *     settles the difference to the actual cost; an unknown one (timeout, broken connection or body) keeps the full
+ *     reservation. So concurrent calls can never push the counted spend past the cap (review 2, 2026-12-05).
+ *     The SDK's own retries are switched off (maxRetries 0) so no request is sent without a reservation.
+ *   - A request that ran to the client timeout is never sent again (it may still be generating and billed).
+ *   - 429 and 529 go straight to the backup. The backup is pinned to the anthropic upstream with no fallbacks, so it
+ *     covers Anthropic key, credit and account-limit failures, not an Anthropic-wide outage.
  *   - Keys come from SSM SecureString parameters (cached by getSSMParameter); a missing key fails closed and is never
  *     replaced by another provider. Keys are never logged.
  *   - Only end_turn / stop_sequence answers are returned (text blocks only); refusal, max_tokens or any other stop is
@@ -80,6 +83,14 @@ interface ProviderSettings {
 export interface ProviderRuntime {
     providers: [ProviderSettings, ProviderSettings];
     timeoutMs: number;
+    /** Largest estimated input (tokens) a request may carry; larger prompts are refused before any reservation. */
+    maxInputTokens: number;
+    /** Estimated input tokens charged per image block (upper bound used for the reservation). */
+    imageInputTokens: number;
+    /** Allowance for the message framing tokens the provider adds around the content. */
+    inputOverheadTokens: number;
+    /** Upper bound on waiting for a usage settlement before answering (the reservation stays if it does not land). */
+    settleTimeoutMs: number;
     /** Extra attempts at the primary after a transient error, each with its own slot. */
     primaryRetries: number;
     dailyCallCap: number;
@@ -116,6 +127,10 @@ export function loadProviderRuntime(): ProviderRuntime {
             { name: 'OpenRouter', baseURL: requiredEnv('AI_OPENROUTER_BASE_URL'), keyParameter: requiredEnv('AI_OPENROUTER_KEY_PARAMETER'), routing: { provider: openRouterRouting() } },
         ],
         timeoutMs: requiredPositiveInteger('AI_REQUEST_TIMEOUT_MS'),
+        maxInputTokens: requiredPositiveInteger('AI_MAX_INPUT_TOKENS'),
+        imageInputTokens: requiredPositiveInteger('AI_IMAGE_INPUT_TOKENS'),
+        inputOverheadTokens: requiredPositiveInteger('AI_INPUT_OVERHEAD_TOKENS'),
+        settleTimeoutMs: requiredPositiveInteger('AI_USAGE_SETTLE_TIMEOUT_MS'),
         primaryRetries,
         dailyCallCap: requiredPositiveInteger('AI_DAILY_CALL_CAP'),
         dailyCostCapMicroUsd: toMicro(requiredNonNegativeNumber('AI_DAILY_COST_CAP_USD')),
@@ -134,13 +149,19 @@ export interface MessagesClient {
     messages: { create(body: Anthropic.MessageCreateParamsNonStreaming): Promise<Anthropic.Message> };
 }
 
+/** One attempt's hold on the daily counter: the row (UTC day) it was taken on and the worst-case cost it added. */
+export interface Reservation {
+    date: string;
+    reserveMicroUsd: number;
+}
+
 export interface ProviderDependencies {
     loadKey(parameter: string, region: string): Promise<string | undefined>;
     createClient(options: { apiKey: string; baseURL: string; timeout: number; maxRetries: number }): MessagesClient;
-    /** Takes one slot of the global daily caps; false when a cap is reached. */
-    reserveCall(runtime: ProviderRuntime): Promise<boolean>;
-    /** Adds tokens and their cost (micro-USD) to today's counter. */
-    recordUsage(runtime: ProviderRuntime, inputTokens: number, outputTokens: number, costMicroUsd: number): Promise<void>;
+    /** Reserves one call and its worst-case cost on today's counter; undefined when either cap would be passed. */
+    reserveCall(runtime: ProviderRuntime, reserveMicroUsd: number): Promise<Reservation | undefined>;
+    /** Replaces a reservation by the actual cost (adds actual - reserve, which may be negative) and records the tokens. */
+    settleUsage(runtime: ProviderRuntime, reservation: Reservation, inputTokens: number, outputTokens: number, actualMicroUsd: number): Promise<void>;
 }
 
 const utcDate = () => new Date().toISOString().slice(0, 10);
@@ -148,48 +169,82 @@ const utcDate = () => new Date().toISOString().slice(0, 10);
 export const defaultProviderDependencies: ProviderDependencies = {
     loadKey: (parameter, region) => getSSMParameter(parameter, region, true),
     createClient: options => new Anthropic(options),
-    async reserveCall(runtime) {
+    async reserveCall(runtime, reserveMicroUsd) {
+        // A single call that could cost more than the whole daily cap is refused without a write (cap 0 = no paid calls).
+        if (reserveMicroUsd > runtime.dailyCostCapMicroUsd) return undefined;
+        const date = utcDate();
         try {
             await getRegionalClient(runtime.counterRegion).send(new UpdateCommand({
                 TableName: runtime.usageTable,
-                Key: { patientId: runtime.counterId, date: utcDate() },
-                UpdateExpression: 'SET #ttl = if_not_exists(#ttl, :ttl) ADD aiCalls :one',
-                ConditionExpression: '(attribute_not_exists(aiCalls) OR aiCalls < :cap) AND (attribute_not_exists(aiCostMicroUsd) OR aiCostMicroUsd < :costCap)',
+                Key: { patientId: runtime.counterId, date },
+                UpdateExpression: 'SET #ttl = if_not_exists(#ttl, :ttl) ADD aiCalls :one, aiCostMicroUsd :reserve',
+                ConditionExpression: '(attribute_not_exists(aiCalls) OR aiCalls < :cap) AND (attribute_not_exists(aiCostMicroUsd) OR aiCostMicroUsd <= :costLimit)',
                 ExpressionAttributeNames: { '#ttl': 'ttl' },
                 ExpressionAttributeValues: {
-                    ':one': 1, ':cap': runtime.dailyCallCap, ':costCap': runtime.dailyCostCapMicroUsd,
+                    ':one': 1, ':reserve': reserveMicroUsd, ':cap': runtime.dailyCallCap,
+                    ':costLimit': runtime.dailyCostCapMicroUsd - reserveMicroUsd,
                     ':ttl': Math.floor(Date.now() / 1000) + runtime.counterTtlSeconds,
                 },
             }));
-            return true;
+            return { date, reserveMicroUsd };
         } catch (error: any) {
-            if (error?.name === 'ConditionalCheckFailedException') return false;
+            if (error?.name === 'ConditionalCheckFailedException') return undefined;
             throw error;
         }
     },
-    async recordUsage(runtime, inputTokens, outputTokens, costMicroUsd) {
+    async settleUsage(runtime, reservation, inputTokens, outputTokens, actualMicroUsd) {
         await getRegionalClient(runtime.counterRegion).send(new UpdateCommand({
             TableName: runtime.usageTable,
-            Key: { patientId: runtime.counterId, date: utcDate() },
-            UpdateExpression: 'ADD aiInputTokens :in, aiOutputTokens :out, aiCostMicroUsd :cost',
-            ExpressionAttributeValues: { ':in': inputTokens, ':out': outputTokens, ':cost': costMicroUsd },
+            // The reservation's own row, so a call that ends after midnight UTC settles the day it was charged to.
+            Key: { patientId: runtime.counterId, date: reservation.date },
+            UpdateExpression: 'ADD aiInputTokens :in, aiOutputTokens :out, aiCostMicroUsd :delta',
+            ExpressionAttributeValues: { ':in': inputTokens, ':out': outputTokens, ':delta': actualMicroUsd - reservation.reserveMicroUsd },
         }));
     },
 };
 
+/**
+ * Upper bound of the input tokens of one request. Text counts its UTF-8 bytes (a byte-level tokenizer never makes more
+ * tokens than bytes), each image a configured worst case, any other block its JSON size, plus a framing allowance.
+ */
+export function estimateInputTokens(content: MessageContent, runtime: Pick<ProviderRuntime, 'imageInputTokens' | 'inputOverheadTokens'>): number {
+    const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : content;
+    let tokens = runtime.inputOverheadTokens;
+    for (const block of blocks as Array<{ type: string; text?: string }>) {
+        if (block.type === 'text') tokens += Buffer.byteLength(block.text ?? '', 'utf8');
+        else if (block.type === 'image') tokens += runtime.imageInputTokens;
+        else tokens += Buffer.byteLength(JSON.stringify(block), 'utf8');
+    }
+    return tokens;
+}
+
 type NextStep = 'retry' | 'backup' | 'stop';
 
 /**
- * What to do after a failed attempt. A timeout stops (the request may still be generating and billed). Transient
- * errors may be tried again; other API errors (for example 400 for an exhausted credit balance, 401/403 for a bad key,
- * 404 for an unknown model) skip to the other provider, where an invalid request is refused without charge.
+ * What to do after a failed attempt. A request that ran to the client timeout stops (it may still be generating and
+ * billed); an earlier "timeout" is a connection that never got through (the SDK names undici's connect timeout the same
+ * way) and is a connection error. 429 and 529 go straight to the backup (an immediate retry at the primary would most
+ * likely fail again). Connection errors, 408, 409 and other 5xx are tried again at the primary. Other API errors (400
+ * for an exhausted credit balance, 401/403 for a bad key, 404 for an unknown model) skip to the backup. Anything that is
+ * not an API error (a malformed body, a missing field) stops.
  */
-function nextStepAfter(error: unknown): NextStep {
-    if (error instanceof Anthropic.APIConnectionTimeoutError) return 'stop';
+function nextStepAfter(error: unknown, abandoned: boolean): NextStep {
+    if (abandoned) return 'stop';
     if (!(error instanceof Anthropic.APIError)) return 'stop';
     const status = error.status;
-    if (status === undefined || status === 408 || status === 409 || status === 429 || status >= 500) return 'retry';
+    if (status === 429 || status === 529) return 'backup';
+    if (status === undefined || status === 408 || status === 409 || status >= 500) return 'retry';
     return 'backup';
+}
+
+/**
+ * True when the provider answered with an error before doing billable work (4xx, 529 overloaded): the reservation is
+ * released. Any other failure (no status, a body that could not be read, other 5xx) may have been billed and keeps it.
+ */
+function refusedWithoutWork(error: unknown): boolean {
+    if (!(error instanceof Anthropic.APIError) || error instanceof Anthropic.APIConnectionError) return false;
+    const status = error.status;
+    return status !== undefined && ((status >= 400 && status < 500) || status === 529);
 }
 
 const describeError = (error: unknown) => error instanceof Anthropic.APIError
@@ -209,6 +264,12 @@ export class AIProvider {
             safeError('AI provider settings are missing or invalid', error);
             throw new AIUnavailableError();
         }
+        const estimatedInput = estimateInputTokens(content, runtime);
+        if (estimatedInput > runtime.maxInputTokens) {
+            safeLog(`AI request refused before any call: estimated input ${estimatedInput} tokens over AI_MAX_INPUT_TOKENS`);
+            throw new AIUnavailableError();
+        }
+        const reserveMicroUsd = Math.ceil(estimatedInput * runtime.inputMicroUsdPerToken + config.maxTokens * runtime.outputMicroUsdPerToken);
         const [primary, backup] = runtime.providers;
         const attempts = [
             ...Array.from({ length: 1 + runtime.primaryRetries }, () => ({ provider: primary, model: config.primaryModel })),
@@ -223,19 +284,20 @@ export class AIProvider {
                 safeError(`AI key unavailable for ${attempt.provider.name}`);
                 throw new AIUnavailableError();
             }
-            let allowed: boolean;
+            let reservation: Reservation | undefined;
             try {
-                allowed = await this.deps.reserveCall(runtime);
+                reservation = await this.deps.reserveCall(runtime, reserveMicroUsd);
             } catch (error) {
                 safeError('AI call counter unavailable', error);
                 throw new AIUnavailableError();
             }
-            if (!allowed) {
+            if (!reservation) {
                 safeLog('AI daily call or spend cap reached; no model call made');
                 throw new AIUnavailableError();
             }
 
             let message: Anthropic.Message;
+            const startedAt = Date.now();
             try {
                 const body = {
                     model: attempt.model,
@@ -247,11 +309,10 @@ export class AIProvider {
                 message = await this.client(attempt.provider, apiKey, runtime, region).messages.create(body);
             } catch (error) {
                 logs.push(`${attempt.provider.name} failed: ${describeError(error)}`);
-                const step = nextStepAfter(error);
-                if (error instanceof Anthropic.APIConnectionTimeoutError) {
-                    // Charge the worst case: the request may have run to max_tokens before the client gave up.
-                    this.record(runtime, 0, config.maxTokens);
-                }
+                const abandoned = error instanceof Anthropic.APIConnectionTimeoutError && Date.now() - startedAt >= runtime.timeoutMs;
+                const step = nextStepAfter(error, abandoned);
+                // Refused without work: release the reservation. Otherwise it stays in full (the request may be billed).
+                if (refusedWithoutWork(error)) await this.settle(runtime, reservation, 0, 0);
                 const next = step === 'retry' ? index + 1 : step === 'backup' && index < backupIndex ? backupIndex : attempts.length;
                 if (next < attempts.length) {
                     safeError(`AI ${attempt.provider.name} attempt failed (${describeError(error)}); trying ${attempts[next].provider.name}`);
@@ -262,9 +323,16 @@ export class AIProvider {
                 throw new AIUnavailableError();
             }
 
-            this.record(runtime, message.usage.input_tokens, message.usage.output_tokens);
-            if (!ANSWER_STOP_REASONS.has(message.stop_reason ?? '')) {
-                safeLog(`AI answer withheld: stop_reason ${message.stop_reason} (${attempt.provider.name})`);
+            const usage = message?.usage;
+            if (usage && Number.isFinite(usage.input_tokens) && Number.isFinite(usage.output_tokens)) {
+                // Cache reads/writes are billed input too (no cache_control is sent, so they are normally 0).
+                const inputTokens = usage.input_tokens + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0);
+                await this.settle(runtime, reservation, inputTokens, usage.output_tokens);
+            } else {
+                safeError(`AI ${attempt.provider.name} answer carried no token usage; full reservation kept`);
+            }
+            if (!ANSWER_STOP_REASONS.has(message?.stop_reason ?? '') || !Array.isArray(message.content)) {
+                safeLog(`AI answer withheld: stop_reason ${message?.stop_reason} (${attempt.provider.name})`);
                 throw new AIUnavailableError();
             }
             const text = message.content
@@ -278,10 +346,19 @@ export class AIProvider {
         throw new AIUnavailableError();
     }
 
-    private record(runtime: ProviderRuntime, inputTokens: number, outputTokens: number) {
-        const cost = Math.ceil(inputTokens * runtime.inputMicroUsdPerToken + outputTokens * runtime.outputMicroUsdPerToken);
-        this.deps.recordUsage(runtime, inputTokens, outputTokens, cost)
-            .catch(error => safeError('AI usage record failed', error));
+    /** Settles a reservation to the actual cost; waits at most settleTimeoutMs. On failure the reservation stays. */
+    private async settle(runtime: ProviderRuntime, reservation: Reservation, inputTokens: number, outputTokens: number) {
+        const actual = Math.ceil(inputTokens * runtime.inputMicroUsdPerToken + outputTokens * runtime.outputMicroUsdPerToken);
+        let timer: NodeJS.Timeout | undefined;
+        const timeout = new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), runtime.settleTimeoutMs); });
+        try {
+            const outcome = await Promise.race([this.deps.settleUsage(runtime, reservation, inputTokens, outputTokens, actual), timeout]);
+            if (outcome === 'timeout') safeError('AI usage settlement still pending; reservation kept until it lands');
+        } catch (error) {
+            safeError('AI usage settlement failed; full reservation kept', error);
+        } finally {
+            clearTimeout(timer);
+        }
     }
 
     private client(provider: ProviderSettings, apiKey: string, runtime: ProviderRuntime, region: string): MessagesClient {

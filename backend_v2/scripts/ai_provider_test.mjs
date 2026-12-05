@@ -34,9 +34,9 @@ const textMessage = (text, extra = {}) => ({
 });
 const apiError = status => Anthropic.APIError.generate(status, { type: 'error', error: { type: 'test', message: 'test' } }, 'test', new Headers());
 
-/** A fake world: keys, a counter with the live cap semantics, and one scripted client per base URL. */
-function world({ keys = { anthropic: 'test-anthropic-key', openrouter: 'test-openrouter-key' }, cap = 200, used = 0, script = {}, createClient } = {}) {
-  const state = { used, cap, requests: [], clients: [], usage: [], keyReads: [] };
+/** A fake world: keys, a counter with the live reservation semantics, and one scripted client per base URL. */
+function world({ keys = { anthropic: 'test-anthropic-key', openrouter: 'test-openrouter-key' }, cap = 200, used = 0, costCap = Infinity, script = {}, createClient, settleUsage } = {}) {
+  const state = { used, cap, cost: 0, costCap, reserves: [], requests: [], clients: [], usage: [], keyReads: [] };
   const deps = {
     async loadKey(parameter, region) {
       state.keyReads.push({ parameter, region });
@@ -47,23 +47,35 @@ function world({ keys = { anthropic: 'test-anthropic-key', openrouter: 'test-ope
       const provider = options.baseURL === process.env.AI_ANTHROPIC_BASE_URL ? 'anthropic' : 'openrouter';
       return { messages: { async create(body) {
         state.requests.push({ provider, body });
-        const next = (script[provider] ?? []).shift();
+        let next = (script[provider] ?? []).shift();
+        if (typeof next === 'function') next = await next();
         if (next instanceof Error) throw next;
         if (!next) throw new Error(`test: no scripted answer for ${provider}`);
         return next;
       } } };
     }),
-    async reserveCall() {
+    async reserveCall(_runtime, reserve) {
       if (state.counterDown) throw new Error('test: counter store unavailable');
-      if (state.used >= state.cap) return false;
+      if (state.used >= state.cap || state.cost + reserve > state.costCap) return undefined;
       state.used += 1;
-      return true;
+      state.cost += reserve;
+      state.reserves.push(reserve);
+      return { date: '2026-12-05', reserveMicroUsd: reserve };
     },
-    async recordUsage(_runtime, input, output, cost) { state.usage.push([input, output, cost]); },
+    settleUsage: settleUsage ?? (async (_runtime, reservation, input, output, actual) => {
+      state.usage.push([input, output, actual]);
+      state.cost += actual - reservation.reserveMicroUsd;
+    }),
   };
   return { state, provider: new AIProvider(deps) };
 }
 const generation = () => loadModelConfig('GENERATION');
+const price = { input: () => Number(process.env.AI_PRICE_INPUT_USD_PER_MTOK), output: () => Number(process.env.AI_PRICE_OUTPUT_USD_PER_MTOK) };
+/** The reservation the provider makes for a plain text prompt with the generation settings. */
+const reserveFor = text => Math.ceil((Buffer.byteLength(text, 'utf8') + Number(process.env.AI_INPUT_OVERHEAD_TOKENS)) * price.input()
+  + Number(process.env.MODEL_GENERATION_MAX_TOKENS) * price.output());
+const actualFor = (input, output) => Math.ceil(input * price.input() + output * price.output());
+const delayed = (value, ms) => () => new Promise(resolve => setTimeout(() => resolve(value), ms));
 const providersOf = state => state.requests.map(request => request.provider);
 
 beforeEach(() => {
@@ -102,13 +114,14 @@ test('primary success: Anthropic is called with the configured model, effort and
   assert.deepEqual(state.clients[0], { apiKey: 'test-anthropic-key', baseURL: process.env.AI_ANTHROPIC_BASE_URL,
     timeout: Number(process.env.AI_REQUEST_TIMEOUT_MS), maxRetries: 0 });
   assert.equal(state.used, 1);
-  const expectedCost = 11 * Number(process.env.AI_PRICE_INPUT_USD_PER_MTOK) + 7 * Number(process.env.AI_PRICE_OUTPUT_USD_PER_MTOK);
-  assert.deepEqual(state.usage, [[11, 7, expectedCost]], 'tokens and their micro-USD cost are recorded');
+  assert.deepEqual(state.reserves, [reserveFor('Synthetic prompt')], 'worst case reserved before the call');
+  assert.deepEqual(state.usage, [[11, 7, actualFor(11, 7)]], 'tokens and their micro-USD cost are settled');
+  assert.equal(state.cost, actualFor(11, 7), 'the reservation is replaced by the actual cost');
   assert.deepEqual(state.keyReads, [{ parameter: process.env.AI_ANTHROPIC_KEY_PARAMETER, region: 'US' }]);
 });
 
 for (const [label, failure] of [['connection error', () => new Anthropic.APIConnectionError({ message: 'test' })],
-  ['overloaded 529', () => apiError(529)], ['server 500', () => apiError(500)], ['rate limit 429', () => apiError(429)]]) {
+  ['server 500', () => apiError(500)], ['early connect timeout', () => new Anthropic.APIConnectionTimeoutError()]]) {
   test(`primary ${label}: one more primary attempt, then OpenRouter with routing, its key and model; every attempt holds a slot`, async () => {
     const logs = [];
     const { state, provider } = world({ script: { anthropic: [failure(), failure()], openrouter: [textMessage('Backup answer')] } });
@@ -123,6 +136,18 @@ for (const [label, failure] of [['connection error', () => new Anthropic.APIConn
     assert.equal(backupClient.maxRetries, 0);
     assert.equal(state.used, 3, 'three requests, three slots');
     assert.doesNotMatch(logs.join(' '), /test-anthropic-key|test-openrouter-key/, 'no key in logs');
+    const reserve = reserveFor('Synthetic prompt');
+    assert.equal(state.cost, 2 * reserve + actualFor(11, 7), 'the two failed primary attempts may be billed: their reservations stay');
+  });
+}
+
+for (const status of [429, 529]) {
+  test(`primary ${status}: straight to the backup, no immediate primary retry; the refused attempt is released`, async () => {
+    const { state, provider } = world({ script: { anthropic: [apiError(status)], openrouter: [textMessage('Backup answer')] } });
+    const result = await provider.generate('Synthetic prompt', 'US', generation());
+    assert.equal(result.provider, 'OpenRouter');
+    assert.deepEqual(providersOf(state), ['anthropic', 'openrouter']);
+    assert.equal(state.cost, actualFor(11, 7));
   });
 }
 
@@ -132,15 +157,52 @@ for (const status of [400, 401, 403, 404]) {
     const result = await provider.generate('Synthetic prompt', 'US', generation());
     assert.equal(result.provider, 'OpenRouter');
     assert.deepEqual(providersOf(state), ['anthropic', 'openrouter']);
+    assert.equal(state.cost, actualFor(11, 7), 'a refused request releases its reservation');
   });
 }
 
-test('a timed-out request is never sent again: no retry, no backup, worst-case cost charged', async () => {
-  const { state, provider } = world({ script: { anthropic: [new Anthropic.APIConnectionTimeoutError()], openrouter: [textMessage('never')] } });
+test('a request that ran to the client timeout is never sent again: no retry, no backup, full reservation kept', async () => {
+  process.env.AI_REQUEST_TIMEOUT_MS = '5';
+  const { state, provider } = world({ script: { anthropic: [delayed(new Anthropic.APIConnectionTimeoutError(), 20)], openrouter: [textMessage('never')] } });
   await assert.rejects(provider.generate('Synthetic prompt', 'US', generation()), AIUnavailableError);
   assert.deepEqual(providersOf(state), ['anthropic']);
-  const maxTokens = Number(process.env.MODEL_GENERATION_MAX_TOKENS);
-  assert.deepEqual(state.usage, [[0, maxTokens, maxTokens * Number(process.env.AI_PRICE_OUTPUT_USD_PER_MTOK)]]);
+  assert.deepEqual(state.usage, [], 'nothing settled');
+  assert.equal(state.cost, reserveFor('Synthetic prompt'), 'input and max_tokens output stay charged');
+});
+
+test('a malformed answer or one without usage keeps the full reservation and is not retried', async () => {
+  const { state, provider } = world({ script: { anthropic: [new SyntaxError('test: bad JSON')] } });
+  await assert.rejects(provider.generate('Synthetic prompt', 'US', generation()), AIUnavailableError);
+  assert.equal(state.cost, reserveFor('Synthetic prompt'));
+  const second = world({ script: { anthropic: [textMessage('Answer without usage', { usage: undefined })] } });
+  const result = await second.provider.generate('Synthetic prompt', 'US', generation());
+  assert.equal(result.text, 'Answer without usage');
+  assert.equal(second.state.cost, reserveFor('Synthetic prompt'), 'no usage: the worst case stays counted');
+});
+
+test('a prompt estimated over AI_MAX_INPUT_TOKENS is refused before any reservation or call', async () => {
+  const limit = Number(process.env.AI_MAX_INPUT_TOKENS) - Number(process.env.AI_INPUT_OVERHEAD_TOKENS);
+  const { state, provider } = world({ script: { anthropic: [textMessage('ok'), textMessage('never')] } });
+  await provider.generate('x'.repeat(limit), 'US', generation());
+  await assert.rejects(provider.generate('x'.repeat(limit + 1), 'US', generation()), AIUnavailableError);
+  await assert.rejects(provider.generate('\u00e9'.repeat(Math.ceil((limit + 1) / 2)), 'US', generation()), AIUnavailableError, 'bytes, not characters');
+  assert.equal(state.requests.length, 1);
+  assert.equal(state.used, 1);
+  const { estimateInputTokens } = providerModule;
+  const runtime = { imageInputTokens: Number(process.env.AI_IMAGE_INPUT_TOKENS), inputOverheadTokens: Number(process.env.AI_INPUT_OVERHEAD_TOKENS) };
+  assert.equal(estimateInputTokens([{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } }, { type: 'text', text: 'abc' }], runtime),
+    runtime.inputOverheadTokens + runtime.imageInputTokens + 3);
+});
+
+test('settlement that fails or hangs never blocks the answer and keeps the reservation', async () => {
+  process.env.AI_USAGE_SETTLE_TIMEOUT_MS = '20';
+  const failing = world({ script: { anthropic: [textMessage('Answer')] }, settleUsage: async () => { throw new Error('test: throttled'); } });
+  assert.equal((await failing.provider.generate('Synthetic prompt', 'US', generation())).text, 'Answer');
+  assert.equal(failing.state.cost, reserveFor('Synthetic prompt'));
+  const hanging = world({ script: { anthropic: [textMessage('Answer')] }, settleUsage: () => new Promise(() => {}) });
+  const started = Date.now();
+  assert.equal((await hanging.provider.generate('Synthetic prompt', 'US', generation())).text, 'Answer');
+  assert.ok(Date.now() - started < 2000, 'bounded by AI_USAGE_SETTLE_TIMEOUT_MS');
 });
 
 test('both providers fail -> AIUnavailableError after exactly the configured attempts', async () => {
@@ -153,6 +215,13 @@ test('daily cap reached -> no model call at all', async () => {
   const { state, provider } = world({ cap: 200, used: 200, script: { anthropic: [textMessage('never')] } });
   await assert.rejects(provider.generate('Synthetic prompt', 'US', generation()), AIUnavailableError);
   assert.equal(state.requests.length, 0);
+});
+
+test('spend cap: an attempt whose worst case would pass the cap is not made', async () => {
+  const reserve = reserveFor('Synthetic prompt');
+  const { state, provider } = world({ costCap: reserve + 10, script: { anthropic: [apiError(500), textMessage('never')], openrouter: [textMessage('never')] } });
+  await assert.rejects(provider.generate('Synthetic prompt', 'US', generation()), AIUnavailableError);
+  assert.deepEqual(providersOf(state), ['anthropic'], 'the 500 kept its reservation, so no second reservation fits');
 });
 
 test('cap reached between attempts -> no further request', async () => {
@@ -211,8 +280,8 @@ test('the real SDK sends exactly one HTTP request per reserved slot (SDK retries
   const sent = [];
   const fakeFetch = async (url, init) => {
     sent.push({ url: String(url), headers: new Headers(init.headers), body: JSON.parse(init.body) });
-    const status = String(url).startsWith(process.env.AI_ANTHROPIC_BASE_URL) ? 529 : 200;
-    const payload = status === 200 ? textMessage('Backup answer') : { type: 'error', error: { type: 'overloaded_error', message: 'test' } };
+    const status = String(url).startsWith(process.env.AI_ANTHROPIC_BASE_URL) ? 503 : 200;
+    const payload = status === 200 ? textMessage('Backup answer') : { type: 'error', error: { type: 'api_error', message: 'test' } };
     return new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json' } });
   };
   const { state, provider } = world({ createClient: options => new Anthropic({ ...options, fetch: fakeFetch }) });
@@ -226,6 +295,45 @@ test('the real SDK sends exactly one HTTP request per reserved slot (SDK retries
   assert.deepEqual(backup.body.provider, JSON.parse(process.env.AI_OPENROUTER_PROVIDER_JSON));
   assert.equal(sent[0].headers.get('authorization'), 'Bearer test-anthropic-key', 'SDK 1.x sends the API key as a Bearer token');
   assert.equal(sent[0].body.provider, undefined);
+});
+
+test('the real SDK: a 200 whose body cannot be read is charged its full reservation (it may have been billed)', async () => {
+  const sent = [];
+  const fakeFetch = async (url, init) => {
+    sent.push(String(url));
+    if (String(url).startsWith(process.env.AI_OPENROUTER_BASE_URL)) {
+      return new Response(JSON.stringify(textMessage('Backup answer')), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    const body = new ReadableStream({ pull(controller) { controller.error(new Error('test: connection reset mid-body')); } });
+    return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const { state, provider } = world({ createClient: options => new Anthropic({ ...options, fetch: fakeFetch }) });
+  // The SDK surfaces the broken body as a non-API error (stop) or a connection error (retry, then backup); either way
+  // every unread answer keeps its full reservation and only the read backup answer is settled.
+  const outcome = await provider.generate('Synthetic prompt', 'US', generation()).then(result => result, error => error);
+  const primaryAttempts = sent.filter(url => url.startsWith(process.env.AI_ANTHROPIC_BASE_URL)).length;
+  const backupUsed = outcome?.provider === 'OpenRouter';
+  if (!backupUsed) assert.ok(outcome instanceof AIUnavailableError, String(outcome));
+  assert.ok(primaryAttempts >= 1);
+  assert.equal(sent.length, state.used, 'HTTP requests equal reserved slots');
+  assert.equal(state.cost, primaryAttempts * reserveFor('Synthetic prompt') + (backupUsed ? actualFor(11, 7) : 0), 'unread bodies keep their reservations');
+});
+
+test('concurrent calls never push the counted spend past the cap (pessimistic reservation on the real counter)', async () => {
+  const rows = new Map();
+  let peak = 0;
+  mock.method(awsConfig, 'getRegionalClient', () => ({ async send(command) { return fakeCounterSend(rows, command, cost => { peak = Math.max(peak, cost); }); } }));
+  const reserve = reserveFor('Synthetic prompt');
+  process.env.AI_DAILY_COST_CAP_USD = String((3 * reserve + 100) / 1_000_000);
+  const requests = [];
+  const deps = { ...providerModule.defaultProviderDependencies,
+    loadKey: async () => 'test-key',
+    createClient: () => ({ messages: { create: body => { requests.push(body); return delayed(textMessage('Answer', { usage: { input_tokens: 20, output_tokens: 4096 } }), 30)(); } } }) };
+  const provider = new AIProvider(deps);
+  const outcomes = await Promise.allSettled(Array.from({ length: 20 }, () => provider.generate('Synthetic prompt', 'US', generation())));
+  assert.equal(outcomes.filter(outcome => outcome.status === 'fulfilled').length, 3);
+  assert.equal(requests.length, 3, 'only the reservations that fit were sent');
+  assert.ok(peak <= 3 * reserve + 100, `peak counted spend ${peak} stays within the cap`);
 });
 
 test('circuit breaker scrubs identifiers from the prompt and the answer', async () => {
@@ -256,47 +364,71 @@ test('vision: media type from the image bytes, data URL prefix stripped, unsuppo
   assert.equal(state.requests.length, 1);
 });
 
-test('the real counter: one conditional update per attempt on the configured row; call cap and spend cap both enforced', async () => {
+/** A DynamoDB fake for the counter row with the live expressions; onCost sees every new spend value. */
+function fakeCounterSend(rows, command, onCost = () => {}) {
+  const key = JSON.stringify(command.input.Key);
+  const row = rows.get(key) ?? {};
+  const values = command.input.ExpressionAttributeValues;
+  if (command.input.ConditionExpression) {
+    assert.equal(command.input.UpdateExpression, 'SET #ttl = if_not_exists(#ttl, :ttl) ADD aiCalls :one, aiCostMicroUsd :reserve');
+    assert.equal(command.input.ConditionExpression,
+      '(attribute_not_exists(aiCalls) OR aiCalls < :cap) AND (attribute_not_exists(aiCostMicroUsd) OR aiCostMicroUsd <= :costLimit)');
+    const callsOk = row.aiCalls === undefined || row.aiCalls < values[':cap'];
+    const costOk = row.aiCostMicroUsd === undefined || row.aiCostMicroUsd <= values[':costLimit'];
+    if (!(callsOk && costOk)) throw Object.assign(new Error('The conditional request failed'), { name: 'ConditionalCheckFailedException' });
+    row.ttl ??= values[':ttl'];
+    row.aiCalls = (row.aiCalls ?? 0) + values[':one'];
+    row.aiCostMicroUsd = (row.aiCostMicroUsd ?? 0) + values[':reserve'];
+  } else {
+    assert.equal(command.input.UpdateExpression, 'ADD aiInputTokens :in, aiOutputTokens :out, aiCostMicroUsd :delta');
+    row.aiInputTokens = (row.aiInputTokens ?? 0) + values[':in'];
+    row.aiOutputTokens = (row.aiOutputTokens ?? 0) + values[':out'];
+    row.aiCostMicroUsd = (row.aiCostMicroUsd ?? 0) + values[':delta'];
+  }
+  onCost(row.aiCostMicroUsd ?? 0);
+  rows.set(key, row);
+  return {};
+}
+
+test('the real counter: one conditional update per attempt reserves the call and its worst case; settlement on the same day row', async () => {
   const rows = new Map();
   const commands = [];
   mock.method(awsConfig, 'getRegionalClient', region => ({ async send(command) {
     commands.push({ region, input: command.input });
-    const key = JSON.stringify(command.input.Key);
-    const row = rows.get(key) ?? {};
-    const values = command.input.ExpressionAttributeValues;
-    if (command.input.ConditionExpression) {
-      assert.equal(command.input.ConditionExpression,
-        '(attribute_not_exists(aiCalls) OR aiCalls < :cap) AND (attribute_not_exists(aiCostMicroUsd) OR aiCostMicroUsd < :costCap)');
-      const callsOk = row.aiCalls === undefined || row.aiCalls < values[':cap'];
-      const costOk = row.aiCostMicroUsd === undefined || row.aiCostMicroUsd < values[':costCap'];
-      if (!(callsOk && costOk)) throw Object.assign(new Error('The conditional request failed'), { name: 'ConditionalCheckFailedException' });
-      row.aiCalls = (row.aiCalls ?? 0) + values[':one'];
-    } else {
-      row.aiInputTokens = (row.aiInputTokens ?? 0) + values[':in'];
-      row.aiOutputTokens = (row.aiOutputTokens ?? 0) + values[':out'];
-      row.aiCostMicroUsd = (row.aiCostMicroUsd ?? 0) + values[':cost'];
-    }
-    rows.set(key, row);
-    return {};
+    return fakeCounterSend(rows, command);
   } }));
   process.env.AI_DAILY_CALL_CAP = '2';
   process.env.AI_DAILY_COST_CAP_USD = '0.01';
   const runtime = providerModule.loadProviderRuntime();
-  const { reserveCall, recordUsage } = providerModule.defaultProviderDependencies;
-  assert.equal(await reserveCall(runtime), true);
-  assert.equal(await reserveCall(runtime), true);
-  assert.equal(await reserveCall(runtime), false, 'third request of the day is refused at call cap 2');
+  const { reserveCall, settleUsage } = providerModule.defaultProviderDependencies;
+  const first = await reserveCall(runtime, 4_000);
+  assert.match(first.date, /^\d{4}-\d{2}-\d{2}$/);
+  assert.equal(first.reserveMicroUsd, 4_000);
+  assert.ok(await reserveCall(runtime, 4_000));
+  assert.equal(await reserveCall(runtime, 1), undefined, 'third request of the day is refused at call cap 2');
   rows.clear();
-  assert.equal(await reserveCall(runtime), true);
-  await recordUsage(runtime, 100, 600, 12_400);
-  assert.equal(await reserveCall(runtime), false, 'refused once recorded spend reaches the 0.01 USD cap');
-  const [first] = commands;
-  assert.equal(first.region, process.env.AI_USAGE_COUNTER_REGION);
-  assert.equal(first.input.TableName, process.env.TABLE_CHATBOT_USAGE);
-  assert.equal(first.input.Key.patientId, process.env.AI_USAGE_COUNTER_ID);
-  assert.match(first.input.Key.date, /^\d{4}-\d{2}-\d{2}$/);
-  assert.equal(first.input.ExpressionAttributeValues[':costCap'], 10_000);
-  const ttl = first.input.ExpressionAttributeValues[':ttl'] - Math.floor(Date.now() / 1000);
+  const a = await reserveCall(runtime, 6_000);
+  assert.ok(a);
+  assert.equal(await reserveCall(runtime, 4_001), undefined, '6000 + 4001 would pass the 10000 cap');
+  assert.ok(await reserveCall(runtime, 4_000), '6000 + 4000 fits exactly');
+  await settleUsage(runtime, a, 100, 200, 4_400);
+  const row = [...rows.values()][0];
+  assert.equal(row.aiCostMicroUsd, 8_400, 'settled 6000 -> 4400');
+  assert.equal(row.aiInputTokens, 100);
+  const settleCommand = commands.at(-1);
+  assert.equal(settleCommand.input.Key.date, a.date, 'settles the reservation\'s own day');
+  assert.equal(settleCommand.input.ExpressionAttributeValues[':delta'], -1_600);
+  assert.equal(await reserveCall(runtime, 10_001), undefined, 'a reserve above the whole cap is refused without a write');
+  const writes = commands.length;
+  process.env.AI_DAILY_COST_CAP_USD = '0';
+  assert.equal(await reserveCall(providerModule.loadProviderRuntime(), 1), undefined, 'cost cap 0: no paid call');
+  assert.equal(commands.length, writes, 'no write for a refused oversize reserve');
+  const [firstCommand] = commands;
+  assert.equal(firstCommand.region, process.env.AI_USAGE_COUNTER_REGION);
+  assert.equal(firstCommand.input.TableName, process.env.TABLE_CHATBOT_USAGE);
+  assert.equal(firstCommand.input.Key.patientId, process.env.AI_USAGE_COUNTER_ID);
+  assert.equal(firstCommand.input.ExpressionAttributeValues[':costLimit'], 6_000);
+  const ttl = firstCommand.input.ExpressionAttributeValues[':ttl'] - Math.floor(Date.now() / 1000);
   assert.ok(Math.abs(ttl - Number(process.env.AI_USAGE_COUNTER_TTL_DAYS) * 86_400) < 5, 'TTL from the setting');
 });
 

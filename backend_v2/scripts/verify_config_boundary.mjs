@@ -103,6 +103,9 @@ const obviousSecretPatterns = [
   /\bAKIA[0-9A-Z]{16}\b/,
   /\bAIza[0-9A-Za-z_-]{35}\b/,
   /\bgh[pousr]_[0-9A-Za-z]{36,}\b/,
+  // Anthropic and OpenRouter API keys (Phase 6 providers; review 2 #9).
+  /\bsk-ant-[A-Za-z0-9_-]{20,}/,
+  /\bsk-or-v1-[0-9a-f]{32,}/,
 ];
 
 for (const file of maintainedBackendFiles) {
