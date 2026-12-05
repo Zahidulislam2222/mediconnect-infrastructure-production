@@ -11,8 +11,11 @@ import { getRegionalClient } from '../../../../shared/aws-config';
 import { writeAuditLog } from '../../../../shared/audit';
 import { safeError } from '../../../../shared/logger';
 import { setting } from '../../../../shared/settings';
+import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
 
-const TABLE_PATIENTS = setting("DYNAMO_TABLE");
+// In doctor-service DYNAMO_TABLE is the doctors table; the patient record lives in the patients table (T8-45).
+// TABLE_PATIENTS is the same setting the shared patient-access check reads.
+const TABLE_PATIENTS = setting("TABLE_PATIENTS");
 const TABLE_ALLERGIES = setting("TABLE_ALLERGIES");
 
 const extractRegion = (req: Request): string => requestJurisdiction(req);
@@ -115,7 +118,7 @@ async function handlePatientView(context: any, region: string): Promise<CDSCard[
     try {
         const { Item: patient } = await db.send(new GetCommand({
             TableName: TABLE_PATIENTS,
-            Key: { id: patientId }
+            Key: { patientId }
         }));
 
         if (patient) {
@@ -368,6 +371,8 @@ export const invokeCDSHook = async (req: Request, res: Response) => {
 
         // Merge prefetch data into context if provided
         const enrichedContext = { ...context, ...(prefetch || {}) };
+        // The hooks read the patient's record and allergies: only someone allowed to see this patient may run them.
+        if (enrichedContext.patientId !== undefined && !await requirePatientClinicalAccess(req as any, res, enrichedContext.patientId)) return;
 
         let cards: CDSCard[] = [];
 

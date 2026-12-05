@@ -136,7 +136,7 @@ export const validateNPI = async (req: Request, res: Response) => {
         });
     } catch (error: any) {
         safeError("NPI validation failed", error.message);
-        res.status(502).json({ error: "NPPES API unavailable", details: error.message });
+        res.status(502).json({ error: "NPPES API unavailable" });
     }
 };
 
@@ -198,6 +198,6 @@ export const lookupNPI = async (req: Request, res: Response) => {
         });
     } catch (error: any) {
         safeError("NPI lookup failed", error.message);
-        res.status(502).json({ error: "NPPES API unavailable", details: error.message });
+        res.status(502).json({ error: "NPPES API unavailable" });
     }
 };

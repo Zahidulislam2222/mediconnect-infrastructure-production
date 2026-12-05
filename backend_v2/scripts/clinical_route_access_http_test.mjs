@@ -40,13 +40,13 @@ for (const region of ['US', 'EU']) {
       assert.equal(selected, region);
       return { send: async command => {
         const input = command.input;
-        if ([process.env.DYNAMO_TABLE_DOCTORS, process.env.TABLE_GRAPH, process.env.DYNAMO_TABLE].includes(input.TableName)) {
+        if ([process.env.DYNAMO_TABLE_DOCTORS, process.env.TABLE_GRAPH, process.env.DYNAMO_TABLE, process.env.TABLE_PATIENTS].includes(input.TableName)) {
           accessCalls++;
           if (accessFails) throw new Error('Test access store unavailable');
         }
         if (input.TableName === process.env.DYNAMO_TABLE_DOCTORS) return { Item: { verificationStatus: approved ? 'APPROVED' : 'REVOKED' } };
         if (input.TableName === process.env.TABLE_GRAPH) return { Item: linked ? { relationship: 'isTreatedBy' } : undefined };
-        if (input.TableName === process.env.DYNAMO_TABLE) return { Item: profileMissing ? undefined : { patientId: 'test-patient', name: 'Test Patient', isIdentityVerified: identityVerified, erasure: { state: erasureState } } };
+        if (input.TableName === process.env.DYNAMO_TABLE || input.TableName === process.env.TABLE_PATIENTS) return { Item: profileMissing ? undefined : { patientId: 'test-patient', name: 'Test Patient', isIdentityVerified: identityVerified, erasure: { state: erasureState } } };
         clinicalCalls++;
         if (input.TableName === process.env.TABLE_ALLERGIES && command.constructor.name === 'GetCommand') {
           assert.deepEqual(input.Key, { patientId: 'test-patient', allergyId: 'test-allergy' });

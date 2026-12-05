@@ -262,6 +262,7 @@ export const assignCPTToAppointment = async (req: Request, res: Response) => {
         });
     } catch (error: any) {
         safeError("CPT assignment failed", error.message);
-        res.status(500).json({ error: error.message });
+        safeError('[CPT] Request failed', error);
+        res.status(500).json({ error: 'The billing code request failed' });
     }
 };

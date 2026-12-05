@@ -46,7 +46,7 @@ type AuthPolicy = { allowPatientWrites?: boolean };
 
 /**
  * Patients are read-only on clinical routes by default. `allowPatientWrites` exists only for
- * routes whose handler enforces patient ownership itself (pharmacy refill and pickup code).
+ * routes whose handler enforces patient ownership itself (pharmacy refill and pickup code, health record vault).
  */
 const createAuthMiddleware = ({ allowPatientWrites = false }: AuthPolicy = {}) => async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -115,3 +115,5 @@ const createAuthMiddleware = ({ allowPatientWrites = false }: AuthPolicy = {}) =
 
 export const authMiddleware = createAuthMiddleware();
 export const patientOwnedPharmacyAuthMiddleware = createAuthMiddleware({ allowPatientWrites: true });
+/** POST /ehr: the handler applies the shared patient-access rule to every action, so a patient may write their own vault. */
+export const patientRecordsAuthMiddleware = createAuthMiddleware({ allowPatientWrites: true });

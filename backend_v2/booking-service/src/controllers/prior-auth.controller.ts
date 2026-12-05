@@ -11,6 +11,9 @@ import { PutCommand, QueryCommand, GetCommand, UpdateCommand } from '@aws-sdk/li
 import { getRegionalClient } from '../../../shared/aws-config';
 import { writeAuditLog } from '../../../shared/audit';
 import { setting } from '../../../shared/settings';
+import { PATIENT_ROWS_TABLES, allItems, patientRowsCommand } from '../../../shared/patient-data-tables';
+import { requirePatientClinicalAccess } from '../../../shared/patient-access-http';
+import { safeError } from '../../../shared/logger';
 
 const TABLE_PRIOR_AUTH = setting("TABLE_PRIOR_AUTH");
 
@@ -101,6 +104,7 @@ export const createPriorAuth = async (req: Request, res: Response) => {
         if (!validCategory) {
             return res.status(400).json({ error: `Invalid category. Valid: ${AUTH_CATEGORIES.map(c => c.code).join(', ')}` });
         }
+        if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
 
         const authId = uuidv4();
         const now = new Date().toISOString();
@@ -144,7 +148,8 @@ export const createPriorAuth = async (req: Request, res: Response) => {
         res.status(201).json(toFHIRClaimResponse(authRequest));
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to submit prior authorization', details: error.message });
+        safeError('Failed to submit prior authorization', error);
+        res.status(500).json({ error: 'Failed to submit prior authorization' });
     }
 };
 
@@ -154,17 +159,14 @@ export const getPatientPriorAuths = async (req: Request, res: Response) => {
     try {
         const { patientId } = req.params;
         const { status, category } = req.query;
+        if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
         const region = extractRegion(req);
         const db = getRegionalClient(region);
 
-        const { Items } = await db.send(new QueryCommand({
-            TableName: TABLE_PRIOR_AUTH,
-            IndexName: 'patientId-index',
-            KeyConditionExpression: 'patientId = :pid',
-            ExpressionAttributeValues: { ':pid': patientId },
-        }));
+        // The live table is keyed (authId, patientId) with no patient index (T8-45): a paginated, filtered Scan.
+        let auths: any[] = await allItems(db as any, startKey =>
+            patientRowsCommand(PATIENT_ROWS_TABLES.priorAuthorizations, patientId, { consistent: false, startKey }));
 
-        let auths = (Items || []);
         if (status) auths = auths.filter((a: any) => a.status === status);
         if (category) auths = auths.filter((a: any) => a.category === category);
 
@@ -178,9 +180,22 @@ export const getPatientPriorAuths = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to get prior authorizations', details: error.message });
+        safeError('Prior authorization list failed', error);
+        res.status(500).json({ error: 'Failed to get prior authorizations' });
     }
 };
+
+/** The live key is (authId, patientId): look the request up by its hash key, then address it with the full key. */
+async function findPriorAuth(db: ReturnType<typeof getRegionalClient>, authId: string): Promise<any | undefined> {
+    const { Items } = await db.send(new QueryCommand({
+        TableName: TABLE_PRIOR_AUTH,
+        KeyConditionExpression: 'authId = :aid',
+        ExpressionAttributeValues: { ':aid': authId },
+        ConsistentRead: true,
+        Limit: 1,
+    }));
+    return Items?.[0];
+}
 
 // ─── GET /prior-auth/detail/:authId — Get specific prior auth ───────────────
 
@@ -190,17 +205,16 @@ export const getPriorAuth = async (req: Request, res: Response) => {
         const region = extractRegion(req);
         const db = getRegionalClient(region);
 
-        const { Item } = await db.send(new GetCommand({
-            TableName: TABLE_PRIOR_AUTH,
-            Key: { authId },
-        }));
+        const Item = await findPriorAuth(db, authId);
 
         if (!Item) return res.status(404).json({ error: 'Prior authorization not found' });
+        if (!await requirePatientClinicalAccess(req as any, res, Item.patientId)) return;
 
         res.json(toFHIRClaimResponse(Item));
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to get prior authorization', details: error.message });
+        safeError('Failed to get prior authorization', error);
+        res.status(500).json({ error: 'Failed to get prior authorization' });
     }
 };
 
@@ -217,13 +231,17 @@ export const reviewPriorAuth = async (req: Request, res: Response) => {
             return res.status(403).json({ error: 'Only doctors or admins can review prior authorizations' });
         }
 
-        const { Item: existing } = await db.send(new GetCommand({
-            TableName: TABLE_PRIOR_AUTH,
-            Key: { authId },
-        }));
+        const existing = await findPriorAuth(db, authId);
 
         if (!existing) return res.status(404).json({ error: 'Prior authorization not found' });
+        // A reviewer must be an approved clinician treating this patient, not any signed-in doctor.
+        if (!await requirePatientClinicalAccess(req as any, res, existing.patientId)) return;
+        const key = { authId, patientId: existing.patientId };
         if (existing.status !== 'pending') return res.status(400).json({ error: `Cannot review: status is already '${existing.status}'` });
+        // Separation of duties: the clinician who requested the authorization cannot approve or deny it.
+        if (existing.requestedBy === user.id || existing.requestingProviderId === user.id) {
+            return res.status(403).json({ error: 'The requesting clinician cannot review their own prior authorization' });
+        }
 
         const { decision, denialReasonCode, approvedUnits, expirationDate, notes } = req.body;
         if (!decision || !['approved', 'denied'].includes(decision)) {
@@ -236,6 +254,7 @@ export const reviewPriorAuth = async (req: Request, res: Response) => {
             ':rb': user.id,
             ':ra': now,
             ':u': now,
+            ':pending': 'pending',
         };
         const names: any = { '#s': 'status' };
         let updateExpr = 'SET #s = :s, reviewedBy = :rb, reviewedAt = :ra, updatedAt = :u';
@@ -261,21 +280,31 @@ export const reviewPriorAuth = async (req: Request, res: Response) => {
             updates[':rn'] = notes;
         }
 
-        await db.send(new UpdateCommand({
-            TableName: TABLE_PRIOR_AUTH,
-            Key: { authId },
-            UpdateExpression: updateExpr,
-            ExpressionAttributeNames: names,
-            ExpressionAttributeValues: updates,
-        }));
+        try {
+            await db.send(new UpdateCommand({
+                TableName: TABLE_PRIOR_AUTH,
+                Key: key,
+                UpdateExpression: updateExpr,
+                // Two reviewers at once: only the first decision is kept.
+                ConditionExpression: '#s = :pending',
+                ExpressionAttributeNames: names,
+                ExpressionAttributeValues: updates,
+            }));
+        } catch (error: any) {
+            if (error?.name === 'ConditionalCheckFailedException') {
+                return res.status(409).json({ error: 'Prior authorization was already reviewed' });
+            }
+            throw error;
+        }
 
         await writeAuditLog(user.id, existing.patientId, `PRIOR_AUTH_${decision.toUpperCase()}`, `Prior auth ${decision}: ${existing.categoryDisplay}`, { region, authId });
 
-        const { Item: updated } = await db.send(new GetCommand({ TableName: TABLE_PRIOR_AUTH, Key: { authId } }));
+        const { Item: updated } = await db.send(new GetCommand({ TableName: TABLE_PRIOR_AUTH, Key: key, ConsistentRead: true }));
         res.json(toFHIRClaimResponse(updated));
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to review prior authorization', details: error.message });
+        safeError('Failed to review prior authorization', error);
+        res.status(500).json({ error: 'Failed to review prior authorization' });
     }
 };
 

@@ -3,7 +3,7 @@ import { Request, Response } from "express";
 import { PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { v4 as uuidv4 } from "uuid";
-import { PutCommand, QueryCommand, GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { GetCommand, PutCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 
 // 🟢 ARCHITECTURE FIX: Import Shared Factories (Prevents Socket Exhaustion)
 import { getRegionalClient, getRegionalS3Client } from '../../../../shared/aws-config';
@@ -11,6 +11,7 @@ import { writeAuditLog } from '../../../../shared/audit';
 import { safeError } from '../../../../shared/logger';
 import { validateUSCore } from '../../../../shared/us-core-profiles';
 import { TABLE_NAMES, setting } from '../../../../shared/settings';
+import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
 
 const TABLE_EHR = TABLE_NAMES.ehr;
 
@@ -35,12 +36,9 @@ export const getUploadUrl = async (req: Request, res: Response) => {
 
     if (!fileName || !patientId) return res.status(400).json({ error: "Missing fields" });
 
-    // 🟢 HIPAA SECURITY FIX: IDOR Prevention
-    const isDoctor = authUser['cognito:groups']?.some((g: string) => ['doctor', 'doctors'].includes(g.toLowerCase()));
-    if (authUser.sub !== patientId && !isDoctor) {
-        await writeAuditLog(authUser.sub, patientId, "UNAUTHORIZED_UPLOAD_ATTEMPT", "Blocked attempt to upload", { region: userRegion, ipAddress: req.ip });
-        return res.status(403).json({ error: "HIPAA Violation: Unauthorized upload attempt." });
-    }
+    // The patient, or an approved clinician with a care link (T8-45): the group test here never matched (groups are
+    // not on req.user), so clinicians were refused and nothing else was checked.
+    if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
 
     const s3Key = `${patientId}/${uuidv4()}-${fileName}`;
 
@@ -55,7 +53,8 @@ export const getUploadUrl = async (req: Request, res: Response) => {
         await writeAuditLog(authUser.sub, patientId, "REQUEST_UPLOAD_URL", `File: ${fileName}`, { region: userRegion, ipAddress: req.ip });
         res.json({ uploadUrl, s3Key });
     } catch (error: any) {
-        res.status(500).json({ error: error.message });
+        safeError("EHR signed URL failed", error);
+        res.status(500).json({ error: "Could not prepare the file link" });
     }
 };
 
@@ -72,12 +71,7 @@ export const getViewUrl = async (req: Request, res: Response) => {
 
     // 🟢 HIPAA SECURITY FIX: IDOR Prevention
     const targetPatientId = s3Key.split('/')[0];
-    const isDoctor = authUser['cognito:groups']?.some((g: string) => ['doctor', 'doctors'].includes(g.toLowerCase()));
-    
-    if (authUser.sub !== targetPatientId && !isDoctor) {
-        await writeAuditLog(authUser.sub, targetPatientId, "UNAUTHORIZED_VIEW_ATTEMPT", "Blocked attempt to view file", { region: userRegion, ipAddress: req.ip });
-        return res.status(403).json({ error: "HIPAA Violation: Unauthorized view attempt." });
-    }
+    if (!await requirePatientClinicalAccess(req as any, res, targetPatientId)) return;
 
     try {
         const command = new GetObjectCommand({
@@ -89,7 +83,8 @@ export const getViewUrl = async (req: Request, res: Response) => {
         await writeAuditLog(authUser.sub, targetPatientId, "GET_VIEW_URL", `Key: ${s3Key}`, { region: userRegion, ipAddress: req.ip });
         res.json({ viewUrl });
     } catch (error: any) {
-        res.status(500).json({ error: error.message });
+        safeError("EHR signed URL failed", error);
+        res.status(500).json({ error: "Could not prepare the file link" });
     }
 };
 
@@ -103,26 +98,12 @@ export const handleEhrAction = async (req: Request, res: Response) => {
     const s3Client = getRegionalS3Client(userRegion);
     const bucketName = getBucketName(userRegion);
 
-    let isDoctor = authUser['cognito:groups']?.some((g: string) => ['doctor', 'doctors'].includes(g.toLowerCase()));
-    
-    if (!isDoctor) {
-        try {
-            const docCheck = await regionalDb.send(new GetCommand({
-                TableName: "mediconnect-doctors",
-                Key: { doctorId: authUser.sub }
-            }));
-            if (docCheck.Item) isDoctor = true;
-        } catch (e) { 
-            safeError("Doctor Check Failed", e);
-        }
-    }
-    
-    const isOwner = authUser.sub === patientId;
-
-    if (!isDoctor && !isOwner) {
-        await writeAuditLog(authUser.sub, patientId, "UNAUTHORIZED_EHR_ACCESS", "Blocked access", { region: userRegion, ipAddress: req.ip });
-        return res.status(403).json({ error: "Access Denied" });
-    }
+    // The view link names its patient in the file key; getViewUrl applies the shared rule to that patient.
+    if (action === "get_view_url") return getViewUrl(req, res);
+    if (!patientId) return res.status(400).json({ error: "patientId is required" });
+    // Patient-scoped: the patient, or an approved clinician with a care link (T8-45). Before, any account with a
+    // doctors-table row (approved or not, any patient) passed.
+    if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
 
     try {
         switch (action) {
@@ -152,7 +133,11 @@ export const handleEhrAction = async (req: Request, res: Response) => {
 }
 
             case "add_clinical_note":{
-                const { note, title, fileName, icd10Code, icd10Display } = req.body;
+                // A clinical impression is a clinician's statement: patients may upload files, not author notes.
+                if (authUser.isDoctor !== true) return res.status(403).json({ error: "Only clinicians can add clinical notes" });
+                const { note, fileName, icd10Code, icd10Display } = req.body;
+                // The hub sends the note title as fileName.
+                const title = req.body.title || fileName;
                 const noteId = uuidv4();
 
                 const fhirImpression: any = {
@@ -207,16 +192,29 @@ export const handleEhrAction = async (req: Request, res: Response) => {
 }
 
             case "save_record_metadata":{
-                const { fileName: fName, fileType, s3Key, description } = req.body;
+                const { fileName: fName, s3Key, description } = req.body;
+                // Browsers send no type for unknown extensions; US Core needs one, so the upload is recorded as binary.
+                const fileType = req.body.fileType || "application/octet-stream";
+                // A record may only point at this patient's own upload folder.
+                if (typeof s3Key !== 'string' || !s3Key.startsWith(`${patientId}/`)) {
+                    return res.status(400).json({ error: "File key does not belong to this patient" });
+                }
                 const recordId = uuidv4();
                 
                 // 🟢 FHIR R4: DocumentReference
+                // US Core requires type and category: without them every upload failed validation (422), so no uploaded
+                // file was ever recorded (found 2026-12-05 by the real-route test). Patient uploads are patient notes.
+                const byClinician = authUser.isDoctor === true;
                 const fhirDocument = {
                     resourceType: "DocumentReference",
                     id: recordId,
                     status: "current",
+                    type: { coding: [byClinician
+                        ? { system: "http://loinc.org", code: "34109-9", display: "Note" }
+                        : { system: "http://loinc.org", code: "51855-5", display: "Patient Note" }] },
+                    category: [{ coding: [{ system: "http://hl7.org/fhir/us/core/CodeSystem/us-core-documentreference-category", code: "clinical-note", display: "Clinical Note" }] }],
                     subject: { reference: `Patient/${patientId}` },
-                    author: [{ reference: `Practitioner/${authUser.sub}` }],
+                    author: [{ reference: byClinician ? `Practitioner/${authUser.sub}` : `Patient/${patientId}` }],
                     description: description || fName,
                     content: [{
                         attachment: { contentType: fileType, url: s3Key, title: fName }
@@ -255,18 +253,34 @@ export const handleEhrAction = async (req: Request, res: Response) => {
                 const { recordIdToDelete } = req.body;
                 if (!recordIdToDelete) return res.status(400).json({ error: "Missing recordId" });
                 
-                if (!isOwner && !isDoctor) return res.status(403).json({ error: "Unauthorized" });
 
-                await regionalDb.send(new UpdateCommand({
-                    TableName: TABLE_EHR,
-                    Key: { patientId, recordId: recordIdToDelete },
-                    UpdateExpression: "SET isDeleted = :true, deletedAt = :now, deletedBy = :who",
-                    ExpressionAttributeValues: {
-                        ":true": true,
-                        ":now": new Date().toISOString(),
-                        ":who": authUser.sub
-                    }
-                }));
+                // The record must exist (no phantom rows) and not be removed already (the first remover stays recorded).
+                // Locked clinical records cannot be removed by anyone: a correction is a new note, not a hidden one.
+                // A patient may remove only a file they uploaded themselves (T8-45 reviews 3 and 4). Uploads saved
+                // before uploadedBy existed cannot be removed by the patient (decision recorded in the T8-45 notes).
+                const isClinician = authUser.isDoctor === true;
+                const open = "attribute_exists(recordId) AND (attribute_not_exists(isDeleted) OR isDeleted <> :true) AND (attribute_not_exists(isLocked) OR isLocked <> :true)";
+                try {
+                    await regionalDb.send(new UpdateCommand({
+                        TableName: TABLE_EHR,
+                        Key: { patientId, recordId: recordIdToDelete },
+                        UpdateExpression: "SET isDeleted = :true, deletedAt = :now, deletedBy = :who",
+                        ConditionExpression: isClinician ? open : `${open} AND uploadedBy = :who`,
+                        ExpressionAttributeValues: {
+                            ":true": true,
+                            ":now": new Date().toISOString(),
+                            ":who": authUser.sub
+                        }
+                    }));
+                } catch (error: any) {
+                    if (error?.name !== "ConditionalCheckFailedException") throw error;
+                    const current = (await regionalDb.send(new GetCommand({
+                        TableName: TABLE_EHR, Key: { patientId, recordId: recordIdToDelete }, ConsistentRead: true,
+                    }))).Item;
+                    if (!current || current.isDeleted === true) return res.status(404).json({ error: "Record not found" });
+                    if (current.isLocked === true) return res.status(403).json({ error: "Locked clinical records cannot be removed" });
+                    return res.status(403).json({ error: "You can remove only files you uploaded" });
+                }
 
                 await writeAuditLog(authUser.sub, patientId, "DELETE_RECORD", `Soft deleted record ${recordIdToDelete}`, { region: userRegion, ipAddress: req.ip });
                 return res.json({ success: true, message: "Record removed from view." });
@@ -275,13 +289,12 @@ export const handleEhrAction = async (req: Request, res: Response) => {
             case "request_upload":
                 return getUploadUrl(req, res);
 
-            case "get_view_url":
-                return getViewUrl(req, res);
 
             default:
                 return res.status(400).json({ error: "Invalid Action" });
         }
     } catch (err: any) {
-        res.status(500).json({ error: err.message });
+        safeError("EHR action failed", err);
+        res.status(500).json({ error: "The health record action failed" });
     }
 };

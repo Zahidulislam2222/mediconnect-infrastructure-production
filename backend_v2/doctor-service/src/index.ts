@@ -11,7 +11,8 @@ import { GetParametersCommand } from "@aws-sdk/client-ssm";
 import { safeLog, safeError } from '../../shared/logger';
 import { getRegionalSSMClient } from '../../shared/aws-config';
 
-import { setting, getCryptoStartupSettings } from '../../shared/settings';
+import { setting } from '../../shared/settings';
+import { assertDoctorStartupSettings } from './startup-settings';
 import { assertDataKeysReadable } from '../../shared/kms-crypto';
 import { assertSigningKeysReadable } from '../../shared/prescription-signing';
 
@@ -159,7 +160,7 @@ const startServer = async () => {
         });
 
         // 5. Start listening once encryption and signing settings are present
-        getCryptoStartupSettings({ signing: true });
+        assertDoctorStartupSettings();
         await Promise.all([assertDataKeysReadable(), assertSigningKeysReadable()]); // reads the keys, not only their names
         app.listen(Number(PORT), '0.0.0.0', () => {
             isAppReady = true;

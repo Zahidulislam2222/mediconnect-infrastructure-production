@@ -6,8 +6,9 @@ import { getRegionalClient } from '../../../../shared/aws-config';
 import { writeAuditLog } from '../../../../shared/audit';
 import { decryptPHI, isPhiCiphertext } from '../../../../shared/kms-crypto';
 import { safeError } from '../../../../shared/logger';
+import { setting } from '../../../../shared/settings';
 
-const TABLE_GRAPH = "mediconnect-graph-data";
+const TABLE_GRAPH = setting("TABLE_GRAPH");
 
 // 🟢 COMPILER FIX: Safely extract region string
 const extractRegion = (req: Request): string => requestJurisdiction(req);

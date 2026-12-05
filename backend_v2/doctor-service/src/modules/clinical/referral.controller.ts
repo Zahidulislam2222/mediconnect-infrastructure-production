@@ -12,9 +12,32 @@ import { getRegionalClient } from '../../../../shared/aws-config';
 import { writeAuditLog } from '../../../../shared/audit';
 import { validateUSCore } from '../../../../shared/us-core-profiles';
 import { setting } from '../../../../shared/settings';
+import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
+import { isPatientRecordOpen } from '../../../../shared/patient-access';
+import { safeError } from '../../../../shared/logger';
+import { decryptPHI } from '../../../../shared/kms-crypto';
 
 const TABLE_REFERRALS = setting("TABLE_REFERRALS");
 const TABLE_DOCTORS = setting("DYNAMO_TABLE_DOCTORS");
+
+/** "Dr. <name>" from the doctors table (key doctorId; the name is stored encrypted), or '' when unknown.
+ * The lookups used the key { cognitoSub } and firstName/lastName, which the live table does not have, so every
+ * referral creation failed with a key validation error (T8-45, 2026-12-05). */
+async function doctorDisplayName(db: ReturnType<typeof getRegionalClient>, doctorId: string, region: string): Promise<string> {
+    const { Item: doctor } = await db.send(new GetCommand({ TableName: TABLE_DOCTORS, Key: { doctorId } }));
+    if (!doctor?.name) return '';
+    const { name } = await decryptPHI({ name: doctor.name }, region);
+    return name ? `Dr. ${String(name).replace(/^Dr\.?\s+/i, '')}` : '';
+}
+
+/** True only for a doctor whose registration is currently APPROVED (strongly consistent read). */
+async function isApprovedDoctor(db: ReturnType<typeof getRegionalClient>, doctorId: unknown): Promise<boolean> {
+    if (typeof doctorId !== 'string' || !doctorId) return false;
+    const { Item } = await db.send(new GetCommand({
+        TableName: TABLE_DOCTORS, Key: { doctorId }, ProjectionExpression: 'verificationStatus', ConsistentRead: true,
+    }));
+    return Item?.verificationStatus === 'APPROVED';
+}
 
 const extractRegion = (req: Request): string => requestJurisdiction(req);
 
@@ -95,6 +118,7 @@ export const createReferral = async (req: Request, res: Response) => {
         if (!patientId || !specialtyCode) {
             return res.status(400).json({ error: 'patientId and specialtyCode are required' });
         }
+        if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
 
         const specialty = REFERRAL_SPECIALTIES.find(s => s.code === specialtyCode);
         if (!specialty) {
@@ -104,22 +128,15 @@ export const createReferral = async (req: Request, res: Response) => {
             });
         }
 
-        // Look up target doctor name if provided
-        let targetDoctorName = '';
-        if (targetDoctorId) {
-            const { Item: doctor } = await db.send(new GetCommand({
-                TableName: TABLE_DOCTORS,
-                Key: { cognitoSub: targetDoctorId },
-            }));
-            targetDoctorName = doctor ? `Dr. ${doctor.firstName} ${doctor.lastName}` : '';
+        if (targetDoctorId && !await isApprovedDoctor(db, targetDoctorId)) {
+            return res.status(400).json({ error: 'The receiving doctor is not an approved doctor' });
         }
 
+        // Look up target doctor name if provided
+        const targetDoctorName = targetDoctorId ? await doctorDisplayName(db, targetDoctorId, region) : '';
+
         // Look up requesting doctor name
-        const { Item: requestingDoc } = await db.send(new GetCommand({
-            TableName: TABLE_DOCTORS,
-            Key: { cognitoSub: user.id },
-        }));
-        const requestingDoctorName = requestingDoc ? `Dr. ${requestingDoc.firstName} ${requestingDoc.lastName}` : '';
+        const requestingDoctorName = await doctorDisplayName(db, user.id, region);
 
         const referralId = uuidv4();
         const now = new Date().toISOString();
@@ -161,7 +178,8 @@ export const createReferral = async (req: Request, res: Response) => {
         res.status(201).json(fhirServiceRequest);
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to create referral', details: error.message });
+        safeError('Failed to create referral', error);
+        res.status(500).json({ error: 'Failed to create referral' });
     }
 };
 
@@ -171,6 +189,7 @@ export const getPatientReferrals = async (req: Request, res: Response) => {
     try {
         const { patientId } = req.params;
         const { status } = req.query;
+        if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
         const region = extractRegion(req);
         const db = getRegionalClient(region);
 
@@ -194,7 +213,8 @@ export const getPatientReferrals = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to get referrals', details: error.message });
+        safeError('Failed to get referrals', error);
+        res.status(500).json({ error: 'Failed to get referrals' });
     }
 };
 
@@ -205,21 +225,34 @@ export const getIncomingReferrals = async (req: Request, res: Response) => {
         const user = (req as any).user;
         const region = extractRegion(req);
         const db = getRegionalClient(region);
+        // Referrals carry patient identifiers and clinical notes: only a currently approved doctor sees theirs.
+        if (!user?.isDoctor || !await isApprovedDoctor(db, user.id)) {
+            return res.status(403).json({ error: 'Only approved doctors can view incoming referrals' });
+        }
 
-        const { Items } = await db.send(new ScanCommand({
-            TableName: TABLE_REFERRALS,
-            FilterExpression: 'targetDoctorId = :did',
-            ExpressionAttributeValues: { ':did': user.id },
-        }));
+        // Every page: a single Scan page holds at most 1 MB, so later referrals were silently missing.
+        const Items: any[] = [];
+        let ExclusiveStartKey: Record<string, any> | undefined;
+        do {
+            const page = await db.send(new ScanCommand({
+                TableName: TABLE_REFERRALS,
+                FilterExpression: 'targetDoctorId = :did',
+                ExpressionAttributeValues: { ':did': user.id },
+                ExclusiveStartKey,
+            }));
+            Items.push(...(page.Items || []));
+            ExclusiveStartKey = page.LastEvaluatedKey;
+        } while (ExclusiveStartKey);
 
-        const referrals = (Items || [])
+        const referrals = Items
             .sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
             .map((r: any) => toFHIRServiceRequest(r));
 
         res.json({ resourceType: 'Bundle', type: 'searchset', total: referrals.length, entry: referrals });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to get incoming referrals', details: error.message });
+        safeError('Failed to get incoming referrals', error);
+        res.status(500).json({ error: 'Failed to get incoming referrals' });
     }
 };
 
@@ -238,6 +271,25 @@ export const updateReferral = async (req: Request, res: Response) => {
         }));
 
         if (!existing) return res.status(404).json({ error: 'Referral not found' });
+        if (!user?.isDoctor) return res.status(403).json({ error: 'Only doctors can update referrals' });
+        // The referring and the receiving doctor may act on the referral while approved; the receiving doctor has no
+        // care link until the patient books, so any other doctor needs one (T8-45 review finding 4).
+        const isParty = [existing.requestingDoctorId, existing.targetDoctorId].includes(user.id) && await isApprovedDoctor(db, user.id);
+        if (!isParty && !await requirePatientClinicalAccess(req as any, res, existing.patientId)) return;
+        if (isParty) {
+            // The party shortcut replaces only the care link: the patient must still be verified and not being erased.
+            if (!await isPatientRecordOpen(db, existing.patientId)) {
+                return res.status(403).json({ error: 'Patient access is not authorized' });
+            }
+            try {
+                await writeAuditLog(user.id, existing.patientId, 'CLINICAL_ACCESS_AUTHORIZED', 'Referral party access authorized',
+                    { region, referralId, requirePersistence: true });
+            } catch (auditError) {
+                // Same answer as the shared access rule when the audit store is unavailable (T8-45 review 3, finding 12).
+                safeError('Referral party access audit failed', auditError);
+                return res.status(503).json({ error: 'Access verification is temporarily unavailable' });
+            }
+        }
 
         const { status, clinicalNotes, targetDoctorId } = req.body;
         const now = new Date().toISOString();
@@ -267,16 +319,20 @@ export const updateReferral = async (req: Request, res: Response) => {
         }
 
         if (targetDoctorId) {
+            // Only the referring doctor may send the referral elsewhere (no chain of forwarding by each new recipient).
+            if (existing.requestingDoctorId !== user.id) {
+                return res.status(403).json({ error: 'Only the referring doctor can change the receiving doctor' });
+            }
+            if (!await isApprovedDoctor(db, targetDoctorId)) {
+                return res.status(400).json({ error: 'The receiving doctor is not an approved doctor' });
+            }
             updates.push('targetDoctorId = :td');
             values[':td'] = targetDoctorId;
 
-            const { Item: doc } = await db.send(new GetCommand({
-                TableName: TABLE_DOCTORS,
-                Key: { cognitoSub: targetDoctorId },
-            }));
-            if (doc) {
+            const targetDoctorName = await doctorDisplayName(db, targetDoctorId, region);
+            if (targetDoctorName) {
                 updates.push('targetDoctorName = :tdn');
-                values[':tdn'] = `Dr. ${doc.firstName} ${doc.lastName}`;
+                values[':tdn'] = targetDoctorName;
             }
         }
 
@@ -294,7 +350,8 @@ export const updateReferral = async (req: Request, res: Response) => {
         res.json(toFHIRServiceRequest(updated));
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to update referral', details: error.message });
+        safeError('Failed to update referral', error);
+        res.status(500).json({ error: 'Failed to update referral' });
     }
 };
 
