@@ -790,3 +790,97 @@ test('doctor profile: others see only the public card of an approved doctor; the
     assert.doesNotMatch(JSON.stringify(failed.body), secrets, `${caller}: no profile data with the 503`);
   }
 });
+
+test('erased doctor: no write lands on the erased row; a missing doctor gets no phantom row (T8-62)', async () => {
+  const doctors = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS);
+  const doctor = doctors.find(row => row.doctorId === DOCTOR);
+  // What deleteDoctor leaves behind: status DELETED, contact data anonymized, identity flag still set.
+  Object.assign(doctor, { verificationStatus: 'DELETED', isIdentityVerified: true, email: 'ANONYMIZED_GDPR', phone: null,
+    address: null, gender: null, avatar: null, closureStatus: 'APPROVED_FOR_DELETION', resource: { resourceType: 'Practitioner', id: DOCTOR } });
+  const erased = structuredClone(doctor);
+  const writes = [];
+  beforeUpdate = input => { if (input.TableName === LIVE.DYNAMO_TABLE_DOCTORS) writes.push(input.Key.doctorId); };
+  const audits = [];
+  services[0].audit.writeAuditLog.mock.mockImplementation(async (...args) => { audits.push(args); });
+  const google = doctorRequire('googleapis').google;
+  mock.method(google.auth.OAuth2.prototype, 'getToken', async () => ({ tokens: { refresh_token: 'test-refresh-token' } }));
+  mock.method(services[0].crypto, 'encryptToken', async () => 'phi:aes1:test:NEWTOKEN');
+  const jwt = doctorRequire('jsonwebtoken');
+  const server = app([
+    ['put', '/doctors/:id', doctorController.updateDoctor],
+    ['put', '/doctors/:id/schedule', doctorController.updateSchedule],
+    ['post', '/doctors/:id/verify-identity', doctorController.verifyDoctorIdentity],
+    ['post', '/doctors/:id/verify-diploma', doctorController.verifyDiploma],
+    ['post', '/doctors/:id/request-closure', doctorController.requestDoctorClosure],
+    ['post', '/doctors/:id/officer-approve', doctorController.approveDoctorByOfficer],
+    ['get', '/doctors/auth/google/callback', doctorController.googleCallback],
+  ]);
+
+  const refused = [
+    ['PUT', `/doctors/${DOCTOR}`, { bio: 'back', phone: '+15550199' }, 404],
+    ['PUT', `/doctors/${DOCTOR}/schedule`, { schedule: { Monday: '09:00-17:00' } }, 404],
+    ['POST', `/doctors/${DOCTOR}/verify-identity`, { selfieImage: '/9j/selfie', gender: 'female' }, 401],
+    ['POST', `/doctors/${DOCTOR}/verify-diploma`, { s3Key: 'doctor/x/diploma.pdf', bucketName: 'test-bucket' }, 401],
+    ['POST', `/doctors/${DOCTOR}/request-closure`, {}, 404],
+  ];
+  for (const [method, path, body, status] of refused) {
+    const answer = await call(server, method, path, DOCTOR, body);
+    assert.equal(answer.status, status, `${method} ${path}: refused for an erased doctor (${JSON.stringify(answer.body)})`);
+  }
+  const approval = await call(server, 'POST', `/doctors/${DOCTOR}/officer-approve`, STRANGER, {});
+  assert.equal(approval.status, 404, 'an erased doctor cannot be approved back into the booking list');
+  const state = jwt.sign({ doctorId: DOCTOR }, process.env.GOOGLE_CLIENT_SECRET);
+  const listener = server.listen(0, '127.0.0.1'); await once(listener, 'listening');
+  let callback;
+  try {
+    callback = await fetch(`http://127.0.0.1:${listener.address().port}/doctors/auth/google/callback?code=test-code&state=${encodeURIComponent(state)}`,
+      { redirect: 'manual' });
+  } finally { listener.close(); }
+  assert.equal(callback.status, 302, 'the calendar callback redirects');
+  assert.match(callback.headers.get('location') ?? '', /calendar=unavailable/, 'and says the calendar is unavailable');
+
+  assert.deepEqual(doctor, erased, 'the erased row is unchanged by every refused write');
+  assert.equal(outbound.filter(name => /PutObject|Rekognition|Textract|Analyze|Publish/.test(name)).length, 0, 'no upload, recognition or alert happened');
+  for (const action of ['UPDATE_DOCTOR', 'UPDATE_SCHEDULE', 'IDENTITY_VERIFIED', 'VERIFY_DIPLOMA', 'REQUEST_CLOSURE', 'OFFICER_APPROVAL', 'GOOGLE_CALENDAR_CONNECTED']) {
+    assert.equal(audits.some(([, , audited]) => audited === action), false, `${action} is not audited as done`);
+  }
+
+  // A doctor with no row: no write creates one.
+  const ghost = 'test-ghost-doctor';
+  assert.equal((await call(server, 'PUT', `/doctors/${ghost}`, ghost, { bio: 'x' })).status, 404);
+  assert.equal((await call(server, 'PUT', `/doctors/${ghost}/schedule`, ghost, { schedule: { Monday: '09:00-17:00' } })).status, 404);
+  assert.equal(doctors.some(row => row.doctorId === ghost), false, 'no phantom doctor row');
+
+  // A doctor who is not erased still saves (the condition is not a blanket refusal).
+  Object.assign(doctor, { verificationStatus: 'APPROVED', email: 'doctor@example.test' });
+  const saved = await call(server, 'PUT', `/doctors/${DOCTOR}`, DOCTOR, { bio: 'Still here' });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.equal(doctor.bio, 'Still here');
+  assert.ok(writes.length > 0);
+});
+
+test('erased during identity or diploma checks: the late write is refused, nothing lands on the row (T8-62 race)', async () => {
+  const doctor = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(row => row.doctorId === DOCTOR);
+  Object.assign(doctor, { verificationStatus: 'APPROVED', isIdentityVerified: true });
+  // The doctor is erased between the handler's own row read and its write (erasure runs in another request).
+  beforeUpdate = input => {
+    if (input.TableName === LIVE.DYNAMO_TABLE_DOCTORS && /isIdentityVerified = :v|isDiplomaAutoVerified = :v/.test(input.UpdateExpression)) {
+      Object.assign(doctor, { verificationStatus: 'DELETED', email: 'ANONYMIZED_GDPR' });
+    }
+  };
+  mock.method(services[0].aws, 'getRegionalRekognitionClient', () => ({ send: async () => ({ FaceMatches: [{ Similarity: 99 }] }) }));
+  const { TextractClient } = doctorRequire('@aws-sdk/client-textract');
+  mock.method(TextractClient.prototype, 'send', async () => ({ Blocks: [{ BlockType: 'LINE', Text: 'Mehz Doctor of Medicine' }] }));
+  const server = app([['post', '/doctors/:id/verify-identity', doctorController.verifyDoctorIdentity],
+    ['post', '/doctors/:id/verify-diploma', doctorController.verifyDiploma]]);
+
+  const identity = await call(server, 'POST', `/doctors/${DOCTOR}/verify-identity`, DOCTOR, { selfieImage: '/9j/selfie', gender: 'female' });
+  assert.equal(identity.status, 404, `identity: the late write is refused (${JSON.stringify(identity.body)})`);
+  assert.equal(doctor.avatar === 'doctor/test-doctor/selfie_verified.jpg' || doctor.gender === 'female', false, 'no selfie key or gender written');
+
+  Object.assign(doctor, { verificationStatus: 'APPROVED' });
+  const diploma = await call(server, 'POST', `/doctors/${DOCTOR}/verify-diploma`, DOCTOR, { s3Key: 'doctor/test-doctor/diploma.pdf', bucketName: 'test-bucket', expectedName: 'Mehz' });
+  assert.equal(diploma.status, 404, `diploma: the late write is refused (${JSON.stringify(diploma.body)})`);
+  assert.equal(doctor.verificationStatus, 'DELETED', 'the status stays DELETED');
+  assert.equal(doctor.diplomaUrl === undefined && doctor.aiExtractedText === undefined, true, 'no diploma data written');
+});

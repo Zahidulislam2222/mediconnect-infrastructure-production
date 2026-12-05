@@ -8,12 +8,16 @@ All endpoints require admin Cognito group membership.
 import logging
 from typing import Dict, Any, Optional
 from datetime import datetime, timezone
+from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from middleware.auth import require_admin
 from utils.dynamo import get_table, TABLE_PATIENTS, TABLE_DOCTORS, TABLE_APPOINTMENTS
 from utils.audit import write_audit_log
+
+# verificationStatus of a suspended doctor (protocol constant of the doctors table, set by suspend and closure requests).
+SUSPENDED_DOCTOR_STATUS = "SUSPENDED"
 
 logger = logging.getLogger("admin-users")
 router = APIRouter()
@@ -253,22 +257,37 @@ async def reactivate_doctor(
     region: str = Query("us-east-1"),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
-    """Reactivate a suspended doctor account."""
+    """Reactivate a suspended doctor account.
+
+    Only a SUSPENDED doctor can be reactivated (T8-62): an erased (DELETED) doctor must never be set back to APPROVED,
+    which would put the anonymized row back into the patient booking list. The check is repeated as a condition on the
+    write, so an erasure that lands between the read and the write is not undone.
+    """
     table = get_table(TABLE_DOCTORS, region)
 
     response = table.get_item(Key={"doctorId": doctor_id})
     if "Item" not in response:
         raise HTTPException(status_code=404, detail="Doctor not found")
 
-    table.update_item(
-        Key={"doctorId": doctor_id},
-        UpdateExpression="SET verificationStatus = :s, reactivatedAt = :now, reactivatedBy = :admin REMOVE suspendedAt, suspendedBy, suspendReason",
-        ExpressionAttributeValues={
-            ":s": "APPROVED",
-            ":now": datetime.now(timezone.utc).isoformat(),
-            ":admin": admin["id"],
-        },
-    )
+    if response["Item"].get("verificationStatus") != SUSPENDED_DOCTOR_STATUS:
+        raise HTTPException(status_code=400, detail="Doctor is not suspended")
+
+    try:
+        table.update_item(
+            Key={"doctorId": doctor_id},
+            UpdateExpression="SET verificationStatus = :s, reactivatedAt = :now, reactivatedBy = :admin REMOVE suspendedAt, suspendedBy, suspendReason",
+            ConditionExpression="verificationStatus = :suspended",
+            ExpressionAttributeValues={
+                ":s": "APPROVED",
+                ":suspended": SUSPENDED_DOCTOR_STATUS,
+                ":now": datetime.now(timezone.utc).isoformat(),
+                ":admin": admin["id"],
+            },
+        )
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            raise HTTPException(status_code=409, detail="Doctor is no longer suspended") from error
+        raise
 
     await write_audit_log(
         admin["id"], doctor_id, "ADMIN_REACTIVATE_DOCTOR",

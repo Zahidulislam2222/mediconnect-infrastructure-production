@@ -205,7 +205,7 @@ export const verifyDoctorIdentity = catchAsync(async (req: Request, res: Respons
         Key: { doctorId: userId }
     }));
 
-    if (!userCheck.Item) {
+    if (!userCheck.Item || userCheck.Item.verificationStatus === ERASED_STATUS) {
         return res.status(401).json({ error: "Security Alert: Doctor account no longer exists." });
     }
 
@@ -243,18 +243,19 @@ const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : 
         Body: Buffer.from(selfieImage, 'base64'), ContentType: 'image/jpeg'
     }));
 
-    await docClient.send(new UpdateCommand({
-        TableName: CONFIG.DYNAMO_TABLE,
-        Key: { doctorId: userId },
-        UpdateExpression: "set avatar = :a, isIdentityVerified = :v, identityStatus = :s, #g = :g, #res.#gen = :g",
-    ExpressionAttributeNames: {
-        "#g": "gender",
-        "#res": "resource",
-        "#gen": "gender"
-    },
-    ExpressionAttributeValues: {
-        ':a': selfieKey, ':v': true, ':s': "VERIFIED", ':g': gender }
-    }));
+    try {
+        await docClient.send(new UpdateCommand({
+            TableName: CONFIG.DYNAMO_TABLE,
+            Key: { doctorId: userId },
+            UpdateExpression: "set avatar = :a, isIdentityVerified = :v, identityStatus = :s, #g = :g, #res.#gen = :g",
+            ConditionExpression: NOT_ERASED_CONDITION,
+            ExpressionAttributeNames: { "#g": "gender", "#res": "resource", "#gen": "gender" },
+            ExpressionAttributeValues: { ':a': selfieKey, ':v': true, ':s': "VERIFIED", ':g': gender, ':erasedStatus': ERASED_STATUS }
+        }));
+    } catch (error: any) {
+        if (isErasedOrMissing(error)) return res.status(404).json({ error: 'Doctor not found' });
+        throw error;
+    }
 
     await writeAuditLog(userId, userId, "IDENTITY_VERIFIED", "Doctor AI facial biometric match successful", {
         region, ipAddress: req.ip
@@ -276,6 +277,15 @@ async function publicDoctorCard(doc: any, name: string, region: string) {
         schedule: doc.schedule,
     };
 }
+
+/** verificationStatus of an erased doctor (set by deleteDoctor; protocol constant of the doctors table). */
+const ERASED_STATUS = 'DELETED';
+/**
+ * Condition for every doctor write except the erasure itself (T8-62): the row exists (no upsert of a phantom row) and
+ * is not erased, so a token issued before erasure cannot write data back. Rows without a status are not erased.
+ */
+const NOT_ERASED_CONDITION = 'attribute_exists(doctorId) AND (attribute_not_exists(verificationStatus) OR verificationStatus <> :erasedStatus)';
+const isErasedOrMissing = (error: any) => error?.name === 'ConditionalCheckFailedException';
 
 /** Stored for the service itself, never returned, not even to the doctor (T8-53). */
 const INTERNAL_DOCTOR_FIELDS = ['googleRefreshToken', 'erasureStartedAt', 'erasureIncompleteSteps'] as const;
@@ -480,8 +490,9 @@ export const updateDoctor = catchAsync(async (req: Request, res: Response) => {
             TableName: CONFIG.DYNAMO_TABLE,
             Key: { doctorId: id },
             UpdateExpression: "SET " + parts.join(", "),
+            ConditionExpression: NOT_ERASED_CONDITION,
             ExpressionAttributeNames: names,
-            ExpressionAttributeValues: values,
+            ExpressionAttributeValues: { ...values, ":erasedStatus": ERASED_STATUS },
             ReturnValues: "ALL_NEW"
         }));
 
@@ -505,6 +516,7 @@ export const updateDoctor = catchAsync(async (req: Request, res: Response) => {
             profile: withoutInternalFields(response.Attributes)
         });
     } catch (dbError: any) {
+        if (isErasedOrMissing(dbError)) return res.status(404).json({ error: 'Doctor not found' });
         safeError("DynamoDB Update Error:", dbError.message);
         res.status(500).json({ error: "Database update failed" });
     }
@@ -585,8 +597,9 @@ export const updateSchedule = catchAsync(async (req: Request, res: Response) => 
             TableName: CONFIG.DYNAMO_TABLE,
             Key: { doctorId: id },
             UpdateExpression: "SET #sch = :s, #tz = :t",
+            ConditionExpression: NOT_ERASED_CONDITION,
             ExpressionAttributeNames: { "#sch": "schedule", "#tz": "timezone" },
-            ExpressionAttributeValues: { ":s": schedule, ":t": timezone || 'UTC' },
+            ExpressionAttributeValues: { ":s": schedule, ":t": timezone || 'UTC', ":erasedStatus": ERASED_STATUS },
             ReturnValues: "UPDATED_NEW"
         }));
 
@@ -594,6 +607,7 @@ export const updateSchedule = catchAsync(async (req: Request, res: Response) => 
 
         res.status(200).json({ message: 'Schedule updated successfully', schedule });
     } catch (dbError: any) {
+        if (isErasedOrMissing(dbError)) return res.status(404).json({ error: 'Doctor not found' });
         safeError("Schedule Update Error:", dbError.message);
         res.status(500).json({ error: "Schedule update failed" });
     }
@@ -623,7 +637,7 @@ export const verifyDiploma = catchAsync(async (req: Request, res: Response) => {
         Key: { doctorId: id }
     }));
 
-    if (!userCheck.Item) {
+    if (!userCheck.Item || userCheck.Item.verificationStatus === ERASED_STATUS) {
          return res.status(401).json({ error: "Security Alert: Doctor account no longer exists." });
     }
     if (!s3Key || !bucketName) return res.status(400).json({ error: "Missing file data" });
@@ -652,18 +666,25 @@ export const verifyDiploma = catchAsync(async (req: Request, res: Response) => {
         const isLegit = nameMatched && hasMedicalContext;
         const status = isLegit ? "PENDING_OFFICER_APPROVAL" : "REJECTED_AUTO";
 
-        await docClient.send(new UpdateCommand({
-            TableName: CONFIG.DYNAMO_TABLE,
-            Key: { doctorId: id },
-            UpdateExpression: "SET isDiplomaAutoVerified = :v, isOfficerApproved = :o, verificationStatus = :s, diplomaUrl = :u, aiExtractedText = :txt",
-            ExpressionAttributeValues: {
-                ":v": isLegit,
-                ":o": false,
-                ":s": status,
-                ":u": `s3://${bucketName}/${s3Key}`,
-                ":txt": fullOcrText.substring(0, 500)
-            }
-        }));
+        try {
+            await docClient.send(new UpdateCommand({
+                TableName: CONFIG.DYNAMO_TABLE,
+                Key: { doctorId: id },
+                UpdateExpression: "SET isDiplomaAutoVerified = :v, isOfficerApproved = :o, verificationStatus = :s, diplomaUrl = :u, aiExtractedText = :txt",
+                ConditionExpression: NOT_ERASED_CONDITION,
+                ExpressionAttributeValues: {
+                    ":v": isLegit,
+                    ":o": false,
+                    ":s": status,
+                    ":u": `s3://${bucketName}/${s3Key}`,
+                    ":txt": fullOcrText.substring(0, 500),
+                    ":erasedStatus": ERASED_STATUS
+                }
+            }));
+        } catch (error: any) {
+            if (isErasedOrMissing(error)) return res.status(404).json({ error: 'Doctor not found' });
+            throw error;
+        }
 
         await writeAuditLog(authUser.sub, id, "VERIFY_DIPLOMA", "Doctor diploma verification submitted", { region: extractRegion(req), ipAddress: req.ip });
 
@@ -767,11 +788,19 @@ export const googleCallback = catchAsync(async (req: Request, res: Response) => 
         // ─────────────────────────────────────────────────────────────────────
         const region = extractRegion(req) as string;
         const encryptedToken = await encryptToken(tokens.refresh_token, region);
-        await docClient.send(new UpdateCommand({
-            TableName: CONFIG.DYNAMO_TABLE,
-            Key: { doctorId: targetDoctorId },
-            UpdateExpression: "SET googleRefreshToken = :token", ExpressionAttributeValues: { ":token": encryptedToken }
-        }));
+        try {
+            await docClient.send(new UpdateCommand({
+                TableName: CONFIG.DYNAMO_TABLE,
+                Key: { doctorId: targetDoctorId },
+                UpdateExpression: "SET googleRefreshToken = :token",
+                ConditionExpression: NOT_ERASED_CONDITION,
+                ExpressionAttributeValues: { ":token": encryptedToken, ":erasedStatus": ERASED_STATUS }
+            }));
+        } catch (error: any) {
+            if (!isErasedOrMissing(error)) throw error;
+            const closedOrigins = process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : ['http://localhost:8080'];
+            return res.redirect(`${closedOrigins[0].trim()}/settings?calendar=unavailable`);
+        }
 
         await writeAuditLog(targetDoctorId, targetDoctorId, "GOOGLE_CALENDAR_CONNECTED", "Google Calendar OAuth2 token stored", { region: extractRegion(req), ipAddress: req.ip });
     }
@@ -816,12 +845,14 @@ export const requestDoctorClosure = catchAsync(async (req: Request, res: Respons
         return res.status(403).json({ error: "You can only request closure for your own account." });
     }
 
-    await docClient.send(new UpdateCommand({
+    const closureWrite = await docClient.send(new UpdateCommand({
         TableName: CONFIG.DYNAMO_TABLE,
         Key: { doctorId: id },
         UpdateExpression: "SET closureStatus = :p, verificationStatus = :s",
-        ExpressionAttributeValues: { ":p": "PENDING_CLOSURE", ":s": "SUSPENDED" }
-    }));
+        ConditionExpression: NOT_ERASED_CONDITION,
+        ExpressionAttributeValues: { ":p": "PENDING_CLOSURE", ":s": "SUSPENDED", ":erasedStatus": ERASED_STATUS }
+    })).catch((error: any) => { if (isErasedOrMissing(error)) return 'erased'; throw error; });
+    if (closureWrite === 'erased') return res.status(404).json({ error: 'Doctor not found' });
 
     await writeAuditLog(authUser.sub, authUser.sub, "REQUEST_CLOSURE", "Doctor requested account closure", { region: extractRegion(req), ipAddress: req.ip });
 
@@ -1455,16 +1486,19 @@ export const approveDoctorByOfficer = catchAsync(async (req: Request, res: Respo
         return res.status(403).json({ error: "Conflict of Interest: Doctors cannot approve their own credentials." });
     }
 
-    await docClient.send(new UpdateCommand({
+    const approvalWrite = await docClient.send(new UpdateCommand({
         TableName: CONFIG.DYNAMO_TABLE,
         Key: { doctorId: id },
         UpdateExpression: "SET isOfficerApproved = :t, verificationStatus = :s, #res.active = :t",
+        ConditionExpression: NOT_ERASED_CONDITION,
         ExpressionAttributeNames: { "#res": "resource" },
         ExpressionAttributeValues: {
             ":t": true,
-            ":s": "APPROVED"
+            ":s": "APPROVED",
+            ":erasedStatus": ERASED_STATUS
         }
-    }));
+    })).catch((error: any) => { if (isErasedOrMissing(error)) return 'erased'; throw error; });
+    if (approvalWrite === 'erased') return res.status(404).json({ error: 'Doctor not found' });
 
     await writeAuditLog(authUser.sub, id, "OFFICER_APPROVAL", "Human Medical Officer manually verified AI data and diploma", {
         region,

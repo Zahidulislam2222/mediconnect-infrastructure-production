@@ -158,3 +158,54 @@ def test_suspend_doctor_success(mock_get_table, mock_audit, client, mock_require
     data = response.json()
     assert data["doctorId"] == "d1"
     assert "suspended" in data["message"].lower()
+
+
+# ---------------------------------------------------------------------------
+# T8-62: only a suspended doctor can be reactivated (never an erased one)
+# ---------------------------------------------------------------------------
+
+@patch("routers.users.write_audit_log", new_callable=AsyncMock)
+@patch("routers.users.get_table")
+def test_reactivate_suspended_doctor_conditionally(mock_get_table, mock_audit, client, mock_require_admin):
+    """A suspended doctor is reactivated, and the write is conditioned on the status still being SUSPENDED."""
+    mock_table = MagicMock()
+    mock_table.get_item.return_value = {"Item": {"doctorId": "d1", "verificationStatus": "SUSPENDED"}}
+    mock_get_table.return_value = mock_table
+
+    response = client.post("/api/v1/admin/users/doctors/d1/reactivate", json={"reason": "Review complete"})
+    assert response.status_code == 200
+    kwargs = mock_table.update_item.call_args.kwargs
+    assert kwargs["ConditionExpression"] == "verificationStatus = :suspended"
+    assert kwargs["ExpressionAttributeValues"][":suspended"] == "SUSPENDED"
+    assert kwargs["ExpressionAttributeValues"][":s"] == "APPROVED"
+
+
+@patch("routers.users.write_audit_log", new_callable=AsyncMock)
+@patch("routers.users.get_table")
+def test_reactivate_erased_doctor_refused(mock_get_table, mock_audit, client, mock_require_admin):
+    """An erased (DELETED) doctor is never set back to APPROVED: 400, no write, no audit."""
+    mock_table = MagicMock()
+    mock_table.get_item.return_value = {"Item": {"doctorId": "d1", "verificationStatus": "DELETED"}}
+    mock_get_table.return_value = mock_table
+
+    response = client.post("/api/v1/admin/users/doctors/d1/reactivate", json={"reason": "Mistake"})
+    assert response.status_code == 400
+    mock_table.update_item.assert_not_called()
+    mock_audit.assert_not_called()
+
+
+@patch("routers.users.write_audit_log", new_callable=AsyncMock)
+@patch("routers.users.get_table")
+def test_reactivate_doctor_erased_meanwhile(mock_get_table, mock_audit, client, mock_require_admin):
+    """If the doctor is erased between the read and the write, the condition fails: 409 and no audit."""
+    from botocore.exceptions import ClientError
+
+    mock_table = MagicMock()
+    mock_table.get_item.return_value = {"Item": {"doctorId": "d1", "verificationStatus": "SUSPENDED"}}
+    mock_table.update_item.side_effect = ClientError(
+        {"Error": {"Code": "ConditionalCheckFailedException", "Message": "The conditional request failed"}}, "UpdateItem")
+    mock_get_table.return_value = mock_table
+
+    response = client.post("/api/v1/admin/users/doctors/d1/reactivate", json={"reason": "Review complete"})
+    assert response.status_code == 409
+    mock_audit.assert_not_called()
