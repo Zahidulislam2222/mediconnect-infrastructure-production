@@ -304,7 +304,7 @@ test('missing or invalid settings -> fail closed with no call', async () => {
   process.env.AI_BUILD_EVAL_CALL_CAP = String(providerModule.MAX_LEDGER_CALL_CAP + 1);
   assert.throws(() => providerModule.loadProviderRuntime('build-eval'), /AI_BUILD_EVAL_CALL_CAP/, 'call caps are bounded so the settled-id set stays small');
   process.env.AI_BUILD_EVAL_CALL_CAP = String(providerModule.MAX_LEDGER_CALL_CAP);
-  assert.equal(providerModule.loadProviderRuntime('build-eval').ledger.callCap, 5000);
+  assert.equal(providerModule.loadProviderRuntime('build-eval').ledger.callCap, providerModule.MAX_LEDGER_CALL_CAP);
   Object.assign(process.env, savedEnv);
   process.env.MODEL_GENERATION_EFFORT = 'extreme';
   assert.throws(() => loadModelConfig('GENERATION'), /MODEL_GENERATION_EFFORT/);
