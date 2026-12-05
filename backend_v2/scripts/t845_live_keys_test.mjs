@@ -669,17 +669,31 @@ test('doctor erasure without its restart-window setting fails before any change'
   assert.equal(row.email, 'doctor@example.test');
 });
 
-test('doctor-service refuses to start without a valid erasure restart window (startup check, review 6)', () => {
+test('doctor-service refuses to start without a valid erasure restart window or its crypto and signing settings (startup check, reviews 6-7)', () => {
   const { assertDoctorStartupSettings } = doctorRequire('./dist/doctor-service/src/startup-settings.js');
-  const saved = process.env.DOCTOR_ERASURE_STALE_MINUTES;
+  const names = ['DOCTOR_ERASURE_STALE_MINUTES', 'PHI_DATA_KEY_PARAMETER', 'PRESCRIPTION_SIGNING_KEY_PARAMETER', 'PRESCRIPTION_VERIFY_KEYS_PARAMETER'];
+  const saved = Object.fromEntries(names.map(name => [name, process.env[name]]));
+  const restore = () => {
+    for (const name of names) {
+      if (saved[name] === undefined) delete process.env[name];
+      else process.env[name] = saved[name];
+    }
+  };
   try {
     assert.doesNotThrow(() => assertDoctorStartupSettings(), 'the documented example settings start the service');
     for (const bad of [undefined, '0', '-5', 'fifteen', '1.5']) {
+      restore();
       if (bad === undefined) delete process.env.DOCTOR_ERASURE_STALE_MINUTES;
       else process.env.DOCTOR_ERASURE_STALE_MINUTES = bad;
       assert.throws(() => assertDoctorStartupSettings(), /DOCTOR_ERASURE_STALE_MINUTES/, `refused: ${bad}`);
     }
+    // The data key and both prescription signing settings are required too (signing: true).
+    for (const name of names.slice(1)) {
+      restore();
+      delete process.env[name];
+      assert.throws(() => assertDoctorStartupSettings(), new RegExp(name), `refused without ${name}`);
+    }
   } finally {
-    process.env.DOCTOR_ERASURE_STALE_MINUTES = saved;
+    restore();
   }
 });
