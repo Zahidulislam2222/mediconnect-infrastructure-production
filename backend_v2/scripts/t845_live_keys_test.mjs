@@ -207,7 +207,10 @@ beforeEach(() => {
   // Notes written by add_clinical_note carry isLocked and no uploadedBy (as live rows do).
   rowsOf(LIVE.TABLE_EHR).push({ patientId: PATIENT, recordId: 'note-1', type: 'NOTE', summary: 'Synthetic note', isLocked: true },
     { patientId: PATIENT, recordId: 'own-file', type: 'DOCUMENT', uploadedBy: PATIENT },
-    { patientId: PATIENT, recordId: 'own-locked', type: 'DOCUMENT', uploadedBy: PATIENT, isLocked: true });
+    { patientId: PATIENT, recordId: 'own-locked', type: 'DOCUMENT', uploadedBy: PATIENT, isLocked: true },
+    // A clinician's unlocked upload, and an upload saved before uploadedBy existed (commit 669e966).
+    { patientId: PATIENT, recordId: 'doctor-file', type: 'DOCUMENT', uploadedBy: DOCTOR },
+    { patientId: PATIENT, recordId: 'legacy-file', type: 'DOCUMENT' });
   rowsOf(LIVE.TABLE_ELIGIBILITY).push(
     { checkId: 'check-other', patientId: OUTSIDER, createdAt: '2026-12-01T00:00:00Z', result: {} },
     { checkId: 'check-1', patientId: PATIENT, payerId: 'BCBS-001', createdAt: '2026-12-02T00:00:00Z', result: { eligible: true } });
@@ -431,7 +434,8 @@ test('lab order list reads every page (the old Limit 50 applied before the filte
 });
 
 test('imaging scans: refused without the care rule; an approved doctor\'s break-glass override opens them; unapproved doctors cannot break glass', async () => {
-  rowsOf(LIVE.TABLE_EHR).push({ patientId: PATIENT, recordId: 'scan-1', type: 'IMAGING_STUDY' });
+  rowsOf(LIVE.TABLE_EHR).push({ patientId: PATIENT, recordId: 'scan-1', type: 'IMAGING_STUDY' },
+    { patientId: PATIENT, recordId: 'scan-removed', type: 'IMAGING_STUDY', isDeleted: true });
   const server = app([['get', '/ehr/:patientId/scans', emergency.emergencyAccessMiddleware, imaging.getPatientScans],
     ['post', '/emergency-access', emergency.requestEmergencyAccess]]);
   for (const caller of [STRANGER, PENDING, OUTSIDER]) {
@@ -500,7 +504,15 @@ test('POST /ehr through the real doctor-service router: validation keeps every f
 test('EHR delete: a patient removes only their own unlocked upload; locked records stay for everyone; no phantom rows', async () => {
   const server = app([['post', '/ehr', ehr.handleEhrAction]]);
   const remove = (caller, recordIdToDelete) => call(server, 'POST', '/ehr', caller, { action: 'delete_record', patientId: PATIENT, recordIdToDelete });
-  assert.equal((await remove(PATIENT, 'note-1')).status, 403);
+  const lockedAnswer = await remove(PATIENT, 'note-1');
+  assert.equal(lockedAnswer.status, 403);
+  assert.match(lockedAnswer.body.error, /Locked/);
+  for (const recordId of ['doctor-file', 'legacy-file']) {
+    const answer = await remove(PATIENT, recordId);
+    assert.equal(answer.status, 403, `${recordId}: a patient removes only files they uploaded`);
+    assert.match(answer.body.error, /only files you uploaded/);
+    assert.equal(rowsOf(LIVE.TABLE_EHR).find(row => row.recordId === recordId).isDeleted, undefined, recordId);
+  }
   assert.equal((await remove(DOCTOR, 'note-1')).status, 403, 'a locked clinician note cannot be hidden by another clinician');
   assert.equal(rowsOf(LIVE.TABLE_EHR).find(row => row.recordId === 'note-1').isDeleted, undefined);
   assert.equal((await remove(PATIENT, 'own-locked')).status, 403, "the lock applies to the patient's own upload too");
@@ -566,7 +578,7 @@ test('break-glass: no scans without a stored audit record (503) and none for a c
   assert.ok([200, 201].includes(granted.status), JSON.stringify(granted.body));
   // shared/audit.ts throws AUDIT_PERSISTENCE_REQUIRED when a requirePersistence record cannot be stored.
   services[0].audit.writeAuditLog.mock.mockImplementation(async (_actor, _patient, action, _detail, meta) => {
-    if (action === 'READ_IMAGING_BREAK_GLASS' && meta?.requirePersistence) throw new Error('AUDIT_PERSISTENCE_REQUIRED');
+    if (action === 'READ_IMAGING_BREAK_GLASS' && meta?.requirePersistence) throw new Error(services[0].audit.AUDIT_PERSISTENCE_REQUIRED);
   });
   const unaudited = await call(server, 'GET', `/ehr/${PATIENT}/scans`, STRANGER);
   assert.equal(unaudited.status, 503);
@@ -622,6 +634,22 @@ test('doctor erasure: final write failure still answers 200; a missing Cognito u
   const profile = audits.find(([, , action]) => action === 'DELETE_PROFILE');
   assert.ok(profile);
   assert.doesNotMatch(JSON.stringify(profile), /doctor@example\.test|\+15550100/, 'no erased contact data in the audit store');
-  const gone = await call(app([['get', '/doctors/:id', doctorController.getDoctor]]), 'GET', `/doctors/${DOCTOR}`, STRANGER);
-  assert.equal(gone.status, 404, 'an erased doctor is not served (no rebuilt active PractitionerRole)');
+  const reads = app([['get', '/doctors/:id', doctorController.getDoctor], ['get', '/doctors/:id/schedule', doctorController.getSchedule]]);
+  assert.equal((await call(reads, 'GET', `/doctors/${DOCTOR}`, STRANGER)).status, 404, 'an erased doctor is not served (no rebuilt active PractitionerRole)');
+  assert.equal((await call(reads, 'GET', `/doctors/${DOCTOR}/schedule`, STRANGER)).status, 404, 'nor their working hours');
+});
+
+test('doctor erasure without its restart-window setting fails before any change', async () => {
+  const server = prepareErasure();
+  const saved = process.env.DOCTOR_ERASURE_STALE_MINUTES;
+  delete process.env.DOCTOR_ERASURE_STALE_MINUTES;
+  try {
+    assert.equal((await call(server, 'DELETE', `/doctors/${DOCTOR}`, DOCTOR)).status, 503);
+  } finally {
+    process.env.DOCTOR_ERASURE_STALE_MINUTES = saved;
+  }
+  assert.deepEqual(outbound, []);
+  const row = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(candidate => candidate.doctorId === DOCTOR);
+  assert.equal(row.verificationStatus, 'APPROVED');
+  assert.equal(row.email, 'doctor@example.test');
 });

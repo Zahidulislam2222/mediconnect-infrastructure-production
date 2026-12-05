@@ -4,7 +4,7 @@ import FormData from 'form-data';
 import { getRegionalClient } from '../../../../shared/aws-config';
 import { PutCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
 import { v4 as uuidv4 } from "uuid";
-import { writeAuditLog } from '../../../../shared/audit';
+import { AUDIT_PERSISTENCE_REQUIRED, writeAuditLog } from '../../../../shared/audit';
 import { TABLE_NAMES, setting } from '../../../../shared/settings';
 import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
 import { isApprovedDoctor } from '../../../../shared/emergency-access';
@@ -80,9 +80,10 @@ export const getPatientScans = async (req: Request, res: Response) => {
     const cmd = new QueryCommand({
         TableName: TABLE_NAMES.ehr,
         KeyConditionExpression: "patientId = :pid",
-        FilterExpression: "#type = :type",
+        // Removed records stay hidden here as in list_records (T8-45 review 5).
+        FilterExpression: "#type = :type AND (attribute_not_exists(isDeleted) OR isDeleted <> :true)",
         ExpressionAttributeNames: { "#type": "type" },
-        ExpressionAttributeValues: { ":pid": patientId, ":type": "IMAGING_STUDY" }
+        ExpressionAttributeValues: { ":pid": patientId, ":type": "IMAGING_STUDY", ":true": true }
     });
 
     try {
@@ -100,7 +101,7 @@ export const getPatientScans = async (req: Request, res: Response) => {
     } catch (err: any) {
         // A break-glass read whose audit record could not be stored is refused as retryable, like the normal access
         // path (T8-45 review 4).
-        if (err?.message === 'AUDIT_PERSISTENCE_REQUIRED') {
+        if (err?.message === AUDIT_PERSISTENCE_REQUIRED) {
             return res.status(503).json({ error: 'Access verification is temporarily unavailable' });
         }
         res.status(500).json({ error: "Failed to fetch scans" });

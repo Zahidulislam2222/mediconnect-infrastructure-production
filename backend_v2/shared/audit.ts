@@ -23,6 +23,9 @@ export interface AuditMetadata {
  * 🟢 GDPR 2026: Automatically routes logs to the correct regional silo.
  * 🟢 FHIR R4: Wraps the log in a standard AuditEvent resource.
  */
+/** Message of the error writeAuditLog throws when a requirePersistence record could not be stored. */
+export const AUDIT_PERSISTENCE_REQUIRED = 'AUDIT_PERSISTENCE_REQUIRED';
+
 export const writeAuditLog = async (
     actorId: string,
     patientId: string,
@@ -101,6 +104,6 @@ export const writeAuditLog = async (
             targetRegion,
             details
         });
-        if (metadata?.requirePersistence) throw new Error('AUDIT_PERSISTENCE_REQUIRED', { cause: error });
+        if (metadata?.requirePersistence) throw new Error(AUDIT_PERSISTENCE_REQUIRED, { cause: error });
     }
 };

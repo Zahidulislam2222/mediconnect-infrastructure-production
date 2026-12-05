@@ -509,11 +509,12 @@ export const getSchedule = catchAsync(async (req: Request, res: Response) => {
     const result = await docClient.send(new GetCommand({
         TableName: CONFIG.DYNAMO_TABLE,
         Key: { doctorId: id },
-        ProjectionExpression: "#sch, #tz",
+        ProjectionExpression: "#sch, #tz, verificationStatus",
         ExpressionAttributeNames: { "#sch": "schedule", "#tz": "timezone" }
     }));
 
-    if (!result.Item) return res.status(404).json({ error: 'Doctor not found' });
+    // An erased doctor's working hours are not served (T8-45 review 5).
+    if (!result.Item || result.Item.verificationStatus === 'DELETED') return res.status(404).json({ error: 'Doctor not found' });
     res.status(200).json({ id: id, schedule: result.Item.schedule || {}, timezone: result.Item.timezone || 'UTC' });
 });
 
