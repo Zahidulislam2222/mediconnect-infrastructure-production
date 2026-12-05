@@ -40,7 +40,7 @@ for (const region of ['US', 'EU']) {
       assert.equal(selected, region);
       return { send: async command => {
         const input = command.input;
-        if ([process.env.DYNAMO_TABLE_DOCTORS, process.env.TABLE_GRAPH, process.env.DYNAMO_TABLE].includes(input.TableName)) {
+        if ([process.env.DYNAMO_TABLE_DOCTORS, process.env.TABLE_GRAPH, process.env.DYNAMO_TABLE, process.env.TABLE_PATIENTS].includes(input.TableName)) {
           accessCalls++;
           if (accessFails) throw new Error('Test access store unavailable');
         }
