@@ -8,9 +8,9 @@ import { requestJurisdiction } from '../../../../shared/region-context';
 
 import { Request, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
-import { PutCommand, QueryCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
+import { PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
 import { getRegionalClient } from '../../../../shared/aws-config';
-import { PATIENT_ROWS_TABLES, patientRowsCommand } from '../../../../shared/patient-data-tables';
+import { PATIENT_ROWS_TABLES, allItems, patientRowsCommand } from '../../../../shared/patient-data-tables';
 import { writeAuditLog } from '../../../../shared/audit';
 import { validateUSCore } from '../../../../shared/us-core-profiles';
 import { setting } from '../../../../shared/settings';
@@ -372,15 +372,8 @@ export const getReconciliationHistory = async (req: Request, res: Response) => {
 
         // The live table has no patient index (key reconId + patientId), so the Query on 'patientId-index' failed every
         // time (T8-45); the shared module reads one patient's rows the way the live schema allows, page by page.
-        const Items: any[] = [];
-        let ExclusiveStartKey: Record<string, any> | undefined;
-        do {
-            const command = patientRowsCommand(PATIENT_ROWS_TABLES.medicationReconciliations, patientId);
-            command.input.ExclusiveStartKey = ExclusiveStartKey;
-            const page = await db.send(command as any) as { Items?: any[]; LastEvaluatedKey?: Record<string, any> };
-            Items.push(...(page.Items || []));
-            ExclusiveStartKey = page.LastEvaluatedKey;
-        } while (ExclusiveStartKey);
+        const Items: any[] = await allItems(db as any, startKey =>
+            patientRowsCommand(PATIENT_ROWS_TABLES.medicationReconciliations, patientId, { consistent: false, startKey }));
 
         const history = Items
             .sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())

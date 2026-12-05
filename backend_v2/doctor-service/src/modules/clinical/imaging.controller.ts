@@ -6,6 +6,8 @@ import { PutCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
 import { v4 as uuidv4 } from "uuid";
 import { writeAuditLog } from '../../../../shared/audit';
 import { TABLE_NAMES, setting } from '../../../../shared/settings';
+import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
+import { safeError } from '../../../../shared/logger';
 
 // 1. UPLOAD SCAN
 export const uploadDicom = async (req: Request, res: Response) => {
@@ -52,7 +54,8 @@ export const uploadDicom = async (req: Request, res: Response) => {
 
         res.status(200).json({ message: "Scan processed successfully", resource: data.fhirResource });
     } catch (err: any) {
-        res.status(500).json({ error: "Failed to process DICOM", details: err.message });
+        safeError("DICOM processing failed", err);
+        res.status(500).json({ error: "Failed to process DICOM" });
     }
 };
 
@@ -60,7 +63,11 @@ export const uploadDicom = async (req: Request, res: Response) => {
 export const getPatientScans = async (req: Request, res: Response) => {
     const { patientId } = req.params;
     const user = (req as any).user;
-    
+    // The emergency middleware only tags a break-glass override for audit; without one, the shared rule applies
+    // (the patient, or an approved clinician with a care link). Before, any signed-in user could read any patient's
+    // imaging studies (found 2026-12-05, T8-45 follow-up).
+    if (!(req as any).emergencyOverride && !await requirePatientClinicalAccess(req as any, res, patientId)) return;
+
     const db = getRegionalClient(user.region);
     
     const cmd = new QueryCommand({

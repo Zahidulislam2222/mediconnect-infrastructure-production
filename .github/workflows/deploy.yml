@@ -853,7 +853,7 @@ jobs:
               BOOKING_ENV+=",${SETTING_NAME}=${SETTING_VALUE}"
             done <<< "$BOOKING_NAMES"
           elif [[ "${{ matrix.service }}" = "doctor-service" ]]; then
-            [[ -n "$TABLE_PRESCRIPTIONS" && -n "$TABLE_TRANSACTIONS" && -n "$TABLE_GRAPH" ]] || exit 1
+            [[ -n "$TABLE_PRESCRIPTIONS" && -n "$TABLE_TRANSACTIONS" && -n "$TABLE_GRAPH" && -n "$TABLE_PATIENTS" ]] || exit 1
             BOOKING_ENV=",TABLE_PATIENTS=${TABLE_PATIENTS},TABLE_TRANSACTIONS=${TABLE_TRANSACTIONS},CANCELLATION_CLAIM_TTL_SECONDS=${CANCELLATION_CLAIM_TTL_SECONDS},CANCELLATION_REFUND_MAX_PAGES=${CANCELLATION_REFUND_MAX_PAGES},TABLE_PRESCRIPTIONS=${TABLE_PRESCRIPTIONS},TABLE_GRAPH=${TABLE_GRAPH}"
           fi
           gcloud run deploy ${{ matrix.service }}-us-backup \
@@ -899,7 +899,7 @@ jobs:
               BOOKING_ENV+=",${SETTING_NAME}=${SETTING_VALUE}"
             done <<< "$BOOKING_NAMES"
           elif [[ "${{ matrix.service }}" = "doctor-service" ]]; then
-            [[ -n "$TABLE_PRESCRIPTIONS" && -n "$TABLE_TRANSACTIONS" && -n "$TABLE_GRAPH" ]] || exit 1
+            [[ -n "$TABLE_PRESCRIPTIONS" && -n "$TABLE_TRANSACTIONS" && -n "$TABLE_GRAPH" && -n "$TABLE_PATIENTS" ]] || exit 1
             BOOKING_ENV=",TABLE_PATIENTS=${TABLE_PATIENTS},TABLE_TRANSACTIONS=${TABLE_TRANSACTIONS},CANCELLATION_CLAIM_TTL_SECONDS=${CANCELLATION_CLAIM_TTL_SECONDS},CANCELLATION_REFUND_MAX_PAGES=${CANCELLATION_REFUND_MAX_PAGES},TABLE_PRESCRIPTIONS=${TABLE_PRESCRIPTIONS},TABLE_GRAPH=${TABLE_GRAPH}"
           fi
           gcloud run deploy ${{ matrix.service }}-eu-backup \

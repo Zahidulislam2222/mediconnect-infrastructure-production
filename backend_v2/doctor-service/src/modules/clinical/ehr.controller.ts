@@ -3,7 +3,7 @@ import { Request, Response } from "express";
 import { PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { v4 as uuidv4 } from "uuid";
-import { PutCommand, QueryCommand, GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { PutCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 
 // 🟢 ARCHITECTURE FIX: Import Shared Factories (Prevents Socket Exhaustion)
 import { getRegionalClient, getRegionalS3Client } from '../../../../shared/aws-config';
@@ -11,6 +11,7 @@ import { writeAuditLog } from '../../../../shared/audit';
 import { safeError } from '../../../../shared/logger';
 import { validateUSCore } from '../../../../shared/us-core-profiles';
 import { TABLE_NAMES, setting } from '../../../../shared/settings';
+import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
 
 const TABLE_EHR = TABLE_NAMES.ehr;
 
@@ -35,12 +36,9 @@ export const getUploadUrl = async (req: Request, res: Response) => {
 
     if (!fileName || !patientId) return res.status(400).json({ error: "Missing fields" });
 
-    // 🟢 HIPAA SECURITY FIX: IDOR Prevention
-    const isDoctor = authUser['cognito:groups']?.some((g: string) => ['doctor', 'doctors'].includes(g.toLowerCase()));
-    if (authUser.sub !== patientId && !isDoctor) {
-        await writeAuditLog(authUser.sub, patientId, "UNAUTHORIZED_UPLOAD_ATTEMPT", "Blocked attempt to upload", { region: userRegion, ipAddress: req.ip });
-        return res.status(403).json({ error: "HIPAA Violation: Unauthorized upload attempt." });
-    }
+    // The patient, or an approved clinician with a care link (T8-45): the group test here never matched (groups are
+    // not on req.user), so clinicians were refused and nothing else was checked.
+    if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
 
     const s3Key = `${patientId}/${uuidv4()}-${fileName}`;
 
@@ -55,7 +53,8 @@ export const getUploadUrl = async (req: Request, res: Response) => {
         await writeAuditLog(authUser.sub, patientId, "REQUEST_UPLOAD_URL", `File: ${fileName}`, { region: userRegion, ipAddress: req.ip });
         res.json({ uploadUrl, s3Key });
     } catch (error: any) {
-        res.status(500).json({ error: error.message });
+        safeError("EHR signed URL failed", error);
+        res.status(500).json({ error: "Could not prepare the file link" });
     }
 };
 
@@ -72,12 +71,7 @@ export const getViewUrl = async (req: Request, res: Response) => {
 
     // 🟢 HIPAA SECURITY FIX: IDOR Prevention
     const targetPatientId = s3Key.split('/')[0];
-    const isDoctor = authUser['cognito:groups']?.some((g: string) => ['doctor', 'doctors'].includes(g.toLowerCase()));
-    
-    if (authUser.sub !== targetPatientId && !isDoctor) {
-        await writeAuditLog(authUser.sub, targetPatientId, "UNAUTHORIZED_VIEW_ATTEMPT", "Blocked attempt to view file", { region: userRegion, ipAddress: req.ip });
-        return res.status(403).json({ error: "HIPAA Violation: Unauthorized view attempt." });
-    }
+    if (!await requirePatientClinicalAccess(req as any, res, targetPatientId)) return;
 
     try {
         const command = new GetObjectCommand({
@@ -89,7 +83,8 @@ export const getViewUrl = async (req: Request, res: Response) => {
         await writeAuditLog(authUser.sub, targetPatientId, "GET_VIEW_URL", `Key: ${s3Key}`, { region: userRegion, ipAddress: req.ip });
         res.json({ viewUrl });
     } catch (error: any) {
-        res.status(500).json({ error: error.message });
+        safeError("EHR signed URL failed", error);
+        res.status(500).json({ error: "Could not prepare the file link" });
     }
 };
 
@@ -103,26 +98,9 @@ export const handleEhrAction = async (req: Request, res: Response) => {
     const s3Client = getRegionalS3Client(userRegion);
     const bucketName = getBucketName(userRegion);
 
-    let isDoctor = authUser['cognito:groups']?.some((g: string) => ['doctor', 'doctors'].includes(g.toLowerCase()));
-    
-    if (!isDoctor) {
-        try {
-            const docCheck = await regionalDb.send(new GetCommand({
-                TableName: setting("DYNAMO_TABLE_DOCTORS"),
-                Key: { doctorId: authUser.sub }
-            }));
-            if (docCheck.Item) isDoctor = true;
-        } catch (e) { 
-            safeError("Doctor Check Failed", e);
-        }
-    }
-    
-    const isOwner = authUser.sub === patientId;
-
-    if (!isDoctor && !isOwner) {
-        await writeAuditLog(authUser.sub, patientId, "UNAUTHORIZED_EHR_ACCESS", "Blocked access", { region: userRegion, ipAddress: req.ip });
-        return res.status(403).json({ error: "Access Denied" });
-    }
+    // Patient-scoped: the patient, or an approved clinician with a care link (T8-45). Before, any account with a
+    // doctors-table row (approved or not, any patient) passed.
+    if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
 
     try {
         switch (action) {
@@ -208,6 +186,10 @@ export const handleEhrAction = async (req: Request, res: Response) => {
 
             case "save_record_metadata":{
                 const { fileName: fName, fileType, s3Key, description } = req.body;
+                // A record may only point at this patient's own upload folder.
+                if (typeof s3Key !== 'string' || !s3Key.startsWith(`${patientId}/`)) {
+                    return res.status(400).json({ error: "File key does not belong to this patient" });
+                }
                 const recordId = uuidv4();
                 
                 // 🟢 FHIR R4: DocumentReference
@@ -255,7 +237,6 @@ export const handleEhrAction = async (req: Request, res: Response) => {
                 const { recordIdToDelete } = req.body;
                 if (!recordIdToDelete) return res.status(400).json({ error: "Missing recordId" });
                 
-                if (!isOwner && !isDoctor) return res.status(403).json({ error: "Unauthorized" });
 
                 await regionalDb.send(new UpdateCommand({
                     TableName: TABLE_EHR,
@@ -282,6 +263,7 @@ export const handleEhrAction = async (req: Request, res: Response) => {
                 return res.status(400).json({ error: "Invalid Action" });
         }
     } catch (err: any) {
-        res.status(500).json({ error: err.message });
+        safeError("EHR action failed", err);
+        res.status(500).json({ error: "The health record action failed" });
     }
 };

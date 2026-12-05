@@ -11,7 +11,7 @@ import { PutCommand, QueryCommand, GetCommand, UpdateCommand } from '@aws-sdk/li
 import { getRegionalClient } from '../../../shared/aws-config';
 import { writeAuditLog } from '../../../shared/audit';
 import { setting } from '../../../shared/settings';
-import { PATIENT_ROWS_TABLES, patientRowsCommand } from '../../../shared/patient-data-tables';
+import { PATIENT_ROWS_TABLES, allItems, patientRowsCommand } from '../../../shared/patient-data-tables';
 import { requirePatientClinicalAccess } from '../../../shared/patient-access-http';
 import { safeError } from '../../../shared/logger';
 
@@ -164,13 +164,8 @@ export const getPatientPriorAuths = async (req: Request, res: Response) => {
         const db = getRegionalClient(region);
 
         // The live table is keyed (authId, patientId) with no patient index (T8-45): a paginated, filtered Scan.
-        let auths: any[] = [];
-        const command = patientRowsCommand(PATIENT_ROWS_TABLES.priorAuthorizations, patientId);
-        do {
-            const page: any = await db.send(command as any);
-            auths.push(...(page.Items || []));
-            command.input.ExclusiveStartKey = page.LastEvaluatedKey;
-        } while (command.input.ExclusiveStartKey);
+        let auths: any[] = await allItems(db as any, startKey =>
+            patientRowsCommand(PATIENT_ROWS_TABLES.priorAuthorizations, patientId, { consistent: false, startKey }));
 
         if (status) auths = auths.filter((a: any) => a.status === status);
         if (category) auths = auths.filter((a: any) => a.category === category);
@@ -243,6 +238,10 @@ export const reviewPriorAuth = async (req: Request, res: Response) => {
         if (!await requirePatientClinicalAccess(req as any, res, existing.patientId)) return;
         const key = { authId, patientId: existing.patientId };
         if (existing.status !== 'pending') return res.status(400).json({ error: `Cannot review: status is already '${existing.status}'` });
+        // Separation of duties: the clinician who requested the authorization cannot approve or deny it.
+        if (existing.requestedBy === user.id || existing.requestingProviderId === user.id) {
+            return res.status(403).json({ error: 'The requesting clinician cannot review their own prior authorization' });
+        }
 
         const { decision, denialReasonCode, approvedUnits, expirationDate, notes } = req.body;
         if (!decision || !['approved', 'denied'].includes(decision)) {

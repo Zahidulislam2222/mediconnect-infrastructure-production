@@ -38,13 +38,35 @@ export const PATIENT_ROWS_TABLES = {
 
 export const patientRowsTableName = (table: PatientRowsTable): string => setting(table.setting);
 
+export interface PatientRowsOptions {
+    /** Strongly consistent Scan (default). Erasure and export need it; list views pass false to halve the read cost. */
+    readonly consistent?: boolean;
+    /** Page to continue from (the previous page's LastEvaluatedKey). */
+    readonly startKey?: Record<string, unknown>;
+}
+
 /** One patient's rows: a Query on the patient index where the table has one, otherwise a filtered Scan. */
-export function patientRowsCommand(table: PatientRowsTable, patientId: string): QueryCommand | ScanCommand {
+export function patientRowsCommand(table: PatientRowsTable, patientId: string, options: PatientRowsOptions = {}): QueryCommand | ScanCommand {
     const TableName = patientRowsTableName(table);
+    const ExclusiveStartKey = options.startKey;
     return table.patientIndex
-        ? new QueryCommand({ TableName, IndexName: table.patientIndex, KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': patientId } })
-        // Strongly consistent: a row written just before an erasure must not be missed (an index cannot offer this).
-        : new ScanCommand({ TableName, FilterExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': patientId }, ConsistentRead: true });
+        ? new QueryCommand({ TableName, IndexName: table.patientIndex, KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': patientId }, ExclusiveStartKey })
+        // Strongly consistent by default: a row written just before an erasure must not be missed (an index cannot offer this).
+        : new ScanCommand({ TableName, FilterExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': patientId }, ConsistentRead: options.consistent ?? true, ExclusiveStartKey });
+}
+
+type PageReader = { send(command: QueryCommand | ScanCommand): Promise<{ Items?: Record<string, any>[]; LastEvaluatedKey?: Record<string, unknown> }> };
+
+/** Every item of a Scan or Query, page by page (one page stops at 1 MB). `page` builds the command for a start key. */
+export async function allItems(client: PageReader, page: (startKey?: Record<string, unknown>) => QueryCommand | ScanCommand): Promise<Record<string, any>[]> {
+    const items: Record<string, any>[] = [];
+    let startKey: Record<string, unknown> | undefined;
+    do {
+        const result = await client.send(page(startKey));
+        items.push(...(result.Items || []));
+        startKey = result.LastEvaluatedKey;
+    } while (startKey);
+    return items;
 }
 
 /** The row's full live primary key. A row without one cannot be addressed, so the operation must fail, not skip it. */

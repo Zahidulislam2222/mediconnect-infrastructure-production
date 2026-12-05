@@ -14,7 +14,8 @@ import { setting } from '../../../../shared/settings';
 import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
 
 // In doctor-service DYNAMO_TABLE is the doctors table; the patient record lives in the patients table (T8-45).
-const TABLE_PATIENTS = setting("DYNAMO_TABLE_PATIENTS");
+// TABLE_PATIENTS is the same setting the shared patient-access check reads.
+const TABLE_PATIENTS = setting("TABLE_PATIENTS");
 const TABLE_ALLERGIES = setting("TABLE_ALLERGIES");
 
 const extractRegion = (req: Request): string => requestJurisdiction(req);

@@ -29,6 +29,15 @@ async function doctorDisplayName(db: ReturnType<typeof getRegionalClient>, docto
     return name ? `Dr. ${String(name).replace(/^Dr\.?\s+/i, '')}` : '';
 }
 
+/** True only for a doctor whose registration is currently APPROVED (strongly consistent read). */
+async function isApprovedDoctor(db: ReturnType<typeof getRegionalClient>, doctorId: unknown): Promise<boolean> {
+    if (typeof doctorId !== 'string' || !doctorId) return false;
+    const { Item } = await db.send(new GetCommand({
+        TableName: TABLE_DOCTORS, Key: { doctorId }, ProjectionExpression: 'verificationStatus', ConsistentRead: true,
+    }));
+    return Item?.verificationStatus === 'APPROVED';
+}
+
 const extractRegion = (req: Request): string => requestJurisdiction(req);
 
 // ─── Referral Specialties ───────────────────────────────────────────────────
@@ -116,6 +125,10 @@ export const createReferral = async (req: Request, res: Response) => {
                 error: 'Invalid specialty code',
                 availableSpecialties: REFERRAL_SPECIALTIES.map(s => ({ code: s.code, display: s.display })),
             });
+        }
+
+        if (targetDoctorId && !await isApprovedDoctor(db, targetDoctorId)) {
+            return res.status(400).json({ error: 'The receiving doctor is not an approved doctor' });
         }
 
         // Look up target doctor name if provided
@@ -211,14 +224,26 @@ export const getIncomingReferrals = async (req: Request, res: Response) => {
         const user = (req as any).user;
         const region = extractRegion(req);
         const db = getRegionalClient(region);
+        // Referrals carry patient identifiers and clinical notes: only a currently approved doctor sees theirs.
+        if (!user?.isDoctor || !await isApprovedDoctor(db, user.id)) {
+            return res.status(403).json({ error: 'Only approved doctors can view incoming referrals' });
+        }
 
-        const { Items } = await db.send(new ScanCommand({
-            TableName: TABLE_REFERRALS,
-            FilterExpression: 'targetDoctorId = :did',
-            ExpressionAttributeValues: { ':did': user.id },
-        }));
+        // Every page: a single Scan page holds at most 1 MB, so later referrals were silently missing.
+        const Items: any[] = [];
+        let ExclusiveStartKey: Record<string, any> | undefined;
+        do {
+            const page = await db.send(new ScanCommand({
+                TableName: TABLE_REFERRALS,
+                FilterExpression: 'targetDoctorId = :did',
+                ExpressionAttributeValues: { ':did': user.id },
+                ExclusiveStartKey,
+            }));
+            Items.push(...(page.Items || []));
+            ExclusiveStartKey = page.LastEvaluatedKey;
+        } while (ExclusiveStartKey);
 
-        const referrals = (Items || [])
+        const referrals = Items
             .sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
             .map((r: any) => toFHIRServiceRequest(r));
 
@@ -246,7 +271,10 @@ export const updateReferral = async (req: Request, res: Response) => {
 
         if (!existing) return res.status(404).json({ error: 'Referral not found' });
         if (!user?.isDoctor) return res.status(403).json({ error: 'Only doctors can update referrals' });
-        if (!await requirePatientClinicalAccess(req as any, res, existing.patientId)) return;
+        // The referring and the receiving doctor may act on the referral while approved; the receiving doctor has no
+        // care link until the patient books, so any other doctor needs one (T8-45 review finding 4).
+        const isParty = [existing.requestingDoctorId, existing.targetDoctorId].includes(user.id) && await isApprovedDoctor(db, user.id);
+        if (!isParty && !await requirePatientClinicalAccess(req as any, res, existing.patientId)) return;
 
         const { status, clinicalNotes, targetDoctorId } = req.body;
         const now = new Date().toISOString();
@@ -276,6 +304,9 @@ export const updateReferral = async (req: Request, res: Response) => {
         }
 
         if (targetDoctorId) {
+            if (!await isApprovedDoctor(db, targetDoctorId)) {
+                return res.status(400).json({ error: 'The receiving doctor is not an approved doctor' });
+            }
             updates.push('targetDoctorId = :td');
             values[':td'] = targetDoctorId;
 

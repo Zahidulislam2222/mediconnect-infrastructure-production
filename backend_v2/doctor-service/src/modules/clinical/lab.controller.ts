@@ -277,14 +277,21 @@ export const getLabOrders = async (req: Request, res: Response) => {
             values[':uid'] = user.id;
         }
 
-        const params: any = { TableName: TABLE, Limit: 50 };
+        const params: any = { TableName: TABLE };
         if (filterParts.length > 0) {
             params.FilterExpression = filterParts.join(' AND ');
             params.ExpressionAttributeValues = values;
             if (Object.keys(names).length > 0) params.ExpressionAttributeNames = names;
         }
 
-        const { Items = [] } = await db.send(new ScanCommand(params));
+        // Every page: with Limit 50 the limit applied before the filter, so a caller's orders beyond the first 50 rows
+        // scanned were missing (T8-45 review finding 5). No patient index exists (T8-42 tracks adding one).
+        const Items: any[] = [];
+        do {
+            const page = await db.send(new ScanCommand(params));
+            Items.push(...(page.Items || []));
+            params.ExclusiveStartKey = page.LastEvaluatedKey;
+        } while (params.ExclusiveStartKey);
 
         const sorted = Items.sort((a: any, b: any) =>
             new Date(b.orderDate).getTime() - new Date(a.orderDate).getTime()
@@ -331,9 +338,9 @@ export const getLabOrder = async (req: Request, res: Response) => {
         }
 
         const order = Items[0] as any;
-        if (user.id !== order.orderingProviderId && user.id !== order.patientId && !user.isAdmin) {
-            return res.status(403).json({ error: 'Not authorized to view this order' });
-        }
+        // The shared rule (patient, or approved clinician with a care link): a revoked doctor or an erased patient's
+        // order is no longer readable through the ordering-provider shortcut.
+        if (!await requirePatientClinicalAccess(req as any, res, order.patientId)) return;
 
         await writeAuditLog(user.id, order.patientId, 'VIEW_LAB_ORDER', `Viewed lab order: ${orderId}`, { region });
 

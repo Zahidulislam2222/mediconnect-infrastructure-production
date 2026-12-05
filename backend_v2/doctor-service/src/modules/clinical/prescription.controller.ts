@@ -316,7 +316,7 @@ export const createPrescription = async (req: Request, res: Response) => {
             response.warnings = interactionWarnings;
         }
         res.json(response);
-    } catch (error: any) { res.status(500).json({ error: error.message }); }
+    } catch (error: any) { safeError("Prescription request failed", error); res.status(500).json({ error: "The prescription request failed" }); }
 };
 
 export const getPrescriptions = async (req: Request, res: Response) => {
@@ -363,7 +363,7 @@ export const getPrescriptions = async (req: Request, res: Response) => {
             entry: enhancedPrescriptions.map((rx: any) => ({ resource: rx.resource || rx })),
             prescriptions: enhancedPrescriptions
         });
-    } catch (err: any) { res.status(500).json({ error: err.message }); }
+    } catch (err: any) { safeError("Prescription request failed", err); res.status(500).json({ error: "The prescription request failed" }); }
 };
 
 // A refill follows a hand-over, or a legacy refill request the retired pharmacy service recorded.

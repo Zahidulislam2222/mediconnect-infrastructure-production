@@ -12,7 +12,7 @@ import { PutCommand } from '@aws-sdk/lib-dynamodb';
 import { getRegionalClient } from '../../../shared/aws-config';
 import { writeAuditLog } from '../../../shared/audit';
 import { setting } from '../../../shared/settings';
-import { PATIENT_ROWS_TABLES, patientRowsCommand } from '../../../shared/patient-data-tables';
+import { PATIENT_ROWS_TABLES, allItems, patientRowsCommand } from '../../../shared/patient-data-tables';
 import { requirePatientClinicalAccess } from '../../../shared/patient-access-http';
 import { safeError } from '../../../shared/logger';
 
@@ -194,13 +194,8 @@ export const getEligibilityHistory = async (req: Request, res: Response) => {
         const db = getRegionalClient(region);
 
         // The live table is keyed by checkId with no patient index (T8-45): a paginated, filtered Scan.
-        const Items: any[] = [];
-        const command = patientRowsCommand(PATIENT_ROWS_TABLES.eligibilityChecks, patientId);
-        do {
-            const page: any = await db.send(command as any);
-            Items.push(...(page.Items || []));
-            command.input.ExclusiveStartKey = page.LastEvaluatedKey;
-        } while (command.input.ExclusiveStartKey);
+        const Items: any[] = await allItems(db as any, startKey =>
+            patientRowsCommand(PATIENT_ROWS_TABLES.eligibilityChecks, patientId, { consistent: false, startKey }));
 
         const checks = Items
             .sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())

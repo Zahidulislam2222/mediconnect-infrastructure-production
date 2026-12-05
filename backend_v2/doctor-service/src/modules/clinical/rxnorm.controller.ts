@@ -150,7 +150,7 @@ export const searchDrugs = async (req: Request, res: Response) => {
         });
     } catch (error: any) {
         safeError("RxNorm search failed", error.message);
-        res.status(502).json({ error: "RxNorm API unavailable", details: error.message });
+        res.status(502).json({ error: "RxNorm API unavailable" });
     }
 };
 
@@ -403,6 +403,6 @@ export const checkInteractions = async (req: Request, res: Response) => {
         });
     } catch (error: any) {
         safeError("Interaction check failed", error.message);
-        res.status(502).json({ error: "Drug interaction check failed", details: error.message });
+        res.status(502).json({ error: "Drug interaction check failed" });
     }
 };

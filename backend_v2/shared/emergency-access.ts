@@ -66,6 +66,18 @@ export const requestEmergencyAccess = async (req: Request, res: Response) => {
                 'Non-provider attempted emergency access request', { region, ipAddress: req.ip });
             return res.status(403).json({ error: 'Only authorized providers can request emergency access' });
         }
+        // Group membership alone is set at sign-up, before any verification: a doctor must also be APPROVED now.
+        if (!user.isAdmin) {
+            const doctor = await getRegionalClient(region).send(new GetCommand({
+                TableName: setting('DYNAMO_TABLE_DOCTORS'), Key: { doctorId: user.id },
+                ProjectionExpression: 'verificationStatus', ConsistentRead: true,
+            }));
+            if (doctor.Item?.verificationStatus !== 'APPROVED') {
+                await writeAuditLog(user.id, 'SYSTEM', 'EMERGENCY_ACCESS_DENIED',
+                    'Unapproved provider attempted emergency access request', { region, ipAddress: req.ip });
+                return res.status(403).json({ error: 'Only approved providers can request emergency access' });
+            }
+        }
 
         const { patientId, reasonCode, reasonText, durationMinutes } = req.body;
 

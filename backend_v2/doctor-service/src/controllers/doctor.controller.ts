@@ -12,7 +12,7 @@ import { PutCommand, GetCommand, UpdateCommand, ScanCommand, QueryCommand, Delet
 import { getRegionalClient, getRegionalS3Client, getRegionalRekognitionClient, getRegionalSNSClient, getRegionalSESClient, getRegionalCognitoClient } from '../../../shared/aws-config';
 import { encryptToken, decryptToken, encryptPHI, decryptPHI } from '../../../shared/kms-crypto';
 import { writeAuditLog } from '../../../shared/audit';
-import { PATIENT_ROWS_TABLES, rowPrimaryKey } from '../../../shared/patient-data-tables';
+import { PATIENT_ROWS_TABLES, allItems, rowPrimaryKey } from '../../../shared/patient-data-tables';
 import jwt from 'jsonwebtoken';
 import { GoogleAuth } from "google-auth-library";
 import { loadAnalyticsRow, loadAnalyticsRows, AnalyticsRow } from '../../../shared/analytics-sink';
@@ -334,7 +334,7 @@ export const updateDoctor = catchAsync(async (req: Request, res: Response) => {
     // Only a real change of name or specialization is a credential change. The settings page sends both with every
     // save, so an unchanged value must not suspend the doctor (a schedule save did, 2026-12-05: booking then 404).
     if (updates.name !== undefined || updates.specialization !== undefined) {
-        const current = (await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: id } }))).Item;
+        const current = (await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: id }, ConsistentRead: true }))).Item;
         if (!current) return res.status(404).json({ error: "Doctor not found" });
         if (updates.specialization !== undefined && updates.specialization === current.specialization) delete updates.specialization;
         if (updates.name !== undefined) {
@@ -813,6 +813,9 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         });
     }
 
+    // Sweep steps that failed: recorded on the doctor row and in the audit log, not only in the service log (T8-45).
+    const incompleteSweeps: string[] = [];
+
     try {
         // Mark doctor DELETED first (before cascade) — prevents active doctor with partial anonymization on crash
         const fhirResource = userCheck.Item.resource || {};
@@ -827,12 +830,12 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
             ExpressionAttributeValues: { ":status": "DELETED", ":safeFhir": fhirResource }
         }));
 
-        const apptQuery = await docClient.send(new QueryCommand({
+        const apptQuery = { Items: await allItems(docClient as any, ExclusiveStartKey => new QueryCommand({ ExclusiveStartKey,
             TableName: setting("TABLE_APPOINTMENTS"),
             IndexName: "DoctorIndex",
             KeyConditionExpression: "doctorId = :did",
             ExpressionAttributeValues: { ":did": id }
-        }));
+        })) };
 
         const doctorAppointments = apptQuery.Items || [];
 
@@ -882,15 +885,16 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         }
     } catch (sweepErr) {
         safeError("Doctor Appointment Sweep Failed", sweepErr);
+        incompleteSweeps.push("Doctor Appointment Sweep Failed");
     }
 
     try {
-        const txQuery = await docClient.send(new QueryCommand({
+        const txQuery = { Items: await allItems(docClient as any, ExclusiveStartKey => new QueryCommand({ ExclusiveStartKey,
             TableName: setting("TABLE_TRANSACTIONS"),
             IndexName: "DoctorIndex",
             KeyConditionExpression: "doctorId = :did",
             ExpressionAttributeValues: { ":did": id }
-        }));
+        })) };
 
         const transactions = txQuery.Items || [];
         for (const tx of transactions) {
@@ -913,16 +917,17 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         safeLog(`[GDPR] Anonymized ${transactions.length} financial transaction records.`);
     } catch (txErr) {
         safeError("Transaction Anonymization Failed", txErr);
+        incompleteSweeps.push("Transaction Anonymization Failed");
     }
 
     // ─── Graph-data cleanup: remove all DOCTOR# relationships ─────────────
     try {
         const graphTable = setting("TABLE_GRAPH");
-        const graphResult = await docClient.send(new QueryCommand({
+        const graphResult = { Items: await allItems(docClient as any, ExclusiveStartKey => new QueryCommand({ ExclusiveStartKey,
             TableName: graphTable,
             KeyConditionExpression: 'PK = :pk',
             ExpressionAttributeValues: { ':pk': `DOCTOR#${id}` }
-        }));
+        })) };
         const graphItems = graphResult.Items || [];
         // BatchWrite in chunks of 25 (DynamoDB limit)
         for (let i = 0; i < graphItems.length; i += 25) {
@@ -938,11 +943,11 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         safeLog(`[GDPR] Deleted ${graphItems.length} graph-data relationships for doctor ${id}.`);
 
         // Delete reverse graph-data entries (PATIENT#x → DOCTOR#id)
-        const reverseGraphScan = await docClient.send(new ScanCommand({
+        const reverseGraphScan = { Items: await allItems(docClient as any, ExclusiveStartKey => new ScanCommand({ ExclusiveStartKey,
             TableName: graphTable,
             FilterExpression: 'SK = :doctorSk',
             ExpressionAttributeValues: { ':doctorSk': `DOCTOR#${id}` }
-        }));
+        })) };
         if (reverseGraphScan.Items?.length) {
             const batches = [];
             for (let i = 0; i < reverseGraphScan.Items.length; i += 25) {
@@ -960,17 +965,18 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         }
     } catch (graphErr) {
         safeError("Graph-data cleanup failed", graphErr);
+        incompleteSweeps.push("Graph-data cleanup failed");
     }
 
     // ─── Prescriptions anonymization ──────────────────────────────────────
     try {
         const rxTable = setting("TABLE_PRESCRIPTIONS");
-        const rxResult = await docClient.send(new QueryCommand({
+        const rxResult = { Items: await allItems(docClient as any, ExclusiveStartKey => new QueryCommand({ ExclusiveStartKey,
             TableName: rxTable,
             IndexName: 'DoctorIndex',
             KeyConditionExpression: 'doctorId = :did',
             ExpressionAttributeValues: { ':did': id }
-        }));
+        })) };
         const prescriptions = rxResult.Items || [];
         for (const rx of prescriptions) {
             await docClient.send(new UpdateCommand({
@@ -987,16 +993,17 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         safeLog(`[GDPR] Anonymized ${prescriptions.length} prescription records.`);
     } catch (rxErr) {
         safeError("Prescription Anonymization Failed", rxErr);
+        incompleteSweeps.push("Prescription Anonymization Failed");
     }
 
     // ─── Lab orders anonymization ─────────────────────────────────────────
     try {
         const labTable = setting("TABLE_LAB_ORDERS");
-        const labResult = await docClient.send(new ScanCommand({
+        const labResult = { Items: await allItems(docClient as any, ExclusiveStartKey => new ScanCommand({ ExclusiveStartKey,
             TableName: labTable,
             FilterExpression: 'orderingProviderId = :did',
             ExpressionAttributeValues: { ':did': id }
-        }));
+        })) };
         const labOrders = labResult.Items || [];
         for (const lab of labOrders) {
             await docClient.send(new UpdateCommand({
@@ -1013,16 +1020,17 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         safeLog(`[GDPR] Anonymized ${labOrders.length} lab order records.`);
     } catch (labErr) {
         safeError("Lab Order Anonymization Failed", labErr);
+        incompleteSweeps.push("Lab Order Anonymization Failed");
     }
 
     // ─── Referrals anonymization ──────────────────────────────────────────
     try {
         const referralTable = setting("TABLE_REFERRALS");
-        const referralResult = await docClient.send(new ScanCommand({
+        const referralResult = { Items: await allItems(docClient as any, ExclusiveStartKey => new ScanCommand({ ExclusiveStartKey,
             TableName: referralTable,
             FilterExpression: 'requestingDoctorId = :did OR targetDoctorId = :did',
             ExpressionAttributeValues: { ':did': id }
-        }));
+        })) };
         const referrals = referralResult.Items || [];
         for (const ref of referrals) {
             const updates: string[] = ['lastUpdated = :now'];
@@ -1049,16 +1057,17 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         safeLog(`[GDPR] Anonymized ${referrals.length} referral records.`);
     } catch (refErr) {
         safeError("Referral Anonymization Failed", refErr);
+        incompleteSweeps.push("Referral Anonymization Failed");
     }
 
     // ─── Med-reconciliation anonymization ─────────────────────────────────
     try {
         const reconTable = setting("TABLE_MED_RECON");
-        const reconResult = await docClient.send(new ScanCommand({
+        const reconResult = { Items: await allItems(docClient as any, ExclusiveStartKey => new ScanCommand({ ExclusiveStartKey,
             TableName: reconTable,
             FilterExpression: 'performedBy = :did',
             ExpressionAttributeValues: { ':did': id }
-        }));
+        })) };
         const reconciliations = reconResult.Items || [];
         for (const recon of reconciliations) {
             await docClient.send(new UpdateCommand({
@@ -1075,15 +1084,16 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         safeLog(`[GDPR] Anonymized ${reconciliations.length} med-reconciliation records.`);
     } catch (reconErr) {
         safeError("Med-reconciliation Anonymization Failed", reconErr);
+        incompleteSweeps.push("Med-reconciliation Anonymization Failed");
     }
 
     // ─── Chat-history anonymization ───────────────────────────────────────
     try {
-        const chatScan = await docClient.send(new ScanCommand({
+        const chatScan = { Items: await allItems(docClient as any, ExclusiveStartKey => new ScanCommand({ ExclusiveStartKey,
             TableName: TABLE_NAMES.chatHistory,
             FilterExpression: 'senderId = :did',
             ExpressionAttributeValues: { ':did': id }
-        }));
+        })) };
         if (chatScan.Items?.length) {
             for (const msg of chatScan.Items) {
                 await docClient.send(new UpdateCommand({
@@ -1097,16 +1107,17 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         }
     } catch (chatErr) {
         safeError("Failed to anonymize doctor chat history", chatErr);
+        incompleteSweeps.push("Failed to anonymize doctor chat history");
     }
 
     // ─── eCR reports anonymization ────────────────────────────────────────
     try {
         const ecrTable = setting("TABLE_ECR");
-        const ecrResult = await docClient.send(new ScanCommand({
+        const ecrResult = { Items: await allItems(docClient as any, ExclusiveStartKey => new ScanCommand({ ExclusiveStartKey,
             TableName: ecrTable,
             FilterExpression: 'submittingDoctorId = :did',
             ExpressionAttributeValues: { ':did': id }
-        }));
+        })) };
         const ecrReports = ecrResult.Items || [];
         for (const ecr of ecrReports) {
             await docClient.send(new UpdateCommand({
@@ -1124,16 +1135,17 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         safeLog(`[GDPR] Anonymized ${ecrReports.length} eCR report records.`);
     } catch (ecrErr) {
         safeError("eCR Report Anonymization Failed", ecrErr);
+        incompleteSweeps.push("eCR Report Anonymization Failed");
     }
 
     // ─── ELR reports anonymization ────────────────────────────────────────
     try {
         const elrTable = setting("TABLE_ELR");
-        const elrResult = await docClient.send(new ScanCommand({
+        const elrResult = { Items: await allItems(docClient as any, ExclusiveStartKey => new ScanCommand({ ExclusiveStartKey,
             TableName: elrTable,
             FilterExpression: 'orderingProviderId = :did',
             ExpressionAttributeValues: { ':did': id }
-        }));
+        })) };
         const elrReports = elrResult.Items || [];
         for (const elr of elrReports) {
             await docClient.send(new UpdateCommand({
@@ -1150,6 +1162,7 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         safeLog(`[GDPR] Anonymized ${elrReports.length} ELR report records.`);
     } catch (elrErr) {
         safeError("ELR Report Anonymization Failed", elrErr);
+        incompleteSweeps.push("ELR Report Anonymization Failed");
     }
 
     // ─── BigQuery analytics_revenue + doctor_onboarding_logs cleanup ─────
@@ -1203,6 +1216,7 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         }
     } catch (bqErr) {
         safeError("BigQuery doctor data cleanup failed", bqErr);
+        incompleteSweeps.push("BigQuery doctor data cleanup failed");
     }
 
     const regionalS3 = getRegionalS3Client(region);
@@ -1214,7 +1228,7 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
     await docClient.send(new UpdateCommand({
         TableName: CONFIG.DYNAMO_TABLE,
         Key: { doctorId: id },
-        UpdateExpression: "SET #n = :del, #e = :del, #a = :null, bio = :null, phone = :null, address = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null",
+        UpdateExpression: "SET #n = :del, #e = :del, #a = :null, bio = :null, phone = :null, address = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, erasureIncompleteSteps = :inc",
         ExpressionAttributeNames: {
             "#n": "name",
             "#e": "email",
@@ -1222,9 +1236,14 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         },
         ExpressionAttributeValues: {
             ":del": "ANONYMIZED_GDPR",
-            ":null": null
+            ":null": null,
+            ":inc": incompleteSweeps
         }
     }));
+    if (incompleteSweeps.length > 0) {
+        await writeAuditLog(authUser.id, id, "DOCTOR_ERASURE_INCOMPLETE",
+            `Erasure steps to retry: ${incompleteSweeps.join('; ')}`, { region });
+    }
 
     // 3. TAG S3 FILES FOR 7-YEAR PURGE (Law 2026)
     const retentionTags = {
