@@ -64,10 +64,11 @@ export async function routeWebhookEvent(
             intentMeta = { ...((await lookups.invoiceSubscriptionMetadata(invoiceId)) ?? {}), ...intentMeta };
         }
         meta = { ...intentMeta, ...meta };
-        if (eventType.startsWith('charge.dispute.')) {
-            // Stripe creates disputes with empty metadata: give the dispute handler its bill and parties.
+        if (eventType.startsWith('charge.dispute.') || eventType === 'charge.refunded') {
+            // Stripe creates disputes with empty metadata, and an invoice (subscription) charge carries none of its
+            // own: give the handler its bill and parties, and planId so a subscription charge is recognised (T8-36).
             const copied: Metadata = { ...(obj.metadata ?? {}) };
-            for (const key of ['billId', 'patientId', 'doctorId'] as const) if (intentMeta[key] && !copied[key]) copied[key] = intentMeta[key];
+            for (const key of ['billId', 'patientId', 'doctorId', 'planId'] as const) if (intentMeta[key] && !copied[key]) copied[key] = intentMeta[key];
             obj.metadata = copied;
         }
     }

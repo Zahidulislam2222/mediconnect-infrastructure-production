@@ -63,3 +63,12 @@ test('preflight accepts DynamoDB table-name length boundaries', () => {
     assert.equal(run({ TABLE_PATIENTS: value }).status, 0);
   }
 });
+
+test('preflight refuses a Stripe API version other than the one the handlers are written for (T8-37)', () => {
+  // 2025-03-31 changed invoice/subscription shapes; any other date, even a well-formed one, must stop the release.
+  for (const version of ['2025-03-31.basil', '2024-06-20', '2023-10-15']) {
+    const result = run({ STRIPE_API_VERSION: version });
+    assert.equal(result.status, 1, `${version} accepted`);
+    assert.match(result.stderr, /invalid booking startup configuration/i);
+  }
+});

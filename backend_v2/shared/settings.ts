@@ -133,9 +133,18 @@ export function getWebhookSettings() {
     });
 }
 
+/**
+ * Protocol invariant (T8-37): the Stripe API version every handler is written for - the version the pinned SDK
+ * (stripe@14) types describe. Invoice/subscription shapes change from 2025-03-31, so another configured version, or a
+ * webhook endpoint sending another version, would be misread; both are refused instead.
+ */
+export const STRIPE_HANDLER_API_VERSION = '2023-10-16';
+
 export function getStripeSettings() {
     return z.object({
-        apiVersion: z.string().regex(/^\d{4}-\d{2}-\d{2}(?:\.[a-z]+)?$/),
+        apiVersion: z.literal(STRIPE_HANDLER_API_VERSION, {
+            errorMap: () => ({ message: `STRIPE_API_VERSION must be ${STRIPE_HANDLER_API_VERSION} (the version the handlers are written for)` }),
+        }),
         host: z.string().regex(/^[a-z0-9]+(?:[.-][a-z0-9]+)*$/),
         timeoutMs: z.coerce.number().int().positive(),
         maxNetworkRetries: z.coerce.number().int().nonnegative(),

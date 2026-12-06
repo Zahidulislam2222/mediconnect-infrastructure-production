@@ -80,7 +80,7 @@ function harness({ appointment = {}, refundRow = {}, withoutRefundRow = false, f
   const regions = [], notices = [];
   mock.method(aws, 'getSSMParameter', async name => name.includes('webhook') ? WEBHOOK_SECRET : 'sk_test_key');
   const effects = { audit: mock.method(audit, 'writeAuditLog', async () => {}), errors: mock.method(logger, 'safeError', () => {}) };
-  mock.method(billing, 'pushRevenueToBigQuery', async () => {});
+  effects.revenue = mock.method(billing, 'pushRevenueToBigQuery', async () => {});
   mock.method(billing, 'pushAppointmentToBigQuery', async () => {});
   mock.method(notifications, 'sendNotification', async notice => { notices.push(notice); });
   const decrypts = mock.method(kms, 'decryptPHI', async (fields, region) => {
@@ -135,8 +135,8 @@ function harness({ appointment = {}, refundRow = {}, withoutRefundRow = false, f
 
   const stripe = new Stripe('sk_test_key');
   let sequence = 0;
-  async function deliver(type, object, eventId = `evt_test_${++sequence}`) {
-    const payload = JSON.stringify({ id: eventId, object: 'event', type, data: { object } });
+  async function deliver(type, object, eventId = `evt_test_${++sequence}`, apiVersion = '2023-10-16') {
+    const payload = JSON.stringify({ id: eventId, object: 'event', type, api_version: apiVersion, data: { object } });
     const signature = stripe.webhooks.generateTestHeaderString({ payload, secret: WEBHOOK_SECRET });
     await listening;
     const response = await fetch(`http://127.0.0.1:${server.address().port}/webhook`, {
@@ -351,5 +351,52 @@ for (const state of ['succeeded', 'failed']) test(`refund ${state} arriving befo
     Object.assign(h.refundRow(), { refundId: refund.id, refundStatus: 'PENDING' });
     assert.equal((await h.deliver(type, refund, 'evt_test_early')).status, 200);
     assert.equal(h.apt().refundStatus, state === 'failed' ? 'REQUIRES_MANUAL_REFUND' : 'ISSUED');
+  } finally { mock.restoreAll(); }
+});
+
+// T3-4: refunds use one analytics convention (negative amount, type REFUND) and are counted once.
+const revenueRows = h => h.effects.revenue.mock.calls.map(call => call.arguments[0]);
+test('a refund issued by a MediConnect cancellation is not pushed again by charge.refunded (cancel path records it)', async () => {
+  for (const appointment of [{ cancellationId: 'claim-1', status: 'CANCELLED' }, { cancellationClaim: 'claim-1', status: 'CONFIRMED' }]) {
+    try {
+      const h = harness({ appointment });
+      const charge = { id: 'ch_test_cancel', amount: 5000, amount_refunded: 5000, refunded: true,
+        metadata: { appointmentId: 'test-apt', patientId: 'test-patient', billId: 'test-bill', region: 'EU' } };
+      assert.equal((await h.deliver('charge.refunded', charge)).status, 200);
+      assert.deepEqual(revenueRows(h), [], `no second refund row (${Object.keys(appointment)[0]})`);
+      assert.equal(h.chargeBill().status, 'REFUNDED', 'the ledger still records the refund');
+    } finally { mock.restoreAll(); }
+  }
+});
+
+test('a refund made outside MediConnect is pushed once as a negative REFUND; a later partial adds only the new part', async () => {
+  try {
+    const h = harness({ appointment: { status: 'CONFIRMED', refundId: undefined, refundStatus: undefined }, withoutRefundRow: true });
+    const base = { id: 'ch_test_dash', amount: 5000, metadata: { appointmentId: 'test-apt', patientId: 'test-patient', billId: 'test-bill', doctorId: 'test-doctor', region: 'EU' } };
+    assert.equal((await h.deliver('charge.refunded', { ...base, amount_refunded: 1000, refunded: false })).status, 200);
+    assert.equal((await h.deliver('charge.refunded', { ...base, amount_refunded: 5000, refunded: true })).status, 200);
+    assert.deepEqual(revenueRows(h).map(({ billId, amount, status, type }) => ({ billId, amount, status, type })), [
+      { billId: 'test-bill', amount: -10, status: 'PARTIALLY_REFUNDED', type: 'REFUND' },
+      { billId: 'test-bill', amount: -40, status: 'REFUNDED', type: 'REFUND' },
+    ]);
+    // A replayed snapshot adds nothing.
+    assert.equal((await h.deliver('charge.refunded', { ...base, amount_refunded: 5000, refunded: true })).status, 200);
+    assert.equal(revenueRows(h).length, 2);
+  } finally { mock.restoreAll(); }
+});
+
+test('an event rendered in another Stripe API version is refused for retry and changes nothing (T8-37)', async () => {
+  try {
+    const h = harness({ appointment: { status: 'CONFIRMED' }, withoutRefundRow: true });
+    const charge = { id: 'ch_test_version', amount: 5000, amount_refunded: 5000, refunded: true,
+      metadata: { appointmentId: 'test-apt', patientId: 'test-patient', billId: 'test-bill', region: 'EU' } };
+    const refused = await h.deliver('charge.refunded', charge, 'evt_test_version', '2025-03-31.basil');
+    assert.equal(refused.status, 503, 'Stripe retries while the endpoint version is fixed');
+    assert.equal(h.chargeBill().status, 'PAID', 'nothing recorded');
+    assert.equal(h.notices.length, 0);
+    assert.ok(h.effects.errors.mock.calls.some(call => /2025-03-31\.basil/.test(String(call.arguments[0]))), 'the mismatch is reported');
+    // The same event in the expected version is processed (claim not taken by the refused delivery).
+    assert.equal((await h.deliver('charge.refunded', charge, 'evt_test_version')).status, 200);
+    assert.equal(h.chargeBill().status, 'REFUNDED');
   } finally { mock.restoreAll(); }
 });

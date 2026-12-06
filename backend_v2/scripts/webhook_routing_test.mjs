@@ -92,3 +92,20 @@ test('a MediConnect payment without region is reported, not guessed; an unknown 
   assert.deepEqual(await routeWebhookEvent('payment_intent.succeeded', { object: 'payment_intent', metadata: { billId: 'test-bill', region: 'ap-south-1' } }, US, none),
     { kind: 'ignore', reason: 'UNSUPPORTED_REGION' });
 });
+
+// T8-36: an invoice (subscription) charge carries no metadata; its refund and dispute get the patient and plan copied
+// from the subscription so the handlers can freeze the right subscription and audit the right patient.
+test('a subscription charge refund or dispute gets the patient and plan copied from its subscription', async () => {
+  const intents = { pi_test_sub: { metadata: {}, invoice: 'in_test_sub' } };
+  const invoices = { in_test_sub: { patientId: 'test-patient', planId: 'test-plan', region: 'EU' } };
+  for (const [type, object] of [['charge.refunded', { object: 'charge', metadata: {}, payment_intent: 'pi_test_sub' }],
+    ['charge.dispute.created', { object: 'dispute', metadata: {}, payment_intent: 'pi_test_sub' }]]) {
+    assert.deepEqual(await routeWebhookEvent(type, object, EU, lookup(intents, invoices)), { kind: 'process', region: 'EU' }, type);
+    assert.equal(object.metadata.patientId, 'test-patient', `${type}: patient copied`);
+    assert.equal(object.metadata.planId, 'test-plan', `${type}: plan copied`);
+  }
+  // A payment intent's own metadata is never overwritten by the copy.
+  const own = { object: 'charge', metadata: { patientId: 'own-patient' }, payment_intent: 'pi_test_sub' };
+  await routeWebhookEvent('charge.refunded', own, EU, lookup(intents, invoices));
+  assert.equal(own.metadata.patientId, 'own-patient');
+});
