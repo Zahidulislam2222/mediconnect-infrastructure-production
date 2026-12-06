@@ -21,6 +21,8 @@ build/
 *.pem
 *.key
 *.json
+# IAM trust policies read by environments/prod/iam.tf (ARNs and conditions only, no secrets; T8-17)
+!environments/prod/iam_policies/*.json
 !backend_v2/shared/content/subscription.json
 !tsconfig.json
 !app.json

@@ -1,0 +1,20 @@
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Effect": "Allow",
+            "Principal": {
+                "Federated": "arn:aws:iam::950110266426:oidc-provider/eastus.oic.prod-aks.azure.com/678754f1-dc64-4a18-8ccb-58c3ec705230/b5e2854f-fb7e-4e28-a284-f6a3f63f6128/"
+            },
+            "Action": "sts:AssumeRoleWithWebIdentity",
+            "Condition": {
+                "StringEquals": {
+                    "eastus.oic.prod-aks.azure.com/678754f1-dc64-4a18-8ccb-58c3ec705230/b5e2854f-fb7e-4e28-a284-f6a3f63f6128/:aud": "api://AzureADTokenExchange"
+                },
+                "StringLike": {
+                    "eastus.oic.prod-aks.azure.com/678754f1-dc64-4a18-8ccb-58c3ec705230/b5e2854f-fb7e-4e28-a284-f6a3f63f6128/:sub": "system:serviceaccount:mediconnect-*:mediconnect-sa"
+                }
+            }
+        }
+    ]
+}

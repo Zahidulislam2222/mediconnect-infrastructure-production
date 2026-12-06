@@ -658,7 +658,21 @@ free_only_changes_20261204:
     live_done: "mediconnect-repo-eu created in europe-west3 2026-12-04 with the same cleanup policies; keep rule keep-phase3-release-20261012 reconciled from live into config/artifact-retention.json"
     reason: "EU Cloud Run pulls from the same location free; us-central1 -> europe-west3 transfer is billed (Artifact Registry pricing)"
     drift: "both repositories are live but outside Terraform state while gcp_billing_enabled=false (pre-existing for mediconnect-repo)"
-    pending: "delete registry images no serving revision needs after the release is verified (storage back under the 0.5 GiB free allowance)"
+    done_20261204: "all images deleted from both repositories after the release moved traffic; serving and tagged revisions keep Cloud Run's own copy (tagged October doctor revision cold-started from an image absent from the registry)"
+    note: "a new revision (even settings-only) needs its image in the registry again: re-push, deploy, delete"
+  release_20261204_free_01:
+    source: "7af80bf (fix/release-free-20261204)"
+    live: "patient, doctor, booking, communication in us-central1 and europe-west3 at 100 % on *-f01-7af80bf since 2026-12-04T04:38Z"
+    verified: "local exact-config start 8/8; staged Ready + health 8/8; template unchanged 8/8; health 8/8 and 401 without login 8/8 after switch; 0 errors/5xx"
+    failed: "rollback criterion for patient and communication: previous revisions lost their image copy when left untagged (Container import failed); doctor/booking keep p345-r3 tags"
+    unverified: "real encrypt/decrypt, prescription sign/verify and analytics load from live flows (need a signed-in synthetic patient and doctor)"
+    next: "KMS: delete 10 noncurrent SSE-KMS object versions, then schedule deletion of the 4 keys (30-day window)"
   startup_configuration:
     fixed: "MPI_SOUNDEX_GSI optional again (optionalSetting); communication model settings load on first use so unset paid model ids fail closed per call"
     gate: "scripts/startup_optional_config_test.mjs; exact-config image start with a local SSM stand-in before every Cloud Run stage"
+  least_privilege_t8_13:
+    branch: "fix/gcp-least-privilege-20261204 (stacked on fix/rx-verify-20261204)"
+    aws_live_done_20261204: "GitHubActionsRole: trust main branch only, AdministratorAccess/EKSClusterPolicy/ECR PowerUser detached, inline mediconnect-deploy-scope (ECR login + push to the 7 service repos, DescribeCluster); Azure-to-AWS-Bridge-Role AdministratorAccess detached; 7 PHI roles no longer trust the deleted EKS/AKS issuers (simulator: admin/data/secret implicitDeny)"
+    gcp_live_done_20261204: "new mediconnect-deployer (run.admin, artifactregistry.writer, actAs data-logger, github-pool repository binding); data-logger keeps bigquery.dataEditor, bigquery.jobUser, aiplatform.user only (editor, run.admin, secretmanager.admin, token creator, SA user, pubsub, firebase notifications removed); testIamPermissions as data-logger = BigQuery + Vertex only; BigQuery dry run DONE; 14/14 services health 200"
+    terraform: "gcp_iam.tf defines the deployer, runtime and deployer roles and bindings; github provider condition matched to live; import of the live objects pending (owner)"
+    pending: "after merge: set secrets.GCP_SERVICE_ACCOUNT_EMAIL to mediconnect-deployer (until then a re-enabled main workflow fails closed: data-logger cannot deploy); one runtime identity per service; delete 3 roles that trust only deleted issuers (P2)"

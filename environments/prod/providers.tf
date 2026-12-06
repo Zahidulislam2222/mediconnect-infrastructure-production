@@ -48,10 +48,12 @@ provider "aws" {
   default_tags { tags = local.default_tags }
 }
 
+# Application Default Credentials of the person running Terraform (gcloud auth application-default login).
+# The former gcp_key.json was a user-managed key of the runtime identity data-logger, which since 2026-12-04 holds
+# only BigQuery and Vertex AI roles (T8-13) and can no longer manage this project.
 provider "google" {
-  project     = var.gcp_project_id
-  region      = var.gcp_region
-  credentials = file("gcp_key.json")
+  project = var.gcp_project_id
+  region  = var.gcp_region
 }
 
 provider "azurerm" {
