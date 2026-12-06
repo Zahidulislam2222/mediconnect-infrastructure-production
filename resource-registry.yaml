@@ -98,6 +98,7 @@ dynamodb:
     app_files: [backend_v2/patient-service, legacy_lambdas/mediconnect-get-patients]
     env_var: DYNAMO_TABLE
     env_aliases: [TABLE_PATIENTS, DYNAMO_TABLE_PATIENTS]
+    runtime_access: "comm-role inline phase4-care-link-reads: GetItem (T8-52 clinical AI care-link check, 2026-12-06)"
     status: OK
 
   - name: mediconnect-doctors
@@ -105,6 +106,7 @@ dynamodb:
     app_files: [backend_v2/doctor-service, legacy_lambdas/mediconnect-get-doctors, legacy_lambdas/mediconnect-create-doctor]
     env_var: DYNAMO_TABLE_DOCTORS
     env_aliases: [TABLE_DOCTORS]
+    runtime_access: "comm-role inline phase4-care-link-reads: GetItem (T8-52 clinical AI care-link check, 2026-12-06)"
     status: OK
 
   - name: mediconnect-appointments
@@ -342,8 +344,9 @@ dynamodb:
 
   - name: mediconnect-subscriptions
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
-    app_files: [backend_v2/shared/subscription.ts, backend_v2/booking-service]
+    app_files: [backend_v2/shared/subscription.ts, backend_v2/booking-service, backend_v2/admin-service/routers/subscriptions.py]
     env_var: TABLE_SUBSCRIPTIONS
+    runtime_access: "admin-role inline phase4-admin-subscriptions: Scan/GetItem/UpdateItem (T4-5, Phase 4 release 2026-12-06)"
     status: ACTIVE_REGIONAL
     live_verification: "Owner-authorized creation completed in both regions; all120 native table-contract checks passed; follow-up targeted plan zero changes"
 
@@ -356,15 +359,17 @@ dynamodb:
 
   - name: mediconnect-chat-sessions
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
-    app_files: [backend_v2/communication-service]
+    app_files: [backend_v2/communication-service, backend_v2/shared/patient-data-tables.ts, backend_v2/patient-service/src/controllers/patient.controller.ts]
     env_var: TABLE_CHAT_SESSIONS
+    runtime_access: "comm-role inline assistant-chatbot-tables; patient-role inline phase4-assistant-data-rights: Query (table + PatientIndex)/DeleteItem for export and erasure (T4-3)"
     status: ACTIVE_REGIONAL
     live_verification: "Owner-authorized creation completed in both regions; all120 native table-contract checks passed; follow-up targeted plan zero changes"
 
   - name: mediconnect-chatbot-usage
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
-    app_files: [backend_v2/communication-service]
+    app_files: [backend_v2/communication-service, backend_v2/shared/patient-data-tables.ts, backend_v2/patient-service/src/controllers/patient.controller.ts]
     env_var: TABLE_CHATBOT_USAGE
+    runtime_access: "comm-role inline assistant-chatbot-tables; patient-role inline phase4-assistant-data-rights: Query/DeleteItem for export and erasure (T4-3)"
     status: ACTIVE_REGIONAL
     live_verification: "Owner-authorized creation completed in both regions; all120 native table-contract checks passed; follow-up targeted plan zero changes"
 
