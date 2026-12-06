@@ -169,7 +169,7 @@ def test_suspend_doctor_success(mock_get_table, mock_audit, client, mock_require
 def test_reactivate_suspended_doctor_conditionally(mock_get_table, mock_audit, client, mock_require_admin):
     """A suspended doctor is reactivated, and the write is conditioned on the status still being SUSPENDED."""
     mock_table = MagicMock()
-    mock_table.get_item.return_value = {"Item": {"doctorId": "d1", "verificationStatus": "SUSPENDED"}}
+    mock_table.get_item.return_value = {"Item": {"doctorId": "d1", "verificationStatus": "SUSPENDED", "statusBeforeSuspension": "APPROVED"}}
     mock_get_table.return_value = mock_table
 
     response = client.post("/api/v1/admin/users/doctors/d1/reactivate", json={"reason": "Review complete"})
@@ -251,7 +251,7 @@ def test_suspend_doctor_conditionally(mock_get_table, mock_audit, client, mock_r
     mock_get_table.return_value = mock_table
     assert client.post("/api/v1/admin/users/doctors/d1/suspend", json={"reason": "Policy violation"}).status_code == 200
     kwargs = mock_table.update_item.call_args.kwargs
-    assert kwargs["ConditionExpression"] == NOT_ERASED_CONDITION
+    assert kwargs["ConditionExpression"] == f"{NOT_ERASED_CONDITION} AND verificationStatus = :prior"
     # The shared rule itself: the row exists, has no erasure marker and is not DELETED.
     for clause in ("attribute_exists(doctorId)", "attribute_not_exists(erasureStartedAt)", "verificationStatus <> :erased"):
         assert clause in NOT_ERASED_CONDITION
@@ -260,5 +260,65 @@ def test_suspend_doctor_conditionally(mock_get_table, mock_audit, client, mock_r
     mock_audit.reset_mock()
     mock_table.update_item.side_effect = ClientError(
         {"Error": {"Code": "ConditionalCheckFailedException", "Message": "The conditional request failed"}}, "UpdateItem")
+    # Erased meanwhile: the re-read shows the erasure -> 404; any other concurrent change -> 409. Never audited.
+    mock_table.get_item.side_effect = [{"Item": {"doctorId": "d1", "verificationStatus": "APPROVED"}},
+                                       {"Item": {"doctorId": "d1", "verificationStatus": "DELETED"}}]
     assert client.post("/api/v1/admin/users/doctors/d1/suspend", json={"reason": "Policy violation"}).status_code == 404
+    mock_table.get_item.side_effect = None
+    assert client.post("/api/v1/admin/users/doctors/d1/suspend", json={"reason": "Policy violation"}).status_code == 409
     mock_audit.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# T8-66 (owner decision 2026-12-06): reactivation restores the status held before the suspension
+# ---------------------------------------------------------------------------
+
+@patch("routers.users.write_audit_log", new_callable=AsyncMock)
+@patch("routers.users.get_table")
+def test_suspend_records_prior_status_and_resuspend_keeps_it(mock_get_table, mock_audit, client, mock_require_admin):
+    mock_table = MagicMock()
+    mock_get_table.return_value = mock_table
+    mock_table.get_item.return_value = {"Item": {"doctorId": "d1", "verificationStatus": "UNVERIFIED"}}
+    assert client.post("/api/v1/admin/users/doctors/d1/suspend", json={"reason": "Investigation"}).status_code == 200
+    kwargs = mock_table.update_item.call_args.kwargs
+    assert "statusBeforeSuspension = :prior" in kwargs["UpdateExpression"]
+    assert kwargs["ExpressionAttributeValues"][":prior"] == "UNVERIFIED"
+
+    mock_table.get_item.return_value = {"Item": {"doctorId": "d1", "verificationStatus": "SUSPENDED", "statusBeforeSuspension": "UNVERIFIED"}}
+    assert client.post("/api/v1/admin/users/doctors/d1/suspend", json={"reason": "New reason"}).status_code == 200
+    kwargs = mock_table.update_item.call_args.kwargs
+    assert "statusBeforeSuspension" not in kwargs["UpdateExpression"], "a repeated suspend never records SUSPENDED as the prior status"
+
+
+@patch("routers.users.write_audit_log", new_callable=AsyncMock)
+@patch("routers.users.get_table")
+def test_suspend_row_without_status_is_fenced_on_absence(mock_get_table, mock_audit, client, mock_require_admin):
+    mock_table = MagicMock()
+    mock_get_table.return_value = mock_table
+    mock_table.get_item.return_value = {"Item": {"doctorId": "d1"}}
+    assert client.post("/api/v1/admin/users/doctors/d1/suspend", json={"reason": "Investigation"}).status_code == 200
+    kwargs = mock_table.update_item.call_args.kwargs
+    assert kwargs["ConditionExpression"].endswith("AND attribute_not_exists(verificationStatus)")
+    assert "statusBeforeSuspension" not in kwargs["UpdateExpression"]
+
+
+@pytest.mark.parametrize("item, restored", [
+    ({"statusBeforeSuspension": "UNVERIFIED"}, "UNVERIFIED"),
+    ({"statusBeforeSuspension": "PENDING", "isIdentityVerified": True}, "PENDING"),
+    ({"isIdentityVerified": True}, "APPROVED"),
+    ({}, "UNVERIFIED"),
+    ({"statusBeforeSuspension": "DELETED", "isIdentityVerified": True}, "APPROVED"),
+])
+@patch("routers.users.write_audit_log", new_callable=AsyncMock)
+@patch("routers.users.get_table")
+def test_reactivate_restores_prior_status(mock_get_table, mock_audit, item, restored, client, mock_require_admin):
+    """A recorded prior status is restored; a legacy row (none recorded) is approved only if identity-verified."""
+    mock_table = MagicMock()
+    mock_get_table.return_value = mock_table
+    mock_table.get_item.return_value = {"Item": {"doctorId": "d1", "verificationStatus": "SUSPENDED", **item}}
+    response = client.post("/api/v1/admin/users/doctors/d1/reactivate", json={"reason": "Review complete"})
+    assert response.status_code == 200
+    assert response.json()["verificationStatus"] == restored
+    kwargs = mock_table.update_item.call_args.kwargs
+    assert kwargs["ExpressionAttributeValues"][":s"] == restored
+    assert "statusBeforeSuspension" in kwargs["UpdateExpression"].split("REMOVE", 1)[1]

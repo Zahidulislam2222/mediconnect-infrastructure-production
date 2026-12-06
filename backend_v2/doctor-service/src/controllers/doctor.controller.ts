@@ -232,7 +232,19 @@ const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : 
         SimilarityThreshold: 80
     });
 
-    const aiResponse = await regionalRek.send(compareCmd);
+    let aiResponse;
+    try {
+        aiResponse = await regionalRek.send(compareCmd);
+    } catch (error) {
+        // T8-69: the comparison failed after this request replaced the ID card; if erasure ran meanwhile, that card is
+        // the retained legal record and must get its retention tags back before the error propagates.
+        if (idImage) {
+            const latest = await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: userId } }))
+                .catch(() => undefined);
+            if (!latest || isErasedRow(latest.Item)) await applyErasureFileRules(regionalS3, bucketName, { idCardKey });
+        }
+        throw error;
+    }
     if (!aiResponse.FaceMatches || aiResponse.FaceMatches.length === 0) {
         if (idImage) {
             // No write follows, so nothing refuses an erased doctor here: if erasure ran meanwhile, the upload replaced
@@ -253,7 +265,8 @@ const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : 
         await docClient.send(new UpdateCommand({
             TableName: CONFIG.DYNAMO_TABLE,
             Key: { doctorId: userId },
-            UpdateExpression: "set avatar = :a, isIdentityVerified = :v, identityStatus = :s, #g = :g, #res.#gen = :g",
+            // T8-60: the ID-check selfie is identity evidence, never a profile photo: kept under identitySelfieKey.
+            UpdateExpression: "set identitySelfieKey = :a, isIdentityVerified = :v, identityStatus = :s, #g = :g, #res.#gen = :g",
             ConditionExpression: NOT_ERASED_CONDITION,
             ExpressionAttributeNames: { "#g": "gender", "#res": "resource", "#gen": "gender" },
             ExpressionAttributeValues: { ':a': selfieKey, ':v': true, ':s': "VERIFIED", ':g': gender, ':erasedStatus': ERASED_STATUS }
@@ -272,13 +285,17 @@ const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : 
     return res.json({ verified: true, message: "Doctor Identity Verified" });
 });
 
-/** Fields any signed-in user may see about a doctor: the booking card (T8-53). One list for getDoctors and getDoctor. */
-async function publicDoctorCard(doc: any, name: string, region: string) {
+/**
+ * Fields any signed-in user may see about a doctor: the booking card (T8-53). One list for getDoctors and getDoctor.
+ * T8-60 (owner decision 2026-12-06): no doctor photo is public; the card carries avatar null and clients show initials.
+ * Rows verified before T8-60 hold the ID-check selfie in avatar, which this also keeps private.
+ */
+async function publicDoctorCard(doc: any, name: string, _region: string) {
     return {
         doctorId: doc.doctorId,
         name,
         specialization: doc.specialization,
-        avatar: await signAvatarUrl(doc.avatar, region),
+        avatar: null,
         bio: doc.bio,
         consultationFee: doc.consultationFee,
         verificationStatus: doc.verificationStatus,
@@ -301,6 +318,8 @@ const NOT_ERASED_CONDITION = 'attribute_exists(doctorId) AND attribute_not_exist
 /** The same rule for a row already read (early checks before uploads). */
 const isErasedRow = (row: Record<string, any> | undefined) => !row || row.verificationStatus === ERASED_STATUS || row.erasureStartedAt !== undefined;
 const isErasedOrMissing = (error: any) => error?.name === 'ConditionalCheckFailedException';
+/** S3's answer for an object that does not exist (tagging a key never uploaded). */
+const isMissingObject = (error: any) => error?.name === 'NoSuchKey' || error?.Code === 'NoSuchKey' || error?.$metadata?.httpStatusCode === 404;
 // S3 lifecycle tags of an erased doctor's files (bucket rules key on them): the ID card and diploma are legal records
 // kept 7 years; face photos are biometric and deleted.
 const LEGAL_RETENTION_TAGS = { Tagging: { TagSet: [{ Key: "Status", Value: "Deleted" }, { Key: "RetentionPeriod", Value: "7Years" }] } };
@@ -923,14 +942,24 @@ export const requestDoctorClosure = catchAsync(async (req: Request, res: Respons
         return res.status(403).json({ error: "You can only request closure for your own account." });
     }
 
+    // T8-66: keep the status held at the request (statusBeforeClosure) so that an admin who rejects the closure
+    // restores it instead of approving the doctor. The write is fenced on the status read: a concurrent change is a 409.
+    const prior = userCheck.Item.verificationStatus;
     const closureWrite = await docClient.send(new UpdateCommand({
         TableName: CONFIG.DYNAMO_TABLE,
         Key: { doctorId: id },
-        UpdateExpression: "SET closureStatus = :p, verificationStatus = :s",
-        ConditionExpression: NOT_ERASED_CONDITION,
-        ExpressionAttributeValues: { ":p": PENDING_CLOSURE_STATUS, ":s": SUSPENDED_STATUS, ":erasedStatus": ERASED_STATUS }
-    })).catch((error: any) => { if (isErasedOrMissing(error)) return 'erased'; throw error; });
+        UpdateExpression: prior === undefined ? "SET closureStatus = :p, verificationStatus = :s"
+            : "SET closureStatus = :p, verificationStatus = :s, statusBeforeClosure = :prior",
+        ConditionExpression: `${NOT_ERASED_CONDITION} AND ${prior === undefined ? 'attribute_not_exists(verificationStatus)' : 'verificationStatus = :prior'}`,
+        ExpressionAttributeValues: { ":p": PENDING_CLOSURE_STATUS, ":s": SUSPENDED_STATUS, ":erasedStatus": ERASED_STATUS,
+            ...(prior === undefined ? {} : { ":prior": prior }) }
+    })).catch(async (error: any) => {
+        if (!isErasedOrMissing(error)) throw error;
+        const current = (await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: id }, ConsistentRead: true }))).Item;
+        return isErasedRow(current) ? 'erased' : 'changed';
+    });
     if (closureWrite === 'erased') return res.status(404).json({ error: 'Doctor not found' });
+    if (closureWrite === 'changed') return res.status(409).json({ error: 'Account status changed; please retry' });
 
     await writeAuditLog(authUser.sub, authUser.sub, "REQUEST_CLOSURE", "Doctor requested account closure", { region: extractRegion(req), ipAddress: req.ip });
 
@@ -990,7 +1019,7 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         await docClient.send(new UpdateCommand({
             TableName: CONFIG.DYNAMO_TABLE,
             Key: { doctorId: id },
-            UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, bio = :null, phone = :null, address = :null, gender = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, practitionerRole = :null, erasureIncompleteSteps = :running, erasureStartedAt = :started",
+            UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, identitySelfieKey = :null, bio = :null, phone = :null, address = :null, gender = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, practitionerRole = :null, erasureIncompleteSteps = :running, erasureStartedAt = :started",
             ConditionExpression: "attribute_not_exists(erasureStartedAt) OR erasureStartedAt < :stale",
             ExpressionAttributeNames: { "#v": "verificationStatus", "#res": "resource", "#n": "name", "#e": "email", "#a": "avatar" },
             ExpressionAttributeValues: {
@@ -1426,13 +1455,19 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
             if (exactDiplomaKey) legalRecords.push(exactDiplomaKey);
         }
 
+        // T8-69: one try per file, so a file that was never uploaded (NoSuchKey: nothing to retain) or one failure
+        // does not stop the others; a real failure is recorded as incomplete for the retry.
+        let taggingFailed = false;
         for (const key of legalRecords) {
-            await regionalS3.send(new PutObjectTaggingCommand({
-                Bucket: bucketName,
-                Key: key,
-                ...retentionTags
-            }));
+            try {
+                await regionalS3.send(new PutObjectTaggingCommand({ Bucket: bucketName, Key: key, ...retentionTags }));
+            } catch (error: any) {
+                if (isMissingObject(error)) continue;
+                taggingFailed = true;
+                safeError("Credential retention tagging failed", error);
+            }
         }
+        if (taggingFailed) incompleteSweeps.push("Credential retention tagging failed");
     } catch (e) { safeLog("Credential tagging failed"); incompleteSweeps.push("Credential retention tagging failed"); }
 
     // 4. DELETE BIOMETRIC DATA (Face Photos) IMMEDIATELY
@@ -1441,11 +1476,28 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         const biometricTags = BIOMETRIC_TAGS;
 
         const photos = [`doctor/${id}/profile_picture.jpg`, `doctor/${id}/profile_picture.png`, `doctor/${id}/selfie_verified.jpg`, `doctor/${id}/selfie_verified.png` ];
-        for (const key of photos) {
-            // First tag it as biometric (extra safety) then delete
-            await regionalS3.send(new PutObjectTaggingCommand({ Bucket: bucketName, Key: key, ...biometricTags }));
-            await regionalS3.send(new DeleteObjectCommand({ Bucket: bucketName, Key: key }));
+        // T8-69: an uploaded profile photo can live under another name; include the row's own photo keys.
+        for (const stored of [userCheck.Item.avatar, userCheck.Item.identitySelfieKey]) {
+            if (typeof stored === 'string' && stored.startsWith(`doctor/${id}/`) && !photos.includes(stored)) photos.push(stored);
         }
+        // T8-69: one try per photo. Tag first (the bucket's biometric rule also catches it), then delete; a photo that
+        // does not exist needs no deletion, and one failure does not leave the remaining photos in place.
+        let deletionFailed = false;
+        for (const key of photos) {
+            try {
+                await regionalS3.send(new PutObjectTaggingCommand({ Bucket: bucketName, Key: key, ...biometricTags }));
+            } catch (error: any) {
+                if (isMissingObject(error)) continue;
+                safeError("Biometric tagging failed; deleting anyway", error);
+            }
+            try {
+                await regionalS3.send(new DeleteObjectCommand({ Bucket: bucketName, Key: key }));
+            } catch (error) {
+                deletionFailed = true;
+                safeError("Biometric deletion failed", error);
+            }
+        }
+        if (deletionFailed) incompleteSweeps.push("Biometric photo deletion failed");
     } catch (e) { safeLog("Biometric deletion failed"); incompleteSweeps.push("Biometric photo deletion failed"); }
 
     try {
@@ -1505,7 +1557,7 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         await docClient.send(new UpdateCommand({
             TableName: CONFIG.DYNAMO_TABLE,
             Key: { doctorId: id },
-            UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, bio = :null, phone = :null, address = :null, gender = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, practitionerRole = :null, erasureIncompleteSteps = :inc",
+            UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, identitySelfieKey = :null, bio = :null, phone = :null, address = :null, gender = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, practitionerRole = :null, erasureIncompleteSteps = :inc",
             ExpressionAttributeNames: { "#v": "verificationStatus", "#res": "resource", "#n": "name", "#e": "email", "#a": "avatar" },
             ExpressionAttributeValues: { ":status": ERASED_STATUS, ":safeFhir": anonymizedResource, ":del": "ANONYMIZED_GDPR", ":null": null, ":inc": incompleteSweeps }
         }));

@@ -223,29 +223,50 @@ async def suspend_doctor(
     region: str = Query("us-east-1"),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
-    """Suspend a doctor account. An erased doctor is never suspended (T8-62: suspend then reactivate would undo it)."""
+    """Suspend a doctor account. An erased doctor is never suspended (T8-62: suspend then reactivate would undo it).
+
+    T8-66 (owner decision 2026-12-06): the status held before the suspension is kept in statusBeforeSuspension so that
+    reactivation restores it (an unverified doctor is not approved by a suspend/reactivate cycle). Suspending an already
+    suspended doctor updates the reason only and keeps the recorded prior status. The write is conditioned on the
+    status read, so a concurrent change is answered 409 instead of recording a stale prior status.
+    """
     table = get_table(TABLE_DOCTORS, region)
 
     response = table.get_item(Key={"doctorId": doctor_id})
-    if is_erased(response.get("Item")):
+    item = response.get("Item")
+    if is_erased(item):
         raise HTTPException(status_code=404, detail="Doctor not found")
 
+    prior = item.get("verificationStatus")
+    already_suspended = prior == SUSPENDED_DOCTOR_STATUS
+    values = {
+        ":s": SUSPENDED_DOCTOR_STATUS,
+        ":erased": ERASED_DOCTOR_STATUS,
+        ":now": datetime.now(timezone.utc).isoformat(),
+        ":admin": admin["id"],
+        ":reason": body.reason,
+    }
+    update = "SET verificationStatus = :s, suspendedAt = :now, suspendedBy = :admin, suspendReason = :reason"
+    if prior is None:
+        fence = "attribute_not_exists(verificationStatus)"
+    else:
+        fence = "verificationStatus = :prior"
+        values[":prior"] = prior
+    if not already_suspended and prior is not None:
+        update += ", statusBeforeSuspension = :prior"
     try:
         table.update_item(
             Key={"doctorId": doctor_id},
-            UpdateExpression="SET verificationStatus = :s, suspendedAt = :now, suspendedBy = :admin, suspendReason = :reason",
-            ConditionExpression=NOT_ERASED_CONDITION,
-            ExpressionAttributeValues={
-                ":s": SUSPENDED_DOCTOR_STATUS,
-                ":erased": ERASED_DOCTOR_STATUS,
-                ":now": datetime.now(timezone.utc).isoformat(),
-                ":admin": admin["id"],
-                ":reason": body.reason,
-            },
+            UpdateExpression=update,
+            ConditionExpression=f"{NOT_ERASED_CONDITION} AND {fence}",
+            ExpressionAttributeValues=values,
         )
     except ClientError as error:
         if is_condition_failure(error):
-            raise HTTPException(status_code=404, detail="Doctor not found") from error
+            current = table.get_item(Key={"doctorId": doctor_id}).get("Item")
+            if is_erased(current):
+                raise HTTPException(status_code=404, detail="Doctor not found") from error
+            raise HTTPException(status_code=409, detail="Doctor status changed; retry") from error
         raise
 
     await write_audit_log(
@@ -263,7 +284,10 @@ async def reactivate_doctor(
     region: str = Query("us-east-1"),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
-    """Reactivate a suspended doctor account.
+    """Reactivate a suspended doctor account, restoring the status recorded at suspension (T8-66).
+
+    A row suspended before T8-66 has no recorded status: it returns to APPROVED only if the doctor's identity was
+    verified, otherwise to UNVERIFIED, so reactivation never approves an unverified doctor.
 
     Only a SUSPENDED doctor can be reactivated (T8-62): an erased (DELETED) doctor must never be set back to APPROVED,
     which would put the anonymized row back into the patient booking list. The check is repeated as a condition on the
@@ -275,16 +299,21 @@ async def reactivate_doctor(
     if is_erased(response.get("Item")):
         raise HTTPException(status_code=404, detail="Doctor not found")
 
-    if response["Item"].get("verificationStatus") != SUSPENDED_DOCTOR_STATUS:
+    item = response["Item"]
+    if item.get("verificationStatus") != SUSPENDED_DOCTOR_STATUS:
         raise HTTPException(status_code=400, detail="Doctor is not suspended")
+    restored = item.get("statusBeforeSuspension")
+    if restored in (None, SUSPENDED_DOCTOR_STATUS, ERASED_DOCTOR_STATUS):
+        restored = "APPROVED" if item.get("isIdentityVerified") is True else "UNVERIFIED"
 
     try:
         table.update_item(
             Key={"doctorId": doctor_id},
-            UpdateExpression="SET verificationStatus = :s, reactivatedAt = :now, reactivatedBy = :admin REMOVE suspendedAt, suspendedBy, suspendReason",
+            UpdateExpression="SET verificationStatus = :s, reactivatedAt = :now, reactivatedBy = :admin "
+                             "REMOVE suspendedAt, suspendedBy, suspendReason, statusBeforeSuspension",
             ConditionExpression="attribute_not_exists(erasureStartedAt) AND verificationStatus = :suspended",
             ExpressionAttributeValues={
-                ":s": "APPROVED",
+                ":s": restored,
                 ":suspended": SUSPENDED_DOCTOR_STATUS,
                 ":now": datetime.now(timezone.utc).isoformat(),
                 ":admin": admin["id"],
@@ -300,4 +329,4 @@ async def reactivate_doctor(
         f"Doctor reactivated: {body.reason}", region
     )
 
-    return {"message": "Doctor account reactivated", "doctorId": doctor_id}
+    return {"message": "Doctor account reactivated", "doctorId": doctor_id, "verificationStatus": restored}

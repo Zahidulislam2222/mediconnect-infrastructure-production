@@ -155,17 +155,24 @@ async def reject_closure(
     if is_erased(response.get("Item")):
         raise HTTPException(status_code=404, detail="Doctor not found")
 
-    if response["Item"].get("closureStatus") != PENDING_CLOSURE_STATUS:
+    item = response["Item"]
+    if item.get("closureStatus") != PENDING_CLOSURE_STATUS:
         raise HTTPException(status_code=400, detail="Doctor does not have a pending closure request")
+    # T8-66: restore the status held when the closure was requested (doctor-service records statusBeforeClosure);
+    # a doctor who was suspended by an admin stays suspended. A request made before T8-66 has none recorded: the
+    # doctor returns to APPROVED only if identity-verified, otherwise to UNVERIFIED.
+    restored = item.get("statusBeforeClosure")
+    if restored in (None, ERASED_DOCTOR_STATUS):
+        restored = "APPROVED" if item.get("isIdentityVerified") is True else "UNVERIFIED"
 
     try:
         table.update_item(
             Key={"doctorId": doctor_id},
-            UpdateExpression="SET closureStatus = :removed, verificationStatus = :s, closureRejectedAt = :now, closureRejectedBy = :admin, closureRejectionReason = :reason REMOVE closureApprovedAt, closureApprovedBy",
+            UpdateExpression="SET closureStatus = :removed, verificationStatus = :s, closureRejectedAt = :now, closureRejectedBy = :admin, closureRejectionReason = :reason REMOVE closureApprovedAt, closureApprovedBy, statusBeforeClosure",
             ConditionExpression=CLOSURE_DECISION_CONDITION,
             ExpressionAttributeValues={
                 ":removed": "REJECTED",
-                ":s": "APPROVED",
+                ":s": restored,
                 ":pending": PENDING_CLOSURE_STATUS,
                 ":erased": ERASED_DOCTOR_STATUS,
                 ":now": datetime.now(timezone.utc).isoformat(),
@@ -184,6 +191,7 @@ async def reject_closure(
     )
 
     return {
-        "message": "Closure request rejected. Doctor account reactivated.",
+        "message": "Closure request rejected. Doctor account status restored.",
         "doctorId": doctor_id,
+        "verificationStatus": restored,
     }

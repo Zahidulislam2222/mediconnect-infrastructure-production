@@ -23,7 +23,7 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
-from routers import users, analytics, audit, system, closures
+from routers import users, analytics, audit, system, closures, subscriptions
 
 logger = logging.getLogger("admin-service")
 
@@ -156,6 +156,8 @@ app.include_router(analytics.router, prefix="/api/v1/admin/analytics", tags=["An
 app.include_router(audit.router, prefix="/api/v1/admin/audit", tags=["Audit"])
 app.include_router(system.router, prefix="/api/v1/admin/system", tags=["System"])
 app.include_router(closures.router, prefix="/api/v1/admin/closures", tags=["Closures"])
+# T4-5 (owner decision 2026-12-06): subscription admin and fraud monitoring.
+app.include_router(subscriptions.router, prefix="/api/v1/admin", tags=["Subscriptions"])
 
 # ─── Health Checks (unauthenticated for K8s probes) ─────────────────────
 @app.get("/health")

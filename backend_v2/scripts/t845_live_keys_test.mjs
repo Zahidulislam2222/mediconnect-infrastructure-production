@@ -295,6 +295,8 @@ function app(routes) {
     next();
   });
   for (const [method, path, ...handlers] of routes) server[method](path, ...handlers);
+  // Like the services' own error middleware: an unhandled error answers JSON 500 (no stack, no details).
+  server.use((_err, _req, res, _next) => res.status(500).json({ error: 'Internal Server Error' }));
   return server;
 }
 async function call(server, method, path, user, body) {
@@ -637,6 +639,31 @@ function prepareErasure() {
   return app([['delete', '/doctors/:id', doctorController.deleteDoctor]]);
 }
 
+// T8-69: one missing or failing file no longer stops the erasure's file sweep.
+test('doctor erasure: missing files are skipped, one failing photo does not stop the rest, real failures are recorded', async () => {
+  const server = prepareErasure();
+  const doctor = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(row => row.doctorId === DOCTOR);
+  Object.assign(doctor, { avatar: `doctor/${DOCTOR}/uploaded-photo.webp`, identitySelfieKey: `doctor/${DOCTOR}/selfie_verified.jpg` });
+  const present = new Set([`doctor/${DOCTOR}/selfie_verified.jpg`, `doctor/${DOCTOR}/uploaded-photo.webp`, `doctor/${DOCTOR}/profile_picture.png`]);
+  const files = [];
+  mock.method(services[0].aws, 'getRegionalS3Client', () => ({ send: async command => {
+    const { Key } = command.input, kind = command.constructor.name;
+    files.push([kind, Key]);
+    if (kind === 'PutObjectTaggingCommand' && !present.has(Key)) throw Object.assign(new Error('missing'), { name: 'NoSuchKey' });
+    if (kind === 'DeleteObjectCommand' && Key.endsWith('profile_picture.png')) throw Object.assign(new Error('denied'), { name: 'AccessDenied' });
+    return {};
+  } }));
+  const erased = await call(server, 'DELETE', `/doctors/${DOCTOR}`, DOCTOR);
+  assert.equal(erased.status, 200, JSON.stringify(erased.body));
+  const deleted = files.filter(([kind]) => kind === 'DeleteObjectCommand').map(([, key]) => key);
+  assert.deepEqual(deleted.sort(), [`doctor/${DOCTOR}/profile_picture.png`, `doctor/${DOCTOR}/selfie_verified.jpg`, `doctor/${DOCTOR}/uploaded-photo.webp`].sort(),
+    'every existing photo is deleted, including the stored upload, after a missing id card and missing photos');
+  const row = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(candidate => candidate.doctorId === DOCTOR);
+  assert.ok(row.erasureIncompleteSteps.includes('Biometric photo deletion failed'), 'the denied deletion is recorded for retry');
+  assert.equal(row.erasureIncompleteSteps.includes('Credential retention tagging failed'), false, 'a never-uploaded ID card is not a failure');
+  assert.equal(row.identitySelfieKey, null, 'T8-60: the selfie key is cleared with the other personal fields');
+});
+
 test('doctor erasure: a failed first write stops before any sweep or account deletion (503, nothing changed)', async () => {
   const server = prepareErasure();
   beforeUpdate = input => {
@@ -741,6 +768,8 @@ test('doctor profile: others see only the public card of an approved doctor; the
     // The hub saves "HH:MM-HH:MM" or "OFF" per day (Settings.tsx); older rows hold objects; a null day must not break reads.
     schedule: { Monday: '09:00-17:00', Tuesday: 'OFF', Wednesday: null, Thursday: { startTime: '10:00', endTime: '12:00' }, Friday: '07:00-9:30', // ordered but not HH:MM: only the time-format check drops it
       Saturday: '17:00-09:00', Sunday: '09:00-12:00-13:00', Funday: '09:00-10:00' },
+    // T8-60: a row verified before T8-60 holds the ID-check selfie in avatar; it must never reach another user.
+    avatar: 'doctor/test-doctor/selfie_verified.jpg',
     resource: { resourceType: 'Practitioner', id: DOCTOR, telecom: [{ value: 'doctor@example.test' }] } });
   const reads = app([['get', '/doctors/:id', doctorController.getDoctor], ['get', '/register-doctor', doctorController.getDoctor],
     ['get', '/doctors', doctorController.getDoctors]]);
@@ -752,8 +781,8 @@ test('doctor profile: others see only the public card of an approved doctor; the
   for (const path of [`/doctors/${DOCTOR}`, `/register-doctor?id=${DOCTOR}`]) {
     const seen = await call(reads, 'GET', path, PATIENT);
     assert.equal(seen.status, 200, path);
-    assert.deepEqual(Object.keys(seen.body).filter(key => seen.body[key] !== undefined).sort(),
-      card.filter(key => key !== 'avatar' || seen.body.avatar !== undefined), `${path}: only the public card`);
+    assert.deepEqual(Object.keys(seen.body).filter(key => seen.body[key] !== undefined).sort(), card, `${path}: only the public card`);
+    assert.equal(seen.body.avatar, null, `${path}: no doctor photo is public, clients show initials (T8-60)`);
     assert.doesNotMatch(JSON.stringify(seen.body), secrets, `${path}: no private doctor data for another user`);
     assert.equal(seen.body.name, 'Mehz');
     assert.equal(seen.body.practitionerRole.specialty[0].coding[0].display, 'Cardiology');
@@ -938,7 +967,7 @@ test('erased during identity or diploma checks: the late write is refused, nothi
 
   const identity = await call(server, 'POST', `/doctors/${DOCTOR}/verify-identity`, DOCTOR, { selfieImage: '/9j/selfie', gender: 'female' });
   assert.equal(identity.status, 404, `identity: the late write is refused (${JSON.stringify(identity.body)})`);
-  assert.equal(doctor.avatar === 'doctor/test-doctor/selfie_verified.jpg' || doctor.gender === 'female', false, 'no selfie key or gender written');
+  assert.equal(doctor.identitySelfieKey === 'doctor/test-doctor/selfie_verified.jpg' || doctor.gender === 'female', false, 'no selfie key or gender written');
   // Reviews 1 #4 and 2 #1: the erasure's file rules are applied to what this request uploaded. The selfie is tagged
   // biometric then deleted; an ID card it uploaded is the retained legal record: retention tags back on, never deleted.
   const selfie = `doctor/${DOCTOR}/selfie_verified.jpg`, card = `doctor/${DOCTOR}/id_card.jpg`;
@@ -966,6 +995,21 @@ test('erased during identity or diploma checks: the late write is refused, nothi
     assert.equal(mismatch.body.verified, false, JSON.stringify(mismatch.body));
     assert.deepEqual(afterUploads(), erasedDuringCheck ? [['PutObjectTaggingCommand', card, RETAINED]] : [],
       `face mismatch, erased during the check: ${erasedDuringCheck}`);
+    delete doctor.erasureStartedAt;
+  }
+  // T8-69: the comparison itself fails after the ID card was replaced. Erased meanwhile -> retention tags back on the
+  // card, then the error propagates; not erased -> nothing beyond the upload.
+  for (const erasedDuringCheck of [true, false]) {
+    files.length = 0;
+    Object.assign(doctor, { verificationStatus: 'APPROVED' });
+    compareFaces = async () => {
+      if (erasedDuringCheck) Object.assign(doctor, { verificationStatus: 'DELETED', erasureStartedAt: 1765000000 });
+      throw Object.assign(new Error('test: rekognition throttled'), { name: 'ThrottlingException' });
+    };
+    const failed = await call(server, 'POST', `/doctors/${DOCTOR}/verify-identity`, DOCTOR, { selfieImage: '/9j/selfie', idImage: '/9j/card', gender: 'female' });
+    assert.ok(failed.status >= 500, `the comparison failure is not reported as success (${failed.status})`);
+    assert.deepEqual(afterUploads(), erasedDuringCheck ? [['PutObjectTaggingCommand', card, RETAINED]] : [],
+      `comparison failed, erased during the check: ${erasedDuringCheck}`);
     delete doctor.erasureStartedAt;
   }
   compareFaces = async () => ({ FaceMatches: [{ Similarity: 99 }] });
@@ -1006,6 +1050,8 @@ test('a doctor who is not erased: every guarded write still succeeds and lands (
   const identity = await call(server, 'POST', `/doctors/${DOCTOR}/verify-identity`, DOCTOR, { selfieImage: '/9j/selfie', gender: 'female' });
   assert.equal(identity.status, 200, JSON.stringify(identity.body));
   assert.equal(identity.body.verified, true);
+  assert.equal(doctor.identitySelfieKey, 'doctor/test-doctor/selfie_verified.jpg', 'T8-60: the selfie is identity evidence');
+  assert.notEqual(doctor.avatar, 'doctor/test-doctor/selfie_verified.jpg', 'T8-60: never stored as the profile photo');
   assert.equal(doctor.isIdentityVerified, true);
   assert.equal(doctor.gender, 'female');
   assert.equal(doctor.resource.gender, 'female', 'the nested FHIR field is written too');
@@ -1037,6 +1083,8 @@ test('a doctor who is not erased: every guarded write still succeeds and lands (
   const closure = await call(server, 'POST', `/doctors/${DOCTOR}/request-closure`, DOCTOR, {});
   assert.equal(closure.status, 200, JSON.stringify(closure.body));
   assert.equal(doctor.closureStatus, 'PENDING_CLOSURE');
+  assert.equal(doctor.verificationStatus, 'SUSPENDED');
+  assert.equal(doctor.statusBeforeClosure, 'APPROVED', 'T8-66: the status at the request is kept for a rejected closure');
 
   for (const action of ['UPDATE_SCHEDULE', 'IDENTITY_VERIFIED', 'VERIFY_DIPLOMA', 'GOOGLE_CALENDAR_CONNECTED', 'GOOGLE_CALENDAR_DISCONNECTED', 'REQUEST_CLOSURE']) {
     assert.ok(audits.includes(action), `${action} audited`);

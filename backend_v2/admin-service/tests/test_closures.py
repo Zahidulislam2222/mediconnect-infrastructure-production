@@ -113,3 +113,25 @@ def test_closure_decision_is_conditioned(mock_get_table, mock_audit, action, cli
     response = client.post(f"/api/v1/admin/closures/d1/{action}", json={"reason": "Reviewed the request in full."})
     assert response.status_code == 409
     mock_audit.assert_not_called()
+
+
+# T8-66 (owner decision 2026-12-06): rejecting a closure restores the status held when the closure was requested.
+@pytest.mark.parametrize("item, restored", [
+    ({"statusBeforeClosure": "UNVERIFIED"}, "UNVERIFIED"),
+    ({"statusBeforeClosure": "SUSPENDED", "isIdentityVerified": True}, "SUSPENDED"),
+    ({"statusBeforeClosure": "APPROVED"}, "APPROVED"),
+    ({"isIdentityVerified": True}, "APPROVED"),
+    ({}, "UNVERIFIED"),
+])
+@patch("routers.closures.write_audit_log", new_callable=AsyncMock)
+@patch("routers.closures.get_table")
+def test_reject_closure_restores_status_at_request(mock_get_table, mock_audit, item, restored, client, mock_require_admin):
+    mock_table = MagicMock()
+    mock_get_table.return_value = mock_table
+    mock_table.get_item.return_value = {"Item": {"doctorId": "d1", "verificationStatus": "SUSPENDED", "closureStatus": "PENDING_CLOSURE", **item}}
+    response = client.post("/api/v1/admin/closures/d1/reject", json={"reason": "Pending appointments"})
+    assert response.status_code == 200, response.text
+    assert response.json()["verificationStatus"] == restored
+    kwargs = mock_table.update_item.call_args.kwargs
+    assert kwargs["ExpressionAttributeValues"][":s"] == restored
+    assert "statusBeforeClosure" in kwargs["UpdateExpression"].split("REMOVE", 1)[1]
