@@ -249,8 +249,13 @@ const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : 
         if (idImage) {
             // No write follows, so nothing refuses an erased doctor here: if erasure ran meanwhile, the upload replaced
             // the retained ID card, which must keep its retention tags.
-            const latest = await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: userId } }));
-            if (isErasedRow(latest.Item)) await applyErasureFileRules(regionalS3, bucketName, { idCardKey });
+            // Strongly consistent so an erasure that just started is seen; a failed read never turns the answer into a 500.
+            try {
+                const latest = await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: userId }, ConsistentRead: true }));
+                if (isErasedRow(latest.Item)) await applyErasureFileRules(regionalS3, bucketName, { idCardKey });
+            } catch (readError: any) {
+                safeError("Erasure re-check after face mismatch failed", readError);
+            }
         }
         return res.json({ verified: false, message: "Face does not match Medical ID card." });
     }
@@ -338,8 +343,10 @@ const applyErasureFileRules = async (s3: any, bucket: string, uploaded: { selfie
     }
     if (uploaded.selfieKey) {
         const selfieKey = uploaded.selfieKey;
+        // Tag first (the 1-day biometric rule then also catches a failed delete); delete even if tagging failed.
         await s3.send(new PutObjectTaggingCommand({ Bucket: bucket, Key: selfieKey, ...BIOMETRIC_TAGS }))
-            .then(() => s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: selfieKey })))
+            .catch((error: any) => safeError("Selfie biometric tagging after erasure failed", error));
+        await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: selfieKey }))
             .catch((error: any) => safeError("Selfie removal after erasure failed", error));
     }
 };
