@@ -64,6 +64,14 @@ export const handleStripeWebhook = async (req: Request, res: Response) => {
     } catch {
         return res.status(400).send('Invalid Stripe Signature');
     }
+    // T8-37: an event rendered in another API version has other object shapes, which routing and the handlers would
+    // misread (an invoice routed as NOT_MEDICONNECT would be acknowledged and lost). Every event delivered to this
+    // endpoint carries the endpoint's version, so refuse any other or a missing one before reading the object;
+    // Stripe retries and the alert says to fix the endpoint version.
+    if (event.api_version !== STRIPE_HANDLER_API_VERSION) {
+        safeError(`[WEBHOOK] ${event.id} uses Stripe API ${event.api_version ?? 'none'}, handlers expect ${STRIPE_HANDLER_API_VERSION}; fix the endpoint version`);
+        return res.status(503).json({ received: false });
+    }
     // Only after verification: decide whether this event is MediConnect's and this region's (webhook-routing.ts).
     let routing: WebhookRouting;
     try {
@@ -82,12 +90,6 @@ export const handleStripeWebhook = async (req: Request, res: Response) => {
         if (routing.reason === 'UNTAGGED_MEDICONNECT') safeError(`${note}; manual reconciliation required`);
         else safeLog(note);
         return res.json({ received: true, ignored: routing.reason });
-    }
-    // T8-37: an event rendered in another API version has other object shapes; refuse it (Stripe retries) and alert,
-    // rather than misread it. Stripe sets api_version on every event; the endpoint's version must be the handlers'.
-    if (event.api_version && event.api_version !== STRIPE_HANDLER_API_VERSION) {
-        safeError(`[WEBHOOK] ${event.id} uses Stripe API ${event.api_version}, handlers expect ${STRIPE_HANDLER_API_VERSION}; fix the endpoint version`);
-        return res.status(503).json({ received: false });
     }
     const region = routing.region;
     const regionalDb = getRegionalClient(region);
@@ -111,10 +113,12 @@ export const handleStripeWebhook = async (req: Request, res: Response) => {
             const charge = event.data.object as Stripe.Charge;
             await handleChargeRefunded(charge, regionalDb, region);
         } else if (['refund.updated', 'charge.refund.updated'].includes(event.type as string)) {
-            await handleRefundUpdated(event.data.object as Stripe.Refund, regionalDb, region);
+            await handleRefundUpdated(event.data.object as Stripe.Refund, regionalDb, region,
+                async intentId => (await stripe.paymentIntents.retrieve(intentId)).metadata?.billId);
         } else if ((event.type as string) === 'refund.failed') {
             // The pinned SDK types predate refund.failed (added to Event.type in API 2024-10-28.acacia).
-            await handleRefundFailed((event as Stripe.Event).data.object as Stripe.Refund, regionalDb, region);
+            await handleRefundFailed((event as Stripe.Event).data.object as Stripe.Refund, regionalDb, region,
+                async intentId => (await stripe.paymentIntents.retrieve(intentId)).metadata?.billId);
         } else if (event.type === 'charge.dispute.created') {
             const dispute = event.data.object as Stripe.Dispute;
             await handleDisputeCreated(dispute, regionalDb, region);
@@ -654,6 +658,26 @@ async function handleChargeRefunded(charge: Stripe.Charge, regionalDb: any, regi
     }))).Item : undefined;
     const previousAmount = observed?.refundedAmountMinor;
     if (typeof previousAmount === 'number' && previousAmount >= charge.amount_refunded) return;
+
+    // Refund revenue analytics (T3-4): this webhook is their only source - money Stripe actually refunded, whoever
+    // started it (cancellation, no-show follow-up, dashboard) - as a negative REFUND row of the newly refunded part.
+    // Pushed before the ledger write: a crash after it is retried with the same ledger state, so the same delta and
+    // event key (deduplicated by the analytics sink); eventRef keeps two equal partial refunds apart. A failed load
+    // throws before the ledger write, so Stripe redelivers the event and nothing is recorded without its row.
+    if (billId) {
+        const newlyRefundedMinor = (charge.amount_refunded || 0) - (typeof previousLedgerAmount === 'number' ? previousLedgerAmount : 0);
+        if (newlyRefundedMinor > 0) {
+            await pushRevenueToBigQuery({
+                billId,
+                patientId: patientId || 'UNKNOWN',
+                doctorId: charge.metadata?.doctorId || 'UNKNOWN',
+                amount: -newlyRefundedMinor / 100,
+                status: partial ? 'PARTIALLY_REFUNDED' : 'REFUNDED',
+                type: 'REFUND',
+                eventRef: `refunded-to:${charge.amount_refunded}`,
+            }, region, { required: true });
+        }
+    }
     try {
         const transactItems: any[] = [];
 
@@ -705,26 +729,6 @@ async function handleChargeRefunded(charge: Stripe.Charge, regionalDb: any, regi
         );
     } catch (err: any) {
         safeError(`Audit log failed for charge refund: ${err.message}`);
-    }
-
-    // Refund revenue analytics (T3-4): one convention for every refund - a negative amount with type REFUND - and each
-    // refund counted once. A refund issued by a MediConnect cancellation is recorded by the cancel path (its
-    // refund-<appointmentId> row); that cancellation claims the appointment (cancellationClaim, then cancellationId)
-    // before it calls Stripe, so the claim identifies it even when this webhook arrives first. Only refunds made
-    // elsewhere (e.g. the Stripe dashboard) are pushed here, and only the newly refunded part of a partial refund.
-    if (billId) {
-        const cancellationRefund = Boolean(observed?.cancellationClaim || observed?.cancellationId);
-        const newlyRefundedMinor = (charge.amount_refunded || 0) - (typeof previousLedgerAmount === 'number' ? previousLedgerAmount : 0);
-        if (!cancellationRefund && newlyRefundedMinor > 0) {
-            pushRevenueToBigQuery({
-                billId,
-                patientId: patientId || 'UNKNOWN',
-                doctorId: charge.metadata?.doctorId || 'UNKNOWN',
-                amount: -newlyRefundedMinor / 100,
-                status: partial ? 'PARTIALLY_REFUNDED' : 'REFUNDED',
-                type: 'REFUND',
-            }, region).catch(() => safeError('BigQuery revenue refund sync failed'));
-        }
     }
 
     // Push appointment status to BigQuery (tracks REFUNDED status from webhook)
@@ -779,9 +783,10 @@ async function requireRefundRecords(regionalDb: ReturnType<typeof getRegionalCli
 }
 
 /** Only a matching pending cancellation refund can advance; late pending events never regress it. */
-async function handleRefundUpdated(refund: Stripe.Refund, regionalDb: ReturnType<typeof getRegionalClient>, region: string) {
+async function handleRefundUpdated(refund: Stripe.Refund, regionalDb: ReturnType<typeof getRegionalClient>, region: string,
+    billIdOf: (intentId: string) => Promise<string | undefined>) {
     if (refund.status === 'failed' || refund.status === 'canceled') {
-        return handleRefundFailed(refund, regionalDb, region);
+        return handleRefundFailed(refund, regionalDb, region, billIdOf);
     }
     if (refund.status !== 'succeeded' || !refund.metadata?.appointmentRefund) return;
     const appointmentId = refund.metadata.appointmentRefund;
@@ -808,7 +813,27 @@ async function handleRefundUpdated(refund: Stripe.Refund, regionalDb: ReturnType
     }
 }
 
-async function handleRefundFailed(refund: Stripe.Refund, regionalDb: ReturnType<typeof getRegionalClient>, region: string) {
+/**
+ * T3-4 review: a failed refund returns the money to the merchant, so the refund that charge.refunded recorded is
+ * reversed in revenue analytics (+amount, keyed by the refund id, so a redelivery adds nothing). The bill comes from
+ * the refund's PaymentIntent; a lookup failure propagates so Stripe retries.
+ */
+async function reverseFailedRefund(refund: Stripe.Refund, region: string, billIdOf: (intentId: string) => Promise<string | undefined>) {
+    const intentId = typeof refund.payment_intent === 'string' ? refund.payment_intent : refund.payment_intent?.id;
+    const billId = refund.metadata?.billId ?? (intentId ? await billIdOf(intentId) : undefined);
+    if (!billId) {
+        safeError(`Refund ${refund.id} failed; no bill found for revenue analytics; reconciliation required`);
+        return;
+    }
+    await pushRevenueToBigQuery({
+        billId, patientId: 'UNKNOWN', doctorId: 'UNKNOWN',
+        amount: (refund.amount || 0) / 100, status: 'REFUND_FAILED', type: 'REFUND_REVERSAL', eventRef: `refund-failed:${refund.id}`,
+    }, region, { required: true });
+}
+
+async function handleRefundFailed(refund: Stripe.Refund, regionalDb: ReturnType<typeof getRegionalClient>, region: string,
+    billIdOf: (intentId: string) => Promise<string | undefined>) {
+    await reverseFailedRefund(refund, region, billIdOf);
     const appointmentId = refund.metadata?.appointmentRefund;
     if (!appointmentId) {
         safeError(`Refund ${refund.id} failed and is not an appointment refund; manual refund follow-up required`);
@@ -868,28 +893,59 @@ async function handleRefundFailed(refund: Stripe.Refund, regionalDb: ReturnType<
 
 /**
  * T8-36: a dispute on a subscription (invoice) charge has no bill; it freezes the patient's subscription benefits
- * (booking.controller spends a free GP visit only while disputeFrozen is not true). Only the dispute that froze the
- * row unfreezes it, and only when won. A missing subscription row is logged for reconciliation; other failures
- * propagate so Stripe retries.
+ * (booking.controller spends a free GP visit only while disputeFrozen is not true). The row keeps the set of disputes
+ * that block it (blockingDisputeIds) and of disputes closed in the patient's favour (releasedDisputeIds), so that:
+ * - several disputes may be open at once and the row unfreezes only when none still blocks it;
+ * - a won (or warning_closed) closure that arrives before its creation event is not undone by that later event;
+ * - a lost dispute keeps blocking (a person follows up from the admin notice).
+ * Rows are never created. A missing row is logged for reconciliation; other failures propagate so Stripe retries.
  */
-async function setSubscriptionDisputeFreeze(regionalDb: any, patientId: string, dispute: Stripe.Dispute, frozen: boolean) {
+async function blockSubscriptionForDispute(regionalDb: any, patientId: string, dispute: Stripe.Dispute) {
     try {
-        await regionalDb.send(new UpdateCommand(frozen ? {
+        await regionalDb.send(new UpdateCommand({
             TableName: TABLE_SUBSCRIPTIONS, Key: { patientId },
-            UpdateExpression: 'SET disputeFrozen = :frozen, disputeId = :did, disputedAt = :now',
-            ConditionExpression: 'attribute_exists(patientId)',
-            ExpressionAttributeValues: { ':frozen': true, ':did': dispute.id, ':now': new Date().toISOString() },
-        } : {
-            TableName: TABLE_SUBSCRIPTIONS, Key: { patientId },
-            UpdateExpression: 'SET disputeFrozen = :frozen, disputeResolvedAt = :now',
-            ConditionExpression: 'attribute_exists(patientId) AND disputeId = :did',
-            ExpressionAttributeValues: { ':frozen': false, ':did': dispute.id, ':now': new Date().toISOString() },
+            UpdateExpression: 'ADD blockingDisputeIds :ids SET disputeFrozen = :frozen, disputedAt = :now',
+            ConditionExpression: 'attribute_exists(patientId) AND NOT contains(releasedDisputeIds, :did)',
+            ExpressionAttributeValues: { ':ids': new Set([dispute.id]), ':did': dispute.id, ':frozen': true, ':now': new Date().toISOString() },
         }));
     } catch (err: any) {
         if (err?.name !== 'ConditionalCheckFailedException') throw err;
-        safeError(`Dispute ${dispute.id}: no matching subscription to ${frozen ? 'freeze' : 'unfreeze'}; reconciliation required`);
+        safeError(`Dispute ${dispute.id}: no subscription to freeze, or the dispute was already closed in the patient's favour; reconciliation required if the former`);
     }
 }
+
+async function releaseSubscriptionDispute(regionalDb: any, patientId: string, dispute: Stripe.Dispute) {
+    const now = new Date().toISOString();
+    try {
+        await regionalDb.send(new UpdateCommand({
+            TableName: TABLE_SUBSCRIPTIONS, Key: { patientId },
+            UpdateExpression: 'DELETE blockingDisputeIds :ids ADD releasedDisputeIds :ids SET disputeResolvedAt = :now',
+            ConditionExpression: 'attribute_exists(patientId)',
+            ExpressionAttributeValues: { ':ids': new Set([dispute.id]), ':now': now },
+        }));
+    } catch (err: any) {
+        if (err?.name !== 'ConditionalCheckFailedException') throw err;
+        safeError(`Dispute ${dispute.id}: no subscription to unfreeze; reconciliation required`);
+        return;
+    }
+    // DynamoDB removes a set when its last member is deleted: unfreeze only when no dispute still blocks the row.
+    // A dispute created in between re-adds itself and sets the flag, so it can never be cleared under it.
+    try {
+        await regionalDb.send(new UpdateCommand({
+            TableName: TABLE_SUBSCRIPTIONS, Key: { patientId },
+            UpdateExpression: 'SET disputeFrozen = :frozen',
+            ConditionExpression: 'attribute_exists(patientId) AND attribute_not_exists(blockingDisputeIds)',
+            ExpressionAttributeValues: { ':frozen': false },
+        }));
+    } catch (err: any) {
+        if (err?.name !== 'ConditionalCheckFailedException') throw err;
+        safeLog(`Dispute ${dispute.id} released; the subscription stays frozen by another dispute`);
+    }
+}
+
+// Stripe closes a dispute in the merchant's favour as 'won', or an inquiry that never became a chargeback as
+// 'warning_closed'; every other closed status means the funds went back to the customer.
+const DISPUTE_FAVOURABLE_STATUSES: ReadonlySet<string> = new Set(['won', 'warning_closed']);
 
 const subscriptionDisputePatient = (dispute: Stripe.Dispute) =>
     !dispute.metadata?.billId && dispute.metadata?.planId ? dispute.metadata?.patientId : undefined;
@@ -898,7 +954,7 @@ async function handleDisputeCreated(dispute: Stripe.Dispute, regionalDb: any, re
     const chargeId = typeof dispute.charge === 'string' ? dispute.charge : dispute.charge?.id;
     const billId = dispute.metadata?.billId;
     const subscriptionPatient = subscriptionDisputePatient(dispute);
-    if (subscriptionPatient) await setSubscriptionDisputeFreeze(regionalDb, subscriptionPatient, dispute, true);
+    if (subscriptionPatient) await blockSubscriptionForDispute(regionalDb, subscriptionPatient, dispute);
 
     safeLog(`Dispute Created: ${dispute.id}, charge: ${chargeId || 'unknown'}, reason: ${dispute.reason}`);
 
@@ -966,10 +1022,13 @@ async function handleDisputeCreated(dispute: Stripe.Dispute, regionalDb: any, re
 
 async function handleDisputeClosed(dispute: Stripe.Dispute, regionalDb: any, region: string) {
     const billId = dispute.metadata?.billId;
-    const disputeWon = dispute.status === 'won';
-    // A lost subscription dispute keeps the benefits frozen (the admin notice below asks a person to follow up).
+    const disputeWon = DISPUTE_FAVOURABLE_STATUSES.has(dispute.status);
+    // A lost subscription dispute keeps (or, arriving before its creation event, starts) blocking the benefits.
     const subscriptionPatient = subscriptionDisputePatient(dispute);
-    if (subscriptionPatient && disputeWon) await setSubscriptionDisputeFreeze(regionalDb, subscriptionPatient, dispute, false);
+    if (subscriptionPatient) {
+        if (disputeWon) await releaseSubscriptionDispute(regionalDb, subscriptionPatient, dispute);
+        else await blockSubscriptionForDispute(regionalDb, subscriptionPatient, dispute);
+    }
     const resolvedStatus = disputeWon ? 'PAID' : 'REFUNDED';
 
     safeLog(`Dispute Closed: ${dispute.id}, status: ${dispute.status}, resolved as: ${resolvedStatus}`);
@@ -1115,9 +1174,16 @@ async function handleSubscriptionCreated(subscription: Stripe.Subscription, regi
         { ConditionCheck: eventClaimCondition(fence.eventId, fence.token) },
         { Put: {
         TableName: TABLE_SUBSCRIPTIONS,
-        ConditionExpression: existing ? 'stripeSubscriptionId = :previous AND #status = :cancelled AND cycleEnd = :previousEnd' : 'attribute_not_exists(patientId)',
+        // T8-36: a replacement keeps the patient's dispute state (an unresolved dispute still blocks the new plan's
+        // benefits); the dispute timestamps fence it against a dispute event landing between the read and this write.
+        ConditionExpression: existing ? 'stripeSubscriptionId = :previous AND #status = :cancelled AND cycleEnd = :previousEnd'
+            + ` AND ${existing.disputedAt === undefined ? 'attribute_not_exists(disputedAt)' : 'disputedAt = :previousDisputedAt'}`
+            + ` AND ${existing.disputeResolvedAt === undefined ? 'attribute_not_exists(disputeResolvedAt)' : 'disputeResolvedAt = :previousResolvedAt'}`
+            : 'attribute_not_exists(patientId)',
         ...(existing ? { ExpressionAttributeNames: { '#status': 'status' }, ExpressionAttributeValues: {
             ':previous': existing.stripeSubscriptionId, ':cancelled': SubscriptionStatus.CANCELLED, ':previousEnd': existing.cycleEnd,
+            ...(existing.disputedAt === undefined ? {} : { ':previousDisputedAt': existing.disputedAt }),
+            ...(existing.disputeResolvedAt === undefined ? {} : { ':previousResolvedAt': existing.disputeResolvedAt }),
         } } : {}),
         Item: {
             patientId,
@@ -1134,7 +1200,11 @@ async function handleSubscriptionCreated(subscription: Stripe.Subscription, regi
             cycleStart,
             cycleEnd,
             cancelAtPeriodEnd: false,
-            disputeFrozen: false,
+            disputeFrozen: existing?.disputeFrozen === true,
+            ...(existing?.blockingDisputeIds ? { blockingDisputeIds: existing.blockingDisputeIds } : {}),
+            ...(existing?.releasedDisputeIds ? { releasedDisputeIds: existing.releasedDisputeIds } : {}),
+            ...(existing?.disputedAt === undefined ? {} : { disputedAt: existing.disputedAt }),
+            ...(existing?.disputeResolvedAt === undefined ? {} : { disputeResolvedAt: existing.disputeResolvedAt }),
             consentTimestamp: consentTimestamp || now,
             consentTermsVersion: consentTermsVersion || '1.0',
             createdAt: now,

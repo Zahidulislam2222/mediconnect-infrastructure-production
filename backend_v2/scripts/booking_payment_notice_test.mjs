@@ -94,7 +94,7 @@ function harness({ profile = { email: `phi:kms:${PATIENT_EMAIL}` }, failDecrypt 
   const stripe = new Stripe('sk_test_key');
   let sequence = 0;
   async function deliver(type, object) {
-    const payload = JSON.stringify({ id: `evt_test_${++sequence}`, object: 'event', type, created: 1772323200, data: { object } });
+    const payload = JSON.stringify({ id: `evt_test_${++sequence}`, object: 'event', api_version: '2023-10-16', type, created: 1772323200, data: { object } });
     const signature = stripe.webhooks.generateTestHeaderString({ payload, secret: WEBHOOK_SECRET });
     const result = { status: 200 };
     const res = { status(code) { result.status = code; return this; }, json(body) { result.body = body; return this; }, send(body) { result.body = body; return this; } };

@@ -73,3 +73,21 @@ test('the amount in the key is the normalised one, so "25" and 25 are the same e
   const jobs = await capture([{ ...paid, amount: '25' }, { ...paid, amount: 25 }]);
   assert.equal(jobs[0].jobId, jobs[1].jobId);
 });
+
+// T3-4 review: two equal partial refunds differ only in their event reference (the cumulative refunded amount).
+test('equal refund amounts with different event references keep distinct job ids; the same reference repeats', async () => {
+  const refund = { ...paid, amount: -10, status: 'PARTIALLY_REFUNDED', type: 'REFUND' };
+  const jobs = await capture([{ ...refund, eventRef: 'refunded-to:1000' }, { ...refund, eventRef: 'refunded-to:2000' }, { ...refund, eventRef: 'refunded-to:2000' }]);
+  assert.notEqual(jobs[0].jobId, jobs[1].jobId);
+  assert.equal(jobs[1].jobId, jobs[2].jobId);
+});
+
+test('a failed load is logged and swallowed by default, rethrown when the caller requires the row', async () => {
+  mock.method(GoogleAuth.prototype, 'getClient', async () => ({ getAccessToken: async () => ({ token: 'test-token' }) }));
+  mock.method(GoogleAuth.prototype, 'getProjectId', async () => 'test-project');
+  mock.method(globalThis, 'fetch', async () => new Response('{}', { status: 503 }));
+  try {
+    await billing.pushRevenueToBigQuery(paid, 'EU');
+    await assert.rejects(billing.pushRevenueToBigQuery(paid, 'EU', { required: true }), /ANALYTICS_LOAD/);
+  } finally { mock.restoreAll(); }
+});

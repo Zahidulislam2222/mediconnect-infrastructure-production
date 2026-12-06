@@ -80,7 +80,7 @@ async function harness(options = {}) {
     // As Stripe sends it: the subscription's metadata (set at creation) rides on subscription_details, not on the invoice.
     subscription_details: { metadata: { patientId: 'test-patient', planId: 'premium', region: 'EU' } } };
   async function deliver({ id = 'evt_test_invoice', type = 'invoice.paid', object = invoice, created = 1772323200 } = {}) {
-    const payload = JSON.stringify({ id, created, object: 'event', type, data: { object } });
+    const payload = JSON.stringify({ id, created, object: 'event', api_version: '2023-10-16', type, data: { object } });
     const signature = stripe.webhooks.generateTestHeaderString({ payload, secret });
     const response = await fetch(`http://127.0.0.1:${server.address().port}/webhook`, { method: 'POST', headers: { 'content-type': 'application/json', 'stripe-signature': signature }, body: payload });
     return response.status;
@@ -265,5 +265,37 @@ test('subscription creation and its replay do not grant benefits or erase family
     assert.equal(await h.deliver(), 200); h.sub().freeGpVisitsRemaining = 0; h.sub().familyMembers = ['test-family'];
     assert.equal(await h.deliver({ id: 'evt_test_created_again', type: 'customer.subscription.created', object }), 200);
     assert.equal(h.sub().status, 'active'); assert.equal(h.sub().freeGpVisitsRemaining, 0); assert.deepEqual(h.sub().familyMembers, ['test-family']);
+  } finally { await h.close(); }
+});
+
+// T8-36 (T3 review item 6): a replacement subscription keeps the patient's dispute state, and a dispute event landing
+// between the handler's read and its write makes the write retry instead of losing the freeze.
+const replacementObject = { id: 'sub_test', status: 'incomplete', customer: 'cus_test', current_period_start: 1769904000, current_period_end: 1772323200, metadata: { patientId: 'test-patient', planId: 'premium', region: 'EU' }, items: { data: [] } };
+const frozenCancelled = { stripeSubscriptionId: 'sub_old', status: 'cancelled', cycleEnd: '2026-01-31T00:00:00.000Z', disputeFrozen: true,
+  blockingDisputeIds: new Set(['dp_test_open']), releasedDisputeIds: new Set(['dp_test_won']), disputedAt: '2026-01-20T00:00:00.000Z' };
+test('a replacement subscription keeps an open dispute freeze', async () => {
+  const h = await harness({ subscription: frozenCancelled });
+  try {
+    assert.equal(await h.deliver({ id: 'evt_test_replacement', type: 'customer.subscription.created', object: replacementObject }), 200);
+    assert.equal(h.sub().stripeSubscriptionId, 'sub_test');
+    assert.equal(h.sub().disputeFrozen, true);
+    assert.deepEqual([...h.sub().blockingDisputeIds], ['dp_test_open']);
+    assert.deepEqual([...h.sub().releasedDisputeIds], ['dp_test_won']);
+  } finally { await h.close(); }
+});
+test('a dispute recorded between the read and the replacement write makes the write retry', async () => {
+  const h = await harness({ subscription: { ...frozenCancelled, disputeFrozen: false, blockingDisputeIds: undefined }, blockFirst: true });
+  try {
+    const pending = h.deliver({ id: 'evt_test_replacement_race', type: 'customer.subscription.created', object: replacementObject });
+    let settled = false; pending.finally(() => { settled = true; });
+    for (let i = 0; i < 10_000 && h.calls() < 1 && !settled; i++) await new Promise(done => setImmediate(done));
+    assert.equal(h.calls(), 1, 'the replacement write is waiting');
+    Object.assign(h.sub(), { disputeFrozen: true, blockingDisputeIds: new Set(['dp_test_new']), disputedAt: '2026-02-01T00:00:01.000Z' });
+    h.resume();
+    assert.equal(await pending, 503, 'the stale write is refused and Stripe redelivers');
+    assert.equal(h.sub().stripeSubscriptionId, 'sub_old');
+    assert.equal(await h.deliver({ id: 'evt_test_replacement_race', type: 'customer.subscription.created', object: replacementObject }), 200);
+    assert.equal(h.sub().disputeFrozen, true);
+    assert.deepEqual([...h.sub().blockingDisputeIds], ['dp_test_new']);
   } finally { await h.close(); }
 });
