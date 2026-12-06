@@ -11,6 +11,7 @@ const resourceNameSchema = z
     .regex(/^[A-Za-z0-9_.-]+$/, "must be a valid cloud resource name");
 
 export type TableEnvironmentVariable =
+    | "TABLE_AUDIT"
     | "TABLE_PATIENTS"
     | "TABLE_TRANSACTIONS"
     | "TABLE_WEBHOOK_EVENTS"

@@ -18,6 +18,8 @@ export interface PatientRowsTable {
     readonly key: readonly string[];
     /** Live GSI whose hash key is patientId, if the table has one. */
     readonly patientIndex?: string;
+    /** The table's own hash key is patientId: a Query on the table itself. */
+    readonly patientKey?: true;
 }
 
 export const PATIENT_ROWS_TABLES = {
@@ -34,6 +36,9 @@ export const PATIENT_ROWS_TABLES = {
     mpiLinks: { setting: 'TABLE_MPI', key: ['mpiId'] },
     // patientId is part of the key: anonymizing a report means writing it under a new key (put + delete).
     ecrReports: { setting: 'TABLE_ECR', key: ['reportId', 'patientId'] },
+    // T4-3: the health assistant's stored conversations (raw messages, 90-day TTL) and daily usage counters.
+    chatbotSessions: { setting: 'TABLE_CHAT_SESSIONS', key: ['sessionId', 'messageIndex'], patientIndex: 'PatientIndex' },
+    chatbotUsage: { setting: 'TABLE_CHATBOT_USAGE', key: ['patientId', 'date'], patientKey: true },
 } as const satisfies Record<string, PatientRowsTable>;
 
 export const patientRowsTableName = (table: PatientRowsTable): string => setting(table.setting);
@@ -49,6 +54,10 @@ export interface PatientRowsOptions {
 export function patientRowsCommand(table: PatientRowsTable, patientId: string, options: PatientRowsOptions = {}): QueryCommand | ScanCommand {
     const TableName = patientRowsTableName(table);
     const ExclusiveStartKey = options.startKey;
+    if ('patientKey' in table && table.patientKey) {
+        return new QueryCommand({ TableName, KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': patientId },
+            ConsistentRead: options.consistent ?? true, ExclusiveStartKey });
+    }
     return table.patientIndex
         ? new QueryCommand({ TableName, IndexName: table.patientIndex, KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': patientId }, ExclusiveStartKey })
         // Strongly consistent by default: a row written just before an erasure must not be missed (an index cannot offer this).

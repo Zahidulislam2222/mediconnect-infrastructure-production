@@ -40,6 +40,9 @@
   "TABLE_SESSIONS": "mediconnect-video-sessions",
   "TABLE_SUBSCRIPTIONS": "mediconnect-subscriptions",
   "TABLE_TRANSACTIONS": "mediconnect-transactions",
-  "TABLE_WEBHOOK_EVENTS": "mediconnect-webhook-events"
+  "TABLE_WEBHOOK_EVENTS": "mediconnect-webhook-events",
+  "TABLE_CHAT_SESSIONS": "mediconnect-chat-sessions",
+  "TABLE_CHATBOT_USAGE": "mediconnect-chatbot-usage",
+  "TABLE_AUDIT": "mediconnect-audit-logs"
  }
 }

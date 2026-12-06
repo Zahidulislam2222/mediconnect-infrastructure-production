@@ -96,7 +96,7 @@ test('HTTP approved erasure completes every stage before identity removal; repea
     const response = await fetch(`${h.base}/me`, { method: 'DELETE' });
     assert.equal(response.status, 200); assert.equal((await response.json()).status, 'ERASED_WITH_RETENTION');
     assert.equal(h.row().erasure.state, 'COMPLETED');
-    assert.equal(h.row().erasure.completed.length, 35);
+    assert.equal(h.row().erasure.completed.length, 36); // T4-3 added the 'chatbot' stage
     assert.deepEqual(h.row().erasure.completed.slice(-3), ['completion-audit', 'identity', 'profile']);
     assert.equal(h.cognito.mock.callCount(), 1); assert.equal(h.ses.mock.callCount(), 0);
     const retry = await fetch(`${h.base}/me`, { method: 'DELETE' }); assert.equal(retry.status, 200);

@@ -26,7 +26,7 @@ import { encryptPHI, decryptPHI, decryptToken } from '../../../shared/kms-crypto
 import axios from 'axios';
 import { publishEvent, EventType } from '../../../shared/event-bus';
 import { TABLE_NAMES, requiredEnv, requiredResourceName, setting, getPrivacySettings, getPrivacyAnalyticsSettings } from '../../../shared/settings';
-import { PATIENT_ROWS_TABLES, patientRowsCommand, patientRowsTableName, rowPrimaryKey } from '../../../shared/patient-data-tables';
+import { PATIENT_ROWS_TABLES, allItems, patientRowsCommand, patientRowsTableName, rowPrimaryKey } from '../../../shared/patient-data-tables';
 import { ERASED_MARKER } from '../../../shared/erasure';
 
 // Shared Clients
@@ -701,6 +701,16 @@ await workflow.stage('chat', async () => {
         await writeAuditLog(userId, userId, "GDPR_CHAT_ERASURE", "Chat history deleted under GDPR Art. 17 right to erasure", { region });
     }
 
+});
+// T4-3: the health assistant keeps raw messages (90-day TTL) and daily usage per patient: deleted on erasure.
+await workflow.stage('chatbot', async () => {
+    for (const table of [PATIENT_ROWS_TABLES.chatbotSessions, PATIENT_ROWS_TABLES.chatbotUsage]) {
+        const rows = await allItems(dynamicDb, startKey => patientRowsCommand(table, userId, { startKey }));
+        for (const row of rows) {
+            if (row.patientId !== userId) continue;
+            await dynamicDb.send(new DeleteCommand({ TableName: patientRowsTableName(table), Key: rowPrimaryKey(table, row) }));
+        }
+    }
 });
 await workflow.stage('graph', async () => {
 
@@ -1489,6 +1499,23 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     catch {
         throw new Error("PRIVACY_EXPORT_INCOMPLETE");
     }
+    // T4-3: the health assistant's conversations and usage, and the audit history of actions on this patient's data
+    // (what happened, when and by whom; the free-text details stay internal).
+    let chatbotSessions: Record<string, unknown>[] = [], chatbotUsage: Record<string, unknown>[] = [], auditHistory: Record<string, unknown>[] = [];
+    try {
+        chatbotSessions = (await allItems(dynamicDb, startKey => patientRowsCommand(PATIENT_ROWS_TABLES.chatbotSessions, userId, { startKey })))
+            .filter(row => row.patientId === userId).map(row => portableValue(row) as Record<string, unknown>);
+        chatbotUsage = (await allItems(dynamicDb, startKey => patientRowsCommand(PATIENT_ROWS_TABLES.chatbotUsage, userId, { startKey })))
+            .map(row => portableValue(row) as Record<string, unknown>);
+        auditHistory = (await allItems(dynamicDb, startKey => new ScanCommand({ TableName: requiredResourceName('TABLE_AUDIT'),
+            FilterExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId },
+            ProjectionExpression: 'logId, #ts, actorId, #action, #region', ExpressionAttributeNames: { '#ts': 'timestamp', '#action': 'action', '#region': 'region' },
+            ExclusiveStartKey: startKey })))
+            .sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)));
+    }
+    catch {
+        throw new Error("PRIVACY_EXPORT_INCOMPLETE");
+    }
     let reconciliations: any[] = [];
     try {
         const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.medicationReconciliations, userId));
@@ -1706,7 +1733,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
 
     // Build FHIR Bundle for data portability
-    const exportBundle = createPortabilityBundle({ patient: patientData, appointments, vitals, allergies, immunizations, carePlans, prescriptions, labOrders, referrals, consentLedger, transactions, subscriptions, reconciliations, chatHistory, sdohAssessments, healthRecords, eligibilityChecks, priorAuths, emergencyAccessLogs, graphData, videoSessions, bluebuttonConnections, reminders, hl7Messages, mpiLinks, ecrReports, elrReports, dicomStudies, symptomLogs, bigqueryVitals });
+    const exportBundle = createPortabilityBundle({ patient: patientData, appointments, vitals, allergies, immunizations, carePlans, prescriptions, labOrders, referrals, consentLedger, transactions, subscriptions, reconciliations, chatHistory, chatbotSessions, chatbotUsage, auditHistory, sdohAssessments, healthRecords, eligibilityChecks, priorAuths, emergencyAccessLogs, graphData, videoSessions, bluebuttonConnections, reminders, hl7Messages, mpiLinks, ecrReports, elrReports, dicomStudies, symptomLogs, bigqueryVitals });
 await writeAuditLog(userId, userId, "GDPR_DATA_EXPORT", "Patient exported personal data", { region, ipAddress: req.ip, requirePersistence: true });
     // SOC 2 P1: Mark exported data with integrity hash
     const exportHash = createHash('sha256').update(JSON.stringify(exportBundle)).digest('hex');
