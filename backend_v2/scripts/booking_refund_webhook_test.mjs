@@ -40,12 +40,14 @@ const STORED_EMAIL = 'phi:kms:patient@example.test', PATIENT_EMAIL = 'patient@ex
 
 // Evaluates only the expression forms these handlers use; anything else throws so it cannot silently pass.
 const resolve = (path, names = {}) => path.startsWith('#') ? names[path] : path;
+// A document path such as refundAnalyticsPending.#ref (T3-4 outbox) reads nested attributes.
+const read = (item, path, names = {}) => path.split('.').reduce((value, part) => value?.[resolve(part, names)], item);
 function holds(item, expression, names = {}, values = {}) {
   if (!expression) return true;
   return expression.split(/\s+AND\s+/).every(clause => {
     let m;
-    if ((m = clause.match(/^attribute_not_exists\((\S+)\)$/))) return item?.[resolve(m[1], names)] === undefined;
-    if ((m = clause.match(/^(\S+)\s*=\s*(:\w+)$/))) return item !== undefined && item[resolve(m[1], names)] === values[m[2]];
+    if ((m = clause.match(/^attribute_not_exists\((\S+)\)$/))) return read(item, m[1], names) === undefined;
+    if ((m = clause.match(/^(\S+)\s*=\s*(:\w+)$/))) return item !== undefined && read(item, m[1], names) === values[m[2]];
     throw new Error(`Test double cannot evaluate condition: ${clause}`);
   });
 }
@@ -56,6 +58,8 @@ function assertPlaceholdersUsed(spec) {
   for (const value of Object.keys(spec.ExpressionAttributeValues ?? {})) assert.ok(new RegExp(`${value}(?!\\w)`).test(text), `unused value ${value}`);
 }
 function apply(item, expression, names = {}, values = {}) {
+  const removal = expression.match(/^REMOVE\s+(.+)$/i);
+  if (removal) { for (const name of removal[1].split(',')) delete item[resolve(name.trim(), names)]; return; }
   for (const assignment of expression.replace(/^SET\s+/i, '').split(',')) {
     const [target, source] = assignment.split('=').map(s => s.trim());
     if (!/^:\w+$/.test(source)) throw new Error(`Test double cannot apply update: ${assignment}`);
@@ -82,7 +86,7 @@ function harness({ appointment = {}, refundRow = {}, withoutRefundRow = false, f
   const provider = require('./dist/booking-service/src/providers/stripe.js');
   mock.method(provider, 'createStripeClient', key => {
     const client = new Stripe(key);
-    client.paymentIntents.retrieve = async id => { intentLookups.push(id); return { id, metadata: { billId: 'test-bill' }, invoice: null }; };
+    client.paymentIntents.retrieve = async id => { intentLookups.push(id); return { id, metadata: { billId: 'test-bill', patientId: 'test-patient', doctorId: 'test-doctor' }, invoice: null }; };
     return client;
   });
   mock.method(aws, 'getSSMParameter', async name => name.includes('webhook') ? WEBHOOK_SECRET : 'sk_test_key');
@@ -104,8 +108,9 @@ function harness({ appointment = {}, refundRow = {}, withoutRefundRow = false, f
         throw Object.assign(new Error('conditional'), { name: 'ConditionalCheckFailedException' });
       put(input.TableName, input.Item); return {};
     }
-    if (kind === 'UpdateCommand' && input.TableName === EVENTS) {
-      const item = get(EVENTS, input.Key);
+    if (kind === 'UpdateCommand' && (input.TableName === EVENTS || input.TableName === BILLS)) {
+      assertPlaceholdersUsed(input);
+      const item = get(input.TableName, input.Key);
       if (!item || !holds(item, input.ConditionExpression, input.ExpressionAttributeNames, input.ExpressionAttributeValues))
         throw Object.assign(new Error('conditional'), { name: 'ConditionalCheckFailedException' });
       apply(item, input.UpdateExpression, input.ExpressionAttributeNames, input.ExpressionAttributeValues); return {};
@@ -395,18 +400,40 @@ test('two equal partial refunds are two rows with distinct event references', as
   } finally { mock.restoreAll(); }
 });
 
-test('a refund whose analytics load fails is refused for retry before the ledger records it; redelivery records both', async () => {
+test('a refund whose analytics load fails stays pending on the bill and is loaded by the redelivery (outbox, review 2)', async () => {
   try {
     const h = harness({ appointment: { status: 'CONFIRMED', refundId: undefined, refundStatus: undefined }, withoutRefundRow: true });
     let failures = 1;
     h.effects.revenue.mock.mockImplementation(async () => { if (failures-- > 0) throw new Error('ANALYTICS_LOAD_STATUS_503'); });
     const charge = { id: 'ch_test_bqdown', amount: 5000, amount_refunded: 5000, refunded: true,
       metadata: { patientId: 'test-patient', billId: 'test-bill', region: 'EU' } };
-    assert.equal((await h.deliver('charge.refunded', charge, 'evt_test_bqdown')).status, 503);
-    assert.equal(h.chargeBill().status, 'PAID', 'no ledger change without its analytics row');
+    assert.equal((await h.deliver('charge.refunded', charge, 'evt_test_bqdown')).status, 503, 'Stripe redelivers');
+    assert.equal(h.chargeBill().status, 'REFUNDED', 'the ledger records the refund');
+    assert.equal(h.chargeBill().refundAnalyticsPending?.ref, 'refunded-to:5000', 'with its analytics row pending in the same write');
     assert.equal((await h.deliver('charge.refunded', charge, 'evt_test_bqdown')).status, 200);
-    assert.equal(h.chargeBill().status, 'REFUNDED');
-    assert.deepEqual(revenueRows(h).map(row => row.eventRef), ['refunded-to:5000', 'refunded-to:5000'], 'the same key, deduplicated by the sink');
+    assert.equal(h.chargeBill().refundAnalyticsPending, undefined, 'cleared once loaded');
+    assert.deepEqual(revenueRows(h).map(row => [row.eventRef, row.amount]), [['refunded-to:5000', -50], ['refunded-to:5000', -50]],
+      'the same key twice: the sink keeps one row');
+  } finally { mock.restoreAll(); }
+});
+
+test('overlapping refund events for one charge are counted once: the ledger write decides the delta (review 2 #1)', async () => {
+  try {
+    const h = harness({ appointment: { status: 'CONFIRMED', refundId: undefined, refundStatus: undefined }, withoutRefundRow: true });
+    const base = { id: 'ch_test_overlap', amount: 5000, refunded: false, metadata: { patientId: 'test-patient', billId: 'test-bill', region: 'EU' } };
+    // Both read the empty ledger before either writes; the later cumulative wins the conditional write.
+    const [first, second] = await Promise.all([
+      h.deliver('charge.refunded', { ...base, amount_refunded: 500 }, 'evt_test_overlap_1'),
+      h.deliver('charge.refunded', { ...base, amount_refunded: 1000 }, 'evt_test_overlap_2'),
+    ]);
+    const retried = [first, second].some(r => r.status === 503);
+    if (retried) {
+      assert.equal((await h.deliver('charge.refunded', { ...base, amount_refunded: 500 }, 'evt_test_overlap_1')).status, 200);
+      assert.equal((await h.deliver('charge.refunded', { ...base, amount_refunded: 1000 }, 'evt_test_overlap_2')).status, 200);
+    }
+    const total = revenueRows(h).reduce((sum, row) => sum + row.amount, 0);
+    assert.equal(Math.round(total * 100), -1000, `refunds of 10 total, never more (${JSON.stringify(revenueRows(h))})`);
+    assert.equal(h.chargeBill().refundedAmountMinor, 1000);
   } finally { mock.restoreAll(); }
 });
 
@@ -420,7 +447,18 @@ test('a failed refund reverses its analytics once (refund.failed and refund.upda
       { billId: 'test-bill', amount: 50, status: 'REFUND_FAILED', type: 'REFUND_REVERSAL', eventRef: 'refund-failed:re_test_1' },
       { billId: 'test-bill', amount: 50, status: 'REFUND_FAILED', type: 'REFUND_REVERSAL', eventRef: 'refund-failed:re_test_1' },
     ]);
+    assert.ok(revenueRows(h).every(row => row.patientId === 'test-patient' && row.doctorId === 'test-doctor'),
+      'the reversal carries the parties of the REFUND row it reverses (review 2 #5)');
     assert.ok(h.effects.revenue.mock.calls.every(call => call.arguments[2]?.required === true));
+  } finally { mock.restoreAll(); }
+});
+
+test('a canceled refund changes no revenue analytics and asks a person to reconcile (review 2 #6)', async () => {
+  try {
+    const h = harness();
+    assert.equal((await h.deliver('refund.updated', failedRefund({ status: 'canceled' }))).status, 200);
+    assert.equal(revenueRows(h).length, 0);
+    assert.ok(h.effects.errors.mock.calls.some(call => /canceled; revenue analytics not changed; reconciliation required/.test(String(call.arguments[0]))));
   } finally { mock.restoreAll(); }
 });
 

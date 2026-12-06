@@ -233,7 +233,9 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
     put: (tableName, item) => put(tableName, item),
     apt: (id = 'test-apt') => get(APPOINTMENTS, { appointmentId: id }),
     refundRows: () => table(BILLS).filter(b => b.type === 'REFUND'),
-    lock: (apt = appointment()) => get(LOCKS, { lockId: `${apt.doctorId}#${apt.timeSlot}` }),
+    // The stored appointment, not a fresh appointment(): its time slot is to the second, so a recomputed default could
+    // name another second under load and miss the lock (flaky 'slot lock untouched', 2026-12-06).
+    lock: (apt = get(APPOINTMENTS, { appointmentId: 'test-apt' }) ?? appointment()) => get(LOCKS, { lockId: `${apt.doctorId}#${apt.timeSlot}` }),
     patientCancel: (appointmentId = 'test-apt') => invoke(controller.cancelBookingUser, { body: { appointmentId }, user: user('test-patient') }),
     doctorCancel: (status = 'CANCELLED', appointmentId = 'test-apt') => invoke(controller.updateAppointment,
       { body: { appointmentId, status }, user: user('test-doctor', { isDoctor: true }) }),

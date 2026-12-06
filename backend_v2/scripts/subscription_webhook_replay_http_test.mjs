@@ -299,3 +299,18 @@ test('a dispute recorded between the read and the replacement write makes the wr
     assert.deepEqual([...h.sub().blockingDisputeIds], ['dp_test_new']);
   } finally { await h.close(); }
 });
+test('an unfreeze landing between the read and the replacement write makes the write retry (review 2 #3)', async () => {
+  // Release step 1 already ran (no blocking dispute left, resolved time set); step 2 clears the flag in between.
+  const h = await harness({ subscription: { ...frozenCancelled, blockingDisputeIds: undefined, disputeResolvedAt: '2026-01-25T00:00:00.000Z' }, blockFirst: true });
+  try {
+    const pending = h.deliver({ id: 'evt_test_replacement_unfreeze', type: 'customer.subscription.created', object: replacementObject });
+    let settled = false; pending.finally(() => { settled = true; });
+    for (let i = 0; i < 10_000 && h.calls() < 1 && !settled; i++) await new Promise(done => setImmediate(done));
+    assert.equal(h.calls(), 1, 'the replacement write is waiting');
+    h.sub().disputeFrozen = false;
+    h.resume();
+    assert.equal(await pending, 503, 'a stale frozen flag is never copied');
+    assert.equal(await h.deliver({ id: 'evt_test_replacement_unfreeze', type: 'customer.subscription.created', object: replacementObject }), 200);
+    assert.equal(h.sub().disputeFrozen, false);
+  } finally { await h.close(); }
+});

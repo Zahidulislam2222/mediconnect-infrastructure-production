@@ -262,8 +262,9 @@ const analyticsNumber = (value: unknown): number | undefined => {
 
 // GDPR: revenue analytics go to the caller's regional dataset through a free load job (owner plan M4).
 /**
- * Load one revenue event. Best-effort by default (a failure is logged); with required: true the failure is rethrown,
- * so a webhook that is the only source of the row (refunds, T3-4) answers 5xx and Stripe redelivers it.
+ * Load one revenue event. Best-effort by default (a failure is logged); with required: true the call waits until
+ * BigQuery reports the load job done (bounded polls) and rethrows any failure, so a webhook that is the only source of
+ * the row (refunds, T3-4) answers 5xx and Stripe redelivers it.
  */
 export const pushRevenueToBigQuery = async (txData: any, region: string, options: { required?: boolean } = {}) => {
     try {
@@ -283,7 +284,7 @@ export const pushRevenueToBigQuery = async (txData: any, region: string, options
             currency: getBillingSettings().currency.toUpperCase(),
             status,
             timestamp: new Date().toISOString(),
-        }, region, { eventKey });
+        }, region, { eventKey, waitForCompletion: options.required === true });
         logger.info("[BILLING] BigQuery revenue load", result);
     } catch (e: any) {
         logger.error("[BILLING] BigQuery revenue load failed", { error: e.message });

@@ -91,3 +91,22 @@ test('a failed load is logged and swallowed by default, rethrown when the caller
     await assert.rejects(billing.pushRevenueToBigQuery(paid, 'EU', { required: true }), /ANALYTICS_LOAD/);
   } finally { mock.restoreAll(); }
 });
+
+// T3-4 review 2 #4: a required row waits for the load job, so a job that fails after it was accepted is not taken as
+// recorded; a best-effort row returns once the job is accepted.
+test('a required load waits for the job and fails on a job error; a best-effort load does not wait', async () => {
+  process.env.PRIVACY_BQ_POLL_DELAY_MS = '1';
+  const reads = [];
+  mock.method(GoogleAuth.prototype, 'getClient', async () => ({ getAccessToken: async () => ({ token: 'test-token' }) }));
+  mock.method(GoogleAuth.prototype, 'getProjectId', async () => 'test-project');
+  mock.method(globalThis, 'fetch', async (url, options) => {
+    if ((options?.method ?? 'GET') === 'GET') { reads.push(String(url)); return new Response('{"status":{"state":"DONE","errorResult":{"reason":"invalid"}}}'); }
+    return new Response('{"status":{"state":"PENDING"}}');
+  });
+  try {
+    await billing.pushRevenueToBigQuery(paid, 'EU');
+    assert.equal(reads.length, 0, 'best effort: accepted is enough');
+    await assert.rejects(billing.pushRevenueToBigQuery({ ...paid, status: 'REFUNDED' }, 'EU', { required: true }), /ANALYTICS_LOAD_FAILED/);
+    assert.ok(reads.length >= 1, 'required: the job status was read');
+  } finally { mock.restoreAll(); }
+});
