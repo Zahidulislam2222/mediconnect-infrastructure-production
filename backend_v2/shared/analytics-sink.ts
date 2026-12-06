@@ -61,6 +61,8 @@ export interface LoadResult { outcome: LoadOutcome; jobId: string }
 const JOB_ID_PREFIX = 'mc_load_';
 const BOUNDARY = 'mediconnect_analytics_load';
 const MAX_ATTEMPTS = 3;
+/** Thrown when every attempt id of an event key ended in a failed job: that key can never load (callers set it aside). */
+export const ANALYTICS_KEY_EXHAUSTED = 'ANALYTICS_LOAD_RETRIES_EXHAUSTED';
 
 type JobStatus = { status?: { state?: string; errorResult?: unknown } };
 
@@ -192,7 +194,7 @@ export async function loadAnalyticsRows(table: AnalyticsTable, rows: AnalyticsRo
         if (existing.status?.state === 'DONE') return { outcome: 'duplicate', jobId };
         return finish(jobId, existing);
     }
-    throw new Error('ANALYTICS_LOAD_RETRIES_EXHAUSTED');
+    throw new Error(ANALYTICS_KEY_EXHAUSTED);
 }
 
 interface PendingBatch { rows: AnalyticsRow[]; keys: string[]; done: Promise<LoadResult> }

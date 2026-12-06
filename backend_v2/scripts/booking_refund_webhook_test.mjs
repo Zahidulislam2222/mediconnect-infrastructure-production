@@ -29,6 +29,7 @@ const notifications = require('./dist/shared/notifications.js');
 const billing = require('./dist/booking-service/src/controllers/billing.controller.js');
 const logger = require('./dist/shared/logger.js');
 const kms = require('./dist/shared/kms-crypto.js');
+const { ANALYTICS_KEY_EXHAUSTED } = require('./dist/shared/analytics-sink.js');
 const { REFUND_NOTICES } = require('./dist/booking-service/src/content/cancellation.js');
 
 const WEBHOOK_SECRET = 'whsec_test_secret';
@@ -165,8 +166,8 @@ function harness({ appointment = {}, refundRow = {}, withoutRefundRow = false, f
 
   const stripe = new Stripe('sk_test_key');
   let sequence = 0;
-  async function deliver(type, object, eventId = `evt_test_${++sequence}`, apiVersion = '2023-10-16') {
-    const payload = JSON.stringify({ id: eventId, object: 'event', type, api_version: apiVersion, data: { object } });
+  async function deliver(type, object, eventId = `evt_test_${++sequence}`, apiVersion = '2023-10-16', created = undefined) {
+    const payload = JSON.stringify({ id: eventId, object: 'event', type, api_version: apiVersion, ...(created === undefined ? {} : { created }), data: { object } });
     const signature = stripe.webhooks.generateTestHeaderString({ payload, secret: WEBHOOK_SECRET });
     await listening;
     const response = await fetch(`http://127.0.0.1:${server.address().port}/webhook`, {
@@ -441,6 +442,24 @@ test('a refund whose analytics load fails stays pending on the bill and is loade
   } finally { mock.restoreAll(); }
 });
 
+test("the revenue row carries Stripe's event time; a refund with no email on file still loads its row (review 4)", async () => {
+  try {
+    const h = harness({ appointment: { status: 'CONFIRMED', refundId: undefined, refundStatus: undefined }, withoutRefundRow: true, withoutPatientEmail: true });
+    let failures = 1;
+    h.effects.revenue.mock.mockImplementation(async () => { if (failures-- > 0) throw new Error('ANALYTICS_LOAD_STATUS_503'); });
+    const charge = { id: 'ch_test_noemail', amount: 5000, amount_refunded: 5000, refunded: true,
+      metadata: { patientId: 'test-patient', billId: 'test-bill', region: 'EU' } };
+    const created = Date.parse('2026-12-31T23:59:00Z') / 1000;
+    assert.equal((await h.deliver('charge.refunded', charge, 'evt_test_noemail', '2023-10-16', created)).status, 503,
+      'the load still ran after the notice step returned early (no email), and its failure is retried');
+    assert.equal(h.notices.length, 0);
+    assert.equal(h.chargeBill().refundAnalyticsPending?.occurredAt, '2026-12-31T23:59:00.000Z', 'event time, not processing time');
+    assert.equal((await h.deliver('charge.refunded', charge, 'evt_test_noemail', '2023-10-16', created)).status, 200);
+    assert.deepEqual(revenueRows(h).map(row => row.timestamp), ['2026-12-31T23:59:00.000Z', '2026-12-31T23:59:00.000Z']);
+    assert.equal(h.chargeBill().refundAnalyticsPending, undefined);
+  } finally { mock.restoreAll(); }
+});
+
 test('the pending row holds no patient id: the load reads the bill, so an erasure before the load is honoured (review 3 #5)', async () => {
   try {
     const h = harness({ appointment: { status: 'CONFIRMED', refundId: undefined, refundStatus: undefined }, withoutRefundRow: true });
@@ -469,7 +488,7 @@ test('a refund row the analytics sink has given up on is set aside for reconcili
     assert.equal((await h.deliver('charge.refunded', { ...base, amount_refunded: 1000 })).status, 503);
     assert.equal(h.chargeBill().refundAnalyticsPending?.ref, 'refunded-to:1000');
     // Every later load of that key is refused: the sink has used its attempts (a job failed inside BigQuery three times).
-    h.effects.revenue.mock.mockImplementation(async row => { if (row.eventRef === 'refunded-to:1000') throw new Error('ANALYTICS_LOAD_RETRIES_EXHAUSTED'); });
+    h.effects.revenue.mock.mockImplementation(async row => { if (row.eventRef === 'refunded-to:1000') throw new Error(ANALYTICS_KEY_EXHAUSTED); });
     assert.equal((await h.deliver('charge.refunded', { ...base, amount_refunded: 3000 })).status, 200, 'the next refund is recorded');
     assert.equal(h.chargeBill().refundedAmountMinor, 3000);
     assert.equal(h.chargeBill().refundAnalyticsPending, undefined);

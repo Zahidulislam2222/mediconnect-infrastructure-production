@@ -118,7 +118,7 @@ test('D1: an earlier job still running is followed, and retries are bounded', as
   assert.equal((await sink.loadAnalyticsRow('analytics_revenue', revenue, 'US', { eventKey: 'k-running' })).outcome, 'submitted');
   mock.method(globalThis, 'fetch', async (url, options) => options.method === 'POST'
     ? new Response('{}', { status: 409 }) : json({ status: { state: 'DONE', errorResult: {} } }));
-  await assert.rejects(sink.loadAnalyticsRow('analytics_revenue', revenue, 'US', { eventKey: 'k-exhausted' }), /RETRIES_EXHAUSTED/);
+  await assert.rejects(sink.loadAnalyticsRow('analytics_revenue', revenue, 'US', { eventKey: 'k-exhausted' }), error => error.message === sink.ANALYTICS_KEY_EXHAUSTED && error.message === 'ANALYTICS_LOAD_RETRIES_EXHAUSTED');
 });
 
 test('B1: provider rejections throw a fixed code without the provider body or token', async () => {
