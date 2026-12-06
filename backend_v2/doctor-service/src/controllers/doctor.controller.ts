@@ -234,6 +234,12 @@ const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : 
 
     const aiResponse = await regionalRek.send(compareCmd);
     if (!aiResponse.FaceMatches || aiResponse.FaceMatches.length === 0) {
+        if (idImage) {
+            // No write follows, so nothing refuses an erased doctor here: if erasure ran meanwhile, the upload replaced
+            // the retained ID card, which must keep its retention tags.
+            const latest = await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: userId } }));
+            if (isErasedRow(latest.Item)) await applyErasureFileRules(regionalS3, bucketName, { idCardKey });
+        }
         return res.json({ verified: false, message: "Face does not match Medical ID card." });
     }
 
@@ -254,11 +260,8 @@ const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : 
         }));
     } catch (error: any) {
         if (!isErasedOrMissing(error)) throw error;
-        // Erased while this request ran (after the erasure's own file sweep): remove the biometric files it uploaded.
-        for (const key of idImage ? [idCardKey, selfieKey] : [selfieKey]) {
-            await regionalS3.send(new DeleteObjectCommand({ Bucket: bucketName, Key: key }))
-                .catch((cleanupError: any) => safeError("Identity file cleanup after erasure failed", cleanupError));
-        }
+        // Erased while this request ran: apply the erasure's file rules to what this request uploaded.
+        await applyErasureFileRules(regionalS3, bucketName, { selfieKey, idCardKey: idImage ? idCardKey : undefined });
         return res.status(404).json({ error: 'Doctor not found' });
     }
 
@@ -285,6 +288,9 @@ async function publicDoctorCard(doc: any, name: string, region: string) {
 
 /** verificationStatus of an erased doctor (set by deleteDoctor; protocol constant of the doctors table). */
 const ERASED_STATUS = 'DELETED';
+// Shared with admin-service (utils/doctor_status.py, routers/closures.py): closure requested, account paused meanwhile.
+const PENDING_CLOSURE_STATUS = 'PENDING_CLOSURE';
+const SUSPENDED_STATUS = 'SUSPENDED';
 /**
  * Condition for every doctor write except the erasure itself (T8-62): the row exists (no upsert of a phantom row) and
  * is not erased, so a token issued before erasure cannot write data back. "Erased" is the DELETED status OR the
@@ -295,6 +301,29 @@ const NOT_ERASED_CONDITION = 'attribute_exists(doctorId) AND attribute_not_exist
 /** The same rule for a row already read (early checks before uploads). */
 const isErasedRow = (row: Record<string, any> | undefined) => !row || row.verificationStatus === ERASED_STATUS || row.erasureStartedAt !== undefined;
 const isErasedOrMissing = (error: any) => error?.name === 'ConditionalCheckFailedException';
+// S3 lifecycle tags of an erased doctor's files (bucket rules key on them): the ID card and diploma are legal records
+// kept 7 years; face photos are biometric and deleted.
+const LEGAL_RETENTION_TAGS = { Tagging: { TagSet: [{ Key: "Status", Value: "Deleted" }, { Key: "RetentionPeriod", Value: "7Years" }] } };
+const BIOMETRIC_TAGS = { Tagging: { TagSet: [{ Key: "DataType", Value: "Biometric" }] } };
+
+/**
+ * An identity check that ran while the doctor was erased (T8-62 review 2): the erasure's file sweep may already have
+ * run, so redo its file rules for what this request uploaded. The selfie is tagged biometric and deleted; an ID card
+ * this request uploaded replaced the retained legal record, so it gets the retention tags back (never deleted).
+ * Failures are logged, never thrown: the caller's answer does not depend on them.
+ */
+const applyErasureFileRules = async (s3: any, bucket: string, uploaded: { selfieKey?: string; idCardKey?: string }) => {
+    if (uploaded.idCardKey) {
+        await s3.send(new PutObjectTaggingCommand({ Bucket: bucket, Key: uploaded.idCardKey, ...LEGAL_RETENTION_TAGS }))
+            .catch((error: any) => safeError("ID card retention tagging after erasure failed", error));
+    }
+    if (uploaded.selfieKey) {
+        const selfieKey = uploaded.selfieKey;
+        await s3.send(new PutObjectTaggingCommand({ Bucket: bucket, Key: selfieKey, ...BIOMETRIC_TAGS }))
+            .then(() => s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: selfieKey })))
+            .catch((error: any) => safeError("Selfie removal after erasure failed", error));
+    }
+};
 
 /** Stored for the service itself, never returned, not even to the doctor (T8-53). */
 const INTERNAL_DOCTOR_FIELDS = ['googleRefreshToken', 'erasureStartedAt', 'erasureIncompleteSteps'] as const;
@@ -866,7 +895,7 @@ export const requestDoctorClosure = catchAsync(async (req: Request, res: Respons
         Key: { doctorId: id },
         UpdateExpression: "SET closureStatus = :p, verificationStatus = :s",
         ConditionExpression: NOT_ERASED_CONDITION,
-        ExpressionAttributeValues: { ":p": "PENDING_CLOSURE", ":s": "SUSPENDED", ":erasedStatus": ERASED_STATUS }
+        ExpressionAttributeValues: { ":p": PENDING_CLOSURE_STATUS, ":s": SUSPENDED_STATUS, ":erasedStatus": ERASED_STATUS }
     })).catch((error: any) => { if (isErasedOrMissing(error)) return 'erased'; throw error; });
     if (closureWrite === 'erased') return res.status(404).json({ error: 'Doctor not found' });
 
@@ -1352,14 +1381,7 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
 
 
     // 3. TAG S3 FILES FOR 7-YEAR PURGE (Law 2026)
-    const retentionTags = {
-        Tagging: {
-            TagSet: [
-                { Key: "Status", Value: "Deleted" },
-                { Key: "RetentionPeriod", Value: "7Years" }
-            ]
-        }
-    };
+    const retentionTags = LEGAL_RETENTION_TAGS;
 
     try {
 
@@ -1383,7 +1405,7 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
     // 4. DELETE BIOMETRIC DATA (Face Photos) IMMEDIATELY
     try {
         // 🟢 PROFESSIONAL FIX: Tag as Biometric so your 1-day rule also catches them
-        const biometricTags = { Tagging: { TagSet: [{ Key: "DataType", Value: "Biometric" }] } };
+        const biometricTags = BIOMETRIC_TAGS;
 
         const photos = [`doctor/${id}/profile_picture.jpg`, `doctor/${id}/profile_picture.png`, `doctor/${id}/selfie_verified.jpg`, `doctor/${id}/selfie_verified.png` ];
         for (const key of photos) {

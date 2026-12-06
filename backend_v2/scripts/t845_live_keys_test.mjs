@@ -178,11 +178,37 @@ function execute(command) {
       if (input.ConditionExpression) throw dynamoError('ConditionalCheckFailedException', 'The conditional request failed');
     }
     const target = row ?? (rows.push(clone(input.Key)), rows.at(-1));
-    for (const part of input.UpdateExpression.replace(/^SET /, '').split(/,\s*/)) {
-      const [left, right] = part.split(/\s*=\s*/);
-      const name = input.ExpressionAttributeNames?.[left] ?? left;
-      if (schema.key.includes(name)) throw dynamoError('ValidationException', `Cannot update attribute ${name}. This attribute is part of the key`);
-      target[name] = input.ExpressionAttributeValues[right];
+    // SET path = :value[, ...] and REMOVE path[, ...] (keywords in any case); a path may be nested (#res.#gen, #res.active).
+    // Review 2 of T8-62: the old fake took "set avatar" as one attribute name and ignored REMOVE.
+    const pathOf = raw => raw.trim().split('.').map(part => input.ExpressionAttributeNames?.[part] ?? part);
+    // Real DynamoDB rejects SET on a nested path whose parent map is missing; REMOVE of a missing path is a no-op.
+    const parent = (path, strict) => {
+      let node = target;
+      for (const part of path.slice(0, -1)) {
+        if (node[part] === null || typeof node[part] !== 'object') {
+          if (strict) throw dynamoError('ValidationException', 'The document path provided in the update expression is invalid for update');
+          return undefined;
+        }
+        node = node[part];
+      }
+      return node;
+    };
+    const clauses = [...input.UpdateExpression.matchAll(/\b(SET|REMOVE)\s+([\s\S]*?)(?=\s+(?:SET|REMOVE)\s|$)/gi)];
+    if (clauses.length === 0) throw new Error('test fake cannot evaluate update: ' + input.UpdateExpression);
+    for (const [, keyword, body] of clauses) {
+      for (const part of body.split(/,\s*/)) {
+        if (keyword.toUpperCase() === 'REMOVE') {
+          const path = pathOf(part);
+          const node = parent(path, false);
+          if (node) delete node[path.at(-1)];
+          continue;
+        }
+        const found = part.match(/^\s*([#\w.]+)\s*=\s*(:\w+)\s*$/);
+        if (!found) throw new Error('test fake cannot evaluate update part: ' + part);
+        const path = pathOf(found[1]);
+        if (path.length === 1 && schema.key.includes(path[0])) throw dynamoError('ValidationException', `Cannot update attribute ${path[0]}. This attribute is part of the key`);
+        parent(path, true)[path.at(-1)] = input.ExpressionAttributeValues[found[2]];
+      }
     }
     // Real DynamoDB returns the whole updated item for ALL_NEW (updateDoctor answers with it); other modes stay unmodelled.
     return input.ReturnValues === 'ALL_NEW' ? { Attributes: clone(target) } : {};
@@ -897,9 +923,14 @@ test('erased during identity or diploma checks: the late write is refused, nothi
       Object.assign(doctor, { verificationStatus: 'DELETED', email: 'ANONYMIZED_GDPR' });
     }
   };
-  mock.method(services[0].aws, 'getRegionalRekognitionClient', () => ({ send: async () => ({ FaceMatches: [{ Similarity: 99 }] }) }));
+  let compareFaces = async () => ({ FaceMatches: [{ Similarity: 99 }] });
+  mock.method(services[0].aws, 'getRegionalRekognitionClient', () => ({ send: async command => compareFaces(command) }));
   const files = [];
-  mock.method(services[0].aws, 'getRegionalS3Client', () => ({ send: async command => { files.push([command.constructor.name, command.input.Key]); return {}; } }));
+  mock.method(services[0].aws, 'getRegionalS3Client', () => ({ send: async command => {
+    const tags = command.input.Tagging?.TagSet?.map(({ Key, Value }) => `${Key}=${Value}`).join(',');
+    files.push([command.constructor.name, command.input.Key, ...(tags ? [tags] : [])]);
+    return {};
+  } }));
   const { TextractClient } = doctorRequire('@aws-sdk/client-textract');
   mock.method(TextractClient.prototype, 'send', async () => ({ Blocks: [{ BlockType: 'LINE', Text: 'Mehz Doctor of Medicine' }] }));
   const server = app([['post', '/doctors/:id/verify-identity', doctorController.verifyDoctorIdentity],
@@ -908,23 +939,106 @@ test('erased during identity or diploma checks: the late write is refused, nothi
   const identity = await call(server, 'POST', `/doctors/${DOCTOR}/verify-identity`, DOCTOR, { selfieImage: '/9j/selfie', gender: 'female' });
   assert.equal(identity.status, 404, `identity: the late write is refused (${JSON.stringify(identity.body)})`);
   assert.equal(doctor.avatar === 'doctor/test-doctor/selfie_verified.jpg' || doctor.gender === 'female', false, 'no selfie key or gender written');
-  // Review 1 #4: the biometric files this request uploaded are removed again (the erasure's own sweep already ran).
-  const leftOver = () => {
-    const uploaded = files.filter(([name]) => name === 'PutObjectCommand').map(([, key]) => key).sort();
-    const removed = files.filter(([name]) => name === 'DeleteObjectCommand').map(([, key]) => key).sort();
-    return { uploaded, removed };
-  };
-  assert.deepEqual(leftOver(), { uploaded: [`doctor/${DOCTOR}/selfie_verified.jpg`], removed: [`doctor/${DOCTOR}/selfie_verified.jpg`] });
+  // Reviews 1 #4 and 2 #1: the erasure's file rules are applied to what this request uploaded. The selfie is tagged
+  // biometric then deleted; an ID card it uploaded is the retained legal record: retention tags back on, never deleted.
+  const selfie = `doctor/${DOCTOR}/selfie_verified.jpg`, card = `doctor/${DOCTOR}/id_card.jpg`;
+  const BIOMETRIC = 'DataType=Biometric', RETAINED = 'Status=Deleted,RetentionPeriod=7Years';
+  const afterUploads = () => files.filter(([name]) => name !== 'PutObjectCommand');
+  assert.deepEqual(afterUploads(), [['PutObjectTaggingCommand', selfie, BIOMETRIC], ['DeleteObjectCommand', selfie]]);
   files.length = 0;
   Object.assign(doctor, { verificationStatus: 'APPROVED' });
   const withCard = await call(server, 'POST', `/doctors/${DOCTOR}/verify-identity`, DOCTOR, { selfieImage: '/9j/selfie', idImage: '/9j/card', gender: 'female' });
   assert.equal(withCard.status, 404, `identity with ID card: the late write is refused (${JSON.stringify(withCard.body)})`);
-  const cardFiles = [`doctor/${DOCTOR}/id_card.jpg`, `doctor/${DOCTOR}/selfie_verified.jpg`];
-  assert.deepEqual(leftOver(), { uploaded: cardFiles, removed: cardFiles }, 'the uploaded ID card and selfie are both removed');
+  assert.deepEqual(files.filter(([name]) => name === 'PutObjectCommand').map(([, key]) => key), [card, selfie], 'both were uploaded');
+  assert.deepEqual(afterUploads(), [['PutObjectTaggingCommand', card, RETAINED], ['PutObjectTaggingCommand', selfie, BIOMETRIC],
+    ['DeleteObjectCommand', selfie]], 'the ID card keeps its retention tags and is not deleted; the selfie is removed');
+
+  // Review 2 #2: faces do not match (no write follows). Erased meanwhile -> the uploaded ID card gets its retention tags
+  // back; not erased -> nothing beyond the upload.
+  for (const erasedDuringCheck of [true, false]) {
+    files.length = 0;
+    Object.assign(doctor, { verificationStatus: 'APPROVED' });
+    compareFaces = async () => {
+      if (erasedDuringCheck) Object.assign(doctor, { verificationStatus: 'DELETED', erasureStartedAt: 1765000000 });
+      return { FaceMatches: [] };
+    };
+    const mismatch = await call(server, 'POST', `/doctors/${DOCTOR}/verify-identity`, DOCTOR, { selfieImage: '/9j/selfie', idImage: '/9j/card', gender: 'female' });
+    assert.equal(mismatch.body.verified, false, JSON.stringify(mismatch.body));
+    assert.deepEqual(afterUploads(), erasedDuringCheck ? [['PutObjectTaggingCommand', card, RETAINED]] : [],
+      `face mismatch, erased during the check: ${erasedDuringCheck}`);
+    delete doctor.erasureStartedAt;
+  }
+  compareFaces = async () => ({ FaceMatches: [{ Similarity: 99 }] });
 
   Object.assign(doctor, { verificationStatus: 'APPROVED' });
   const diploma = await call(server, 'POST', `/doctors/${DOCTOR}/verify-diploma`, DOCTOR, { s3Key: 'doctor/test-doctor/diploma.pdf', bucketName: 'test-bucket', expectedName: 'Mehz' });
   assert.equal(diploma.status, 404, `diploma: the late write is refused (${JSON.stringify(diploma.body)})`);
   assert.equal(doctor.verificationStatus, 'DELETED', 'the status stays DELETED');
   assert.equal(doctor.diplomaUrl === undefined && doctor.aiExtractedText === undefined, true, 'no diploma data written');
+});
+
+test('a doctor who is not erased: every guarded write still succeeds and lands (T8-62 review 2 #5)', async () => {
+  const doctor = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(row => row.doctorId === DOCTOR);
+  Object.assign(doctor, { verificationStatus: 'APPROVED', email: 'doctor@example.test', resource: { resourceType: 'Practitioner', id: DOCTOR } });
+  const audits = [];
+  services[0].audit.writeAuditLog.mock.mockImplementation(async (...args) => { audits.push(args[2]); });
+  mock.method(services[0].aws, 'getRegionalRekognitionClient', () => ({ send: async () => ({ FaceMatches: [{ Similarity: 99 }] }) }));
+  const { TextractClient } = doctorRequire('@aws-sdk/client-textract');
+  mock.method(TextractClient.prototype, 'send', async () => ({ Blocks: [{ BlockType: 'LINE', Text: 'Mehz Doctor of Medicine' }] }));
+  const google = doctorRequire('googleapis').google;
+  mock.method(google.auth.OAuth2.prototype, 'getToken', async () => ({ tokens: { refresh_token: 'test-refresh-token' } }));
+  mock.method(services[0].crypto, 'encryptToken', async () => 'phi:aes1:test:NEWTOKEN');
+  const jwt = doctorRequire('jsonwebtoken');
+  const server = app([
+    ['put', '/doctors/:id/schedule', doctorController.updateSchedule],
+    ['post', '/doctors/:id/verify-identity', doctorController.verifyDoctorIdentity],
+    ['post', '/doctors/:id/verify-diploma', doctorController.verifyDiploma],
+    ['post', '/doctors/:id/officer-approve', doctorController.approveDoctorByOfficer],
+    ['get', '/doctors/auth/google/callback', doctorController.googleCallback],
+    ['delete', '/doctors/:id/calendar', doctorController.disconnectGoogleCalendar],
+    ['post', '/doctors/:id/request-closure', doctorController.requestDoctorClosure],
+  ]);
+
+  const schedule = await call(server, 'PUT', `/doctors/${DOCTOR}/schedule`, DOCTOR, { schedule: { Monday: '09:00-17:00' }, timezone: 'UTC' });
+  assert.equal(schedule.status, 200, JSON.stringify(schedule.body));
+  assert.deepEqual(doctor.schedule, { Monday: '09:00-17:00' });
+
+  const identity = await call(server, 'POST', `/doctors/${DOCTOR}/verify-identity`, DOCTOR, { selfieImage: '/9j/selfie', gender: 'female' });
+  assert.equal(identity.status, 200, JSON.stringify(identity.body));
+  assert.equal(identity.body.verified, true);
+  assert.equal(doctor.isIdentityVerified, true);
+  assert.equal(doctor.gender, 'female');
+  assert.equal(doctor.resource.gender, 'female', 'the nested FHIR field is written too');
+
+  const diploma = await call(server, 'POST', `/doctors/${DOCTOR}/verify-diploma`, DOCTOR, { s3Key: 'doctor/test-doctor/diploma.pdf', bucketName: 'test-bucket', expectedName: 'Mehz' });
+  assert.equal(diploma.status, 200, JSON.stringify(diploma.body));
+  assert.equal(doctor.verificationStatus, 'PENDING_OFFICER_APPROVAL');
+  assert.equal(doctor.diplomaUrl, 's3://test-bucket/doctor/test-doctor/diploma.pdf');
+
+  const approval = await call(server, 'POST', `/doctors/${DOCTOR}/officer-approve`, STRANGER, {});
+  assert.equal(approval.status, 200, JSON.stringify(approval.body));
+  assert.equal(doctor.verificationStatus, 'APPROVED');
+  assert.equal(doctor.resource.active, true);
+
+  const state = jwt.sign({ doctorId: DOCTOR }, process.env.GOOGLE_CLIENT_SECRET);
+  const listener = server.listen(0, '127.0.0.1'); await once(listener, 'listening');
+  let callback;
+  try {
+    callback = await fetch(`http://127.0.0.1:${listener.address().port}/doctors/auth/google/callback?code=test-code&state=${encodeURIComponent(state)}`, { redirect: 'manual' });
+  } finally { listener.close(); }
+  assert.equal(callback.status, 302);
+  assert.match(callback.headers.get('location') ?? '', /calendar=connected/);
+  assert.equal(doctor.googleRefreshToken, 'phi:aes1:test:NEWTOKEN');
+
+  const disconnect = await call(server, 'DELETE', `/doctors/${DOCTOR}/calendar`, DOCTOR);
+  assert.equal(disconnect.status, 200, JSON.stringify(disconnect.body));
+  assert.equal('googleRefreshToken' in doctor, false, 'the token is removed');
+
+  const closure = await call(server, 'POST', `/doctors/${DOCTOR}/request-closure`, DOCTOR, {});
+  assert.equal(closure.status, 200, JSON.stringify(closure.body));
+  assert.equal(doctor.closureStatus, 'PENDING_CLOSURE');
+
+  for (const action of ['UPDATE_SCHEDULE', 'IDENTITY_VERIFIED', 'VERIFY_DIPLOMA', 'GOOGLE_CALENDAR_CONNECTED', 'GOOGLE_CALENDAR_DISCONNECTED', 'REQUEST_CLOSURE']) {
+    assert.ok(audits.includes(action), `${action} audited`);
+  }
 });
