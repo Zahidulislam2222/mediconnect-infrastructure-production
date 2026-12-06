@@ -22,12 +22,41 @@ const express = require('express');
 const Stripe = require('stripe');
 const aws = require('./dist/shared/aws-config.js');
 const logger = require('./dist/shared/logger.js');
+// Analytics loads are stubbed: no test may reach BigQuery or Google auth.
+const billing = require('./dist/booking-service/src/controllers/billing.controller.js');
 const EVENTS = process.env.TABLE_WEBHOOK_EVENTS;
 const BILLS = process.env.TABLE_TRANSACTIONS;
 const SUBSCRIPTIONS = process.env.TABLE_SUBSCRIPTIONS;
 const secret = 'whsec_test_secret';
 const stripe = new Stripe('sk_test_key');
 const conditional = () => Object.assign(new Error('conditional'), { name: 'ConditionalCheckFailedException' });
+
+// A minimal DynamoDB stand-in for the subscription row: evaluates exactly the clause forms the dispute freeze uses
+// (attribute_exists / attribute_not_exists / NOT contains joined by AND; ADD and DELETE on string sets; SET a = :v),
+// so the tests check the row that results, not the text of the request. Anything else fails the test.
+function applySubscriptionUpdate(row, input) {
+  const v = input.ExpressionAttributeValues ?? {};
+  if (row && Object.keys(row).length === 0) row = undefined;
+  for (const clause of (input.ConditionExpression ?? '').split(' AND ').filter(Boolean)) {
+    let m, ok;
+    if ((m = /^attribute_exists\((\w+)\)$/.exec(clause))) ok = row?.[m[1]] !== undefined;
+    else if ((m = /^attribute_not_exists\((\w+)\)$/.exec(clause))) ok = row?.[m[1]] === undefined;
+    else if ((m = /^NOT contains\((\w+), (:\w+)\)$/.exec(clause))) ok = !(row?.[m[1]] instanceof Set && row[m[1]].has(v[m[2]]));
+    else throw new Error(`Unsupported condition ${clause}`);
+    if (!ok) throw conditional();
+  }
+  const next = { ...row };
+  for (const [, action, body] of input.UpdateExpression.matchAll(/(ADD|DELETE|SET) (.+?)(?= (?:ADD|DELETE|SET) |$)/g)) {
+    for (const part of body.split(', ')) {
+      if (action === 'SET') { const [name, value] = part.split(' = '); next[name] = v[value]; continue; }
+      const [name, value] = part.split(' ');
+      const set = new Set(next[name] ?? []);
+      for (const id of v[value]) action === 'ADD' ? set.add(id) : set.delete(id);
+      if (set.size) next[name] = set; else delete next[name];
+    }
+  }
+  return next;
+}
 
 async function harness(options = {}) {
   const events = new Map(Object.entries(options.events ?? {}));
@@ -51,6 +80,8 @@ async function harness(options = {}) {
     });
   }
   mock.method(logger, 'safeLog', () => {});
+  const revenue = mock.method(billing, 'pushRevenueToBigQuery', async () => {});
+  mock.method(billing, 'pushAppointmentToBigQuery', async () => {});
   const errors = mock.method(logger, 'safeError', () => {});
   mock.method(aws, 'getSSMParameter', async (path, region) => {
     parameters.push({ path, region });
@@ -63,6 +94,11 @@ async function harness(options = {}) {
       if (input.TableName === SUBSCRIPTIONS && kind === 'UpdateCommand') {
         subscriptionUpdates.push(input);
         if (options.noSubscription) throw conditional();
+        if (options.subscriptionRow) {
+          const next = applySubscriptionUpdate(options.subscriptionRow, input);
+          for (const key of Object.keys(options.subscriptionRow)) delete options.subscriptionRow[key];
+          Object.assign(options.subscriptionRow, next);
+        }
         return {};
       }
       if (input.TableName === BILLS && kind === 'UpdateCommand') {
@@ -115,7 +151,7 @@ async function harness(options = {}) {
   await once(server, 'listening');
   async function deliver({ id = 'evt_test_delivery', region = 'EU', valid = true, type = 'payment_intent.succeeded', object } = {}) {
     const metadata = region === null ? { billId: 'test-bill' } : { billId: 'test-bill', region };
-    const payload = JSON.stringify({ id, object: 'event', type,
+    const payload = JSON.stringify({ id, object: 'event', api_version: '2023-10-16', type,
       data: { object: object ?? { id: 'pi_test', object: 'payment_intent', metadata } } });
     const signature = stripe.webhooks.generateTestHeaderString({ payload, secret: valid ? secret : 'whsec_test_wrong' });
     const response = await fetch(`http://127.0.0.1:${server.address().port}/webhook`, {
@@ -123,7 +159,7 @@ async function harness(options = {}) {
     });
     return { status: response.status, body: await response.text() };
   }
-  return { deliver, events, clients, parameters, lookups, billUpdates, subscriptionUpdates, errors, reads: () => businessReads, unblock: () => releaseBusiness?.(),
+  return { deliver, events, clients, parameters, lookups, billUpdates, subscriptionUpdates, errors, revenue, reads: () => businessReads, unblock: () => releaseBusiness?.(),
     close: async () => { releaseBusiness?.(); await new Promise(resolve => server.close(resolve)); mock.restoreAll(); } };
 }
 
@@ -274,30 +310,59 @@ test('a refund of another application on the shared account is acknowledged afte
   } finally { await h.close(); }
 });
 
-// T8-36: a dispute on a subscription (invoice) charge has no bill; it freezes the patient's subscription benefits and
-// only that dispute, when won, unfreezes them.
-test('a subscription charge dispute freezes the subscription; a won closure of the same dispute unfreezes it; a lost one does not', async () => {
-  const dispute = { id: 'dp_test_sub', object: 'dispute', metadata: {}, payment_intent: 'pi_test_sub', charge: 'ch_test_sub', reason: 'fraudulent', amount: 1999 };
-  const intents = { pi_test_sub: { patientId: 'test-patient', planId: 'plus', region: 'EU' } };
-  const h = await harness({ intents });
+// T8-36: a dispute on a subscription (invoice) charge has no bill; it freezes the patient's subscription benefits,
+// which unfreeze only when no dispute still blocks them (T3 review items 6 and 7).
+const subscriptionDispute = id => ({ id, object: 'dispute', metadata: {}, payment_intent: 'pi_test_sub', charge: 'ch_test_sub', reason: 'fraudulent', amount: 1999 });
+const subscriptionIntents = { pi_test_sub: { patientId: 'test-patient', planId: 'plus', region: 'EU' } };
+let disputeEvent = 0;
+const disputeDelivery = (h, type, dispute, status) =>
+  h.deliver({ id: `evt_test_sub_${++disputeEvent}`, type, object: status ? { ...dispute, status } : dispute });
+
+test('a subscription charge dispute freezes the subscription; a lost closure keeps it frozen; a won one unfreezes it', async () => {
+  const row = { patientId: 'test-patient', status: 'ACTIVE', disputeFrozen: false };
+  const h = await harness({ intents: subscriptionIntents, subscriptionRow: row });
   try {
-    assert.equal((await h.deliver({ id: 'evt_test_sub_dispute', type: 'charge.dispute.created', object: structuredClone(dispute) })).status, 200);
+    const a = subscriptionDispute('dp_test_a');
+    assert.equal((await disputeDelivery(h, 'charge.dispute.created', a)).status, 200);
     assert.equal(h.billUpdates.length, 0, 'no bill exists for a subscription charge');
-    assert.equal(h.subscriptionUpdates.length, 1);
-    const freeze = h.subscriptionUpdates[0];
-    assert.deepEqual(freeze.Key, { patientId: 'test-patient' });
-    assert.equal(freeze.ExpressionAttributeValues[':frozen'], true);
-    assert.equal(freeze.ExpressionAttributeValues[':did'], 'dp_test_sub');
-    assert.equal(freeze.ConditionExpression, 'attribute_exists(patientId)', 'never creates a subscription row');
+    assert.deepEqual(h.subscriptionUpdates[0].Key, { patientId: 'test-patient' });
+    assert.equal(row.disputeFrozen, true);
+    assert.deepEqual([...row.blockingDisputeIds], ['dp_test_a']);
+    assert.equal((await disputeDelivery(h, 'charge.dispute.closed', a, 'lost')).status, 200);
+    assert.equal(row.disputeFrozen, true, 'a lost dispute keeps the benefits frozen');
+    assert.equal((await disputeDelivery(h, 'charge.dispute.closed', a, 'won')).status, 200);
+    assert.equal(row.disputeFrozen, false);
+    assert.equal(row.blockingDisputeIds, undefined);
+  } finally { await h.close(); }
+});
 
-    assert.equal((await h.deliver({ id: 'evt_test_sub_lost', type: 'charge.dispute.closed', object: { ...structuredClone(dispute), status: 'lost' } })).status, 200);
-    assert.equal(h.subscriptionUpdates.length, 1, 'a lost dispute keeps the benefits frozen');
+test('two open subscription disputes: winning one keeps the row frozen until the other is won too', async () => {
+  const row = { patientId: 'test-patient', status: 'ACTIVE', disputeFrozen: false };
+  const h = await harness({ intents: subscriptionIntents, subscriptionRow: row });
+  try {
+    const a = subscriptionDispute('dp_test_a'), b = subscriptionDispute('dp_test_b');
+    await disputeDelivery(h, 'charge.dispute.created', a);
+    await disputeDelivery(h, 'charge.dispute.created', b);
+    assert.equal((await disputeDelivery(h, 'charge.dispute.closed', b, 'won')).status, 200);
+    assert.equal(row.disputeFrozen, true, 'dispute A is still open');
+    assert.deepEqual([...row.blockingDisputeIds], ['dp_test_a']);
+    assert.equal((await disputeDelivery(h, 'charge.dispute.closed', a, 'warning_closed')).status, 200);
+    assert.equal(row.disputeFrozen, false, "an inquiry closed without a chargeback is in the merchant's favour");
+  } finally { await h.close(); }
+});
 
-    assert.equal((await h.deliver({ id: 'evt_test_sub_won', type: 'charge.dispute.closed', object: { ...structuredClone(dispute), status: 'won' } })).status, 200);
-    const unfreeze = h.subscriptionUpdates[1];
-    assert.equal(unfreeze.ExpressionAttributeValues[':frozen'], false);
-    assert.equal(unfreeze.ConditionExpression, 'attribute_exists(patientId) AND disputeId = :did', 'only the dispute that froze it unfreezes it');
-    assert.equal(unfreeze.ExpressionAttributeValues[':did'], 'dp_test_sub');
+test('a won closure delivered before its creation event leaves the row unfrozen; a lost one delivered first freezes it', async () => {
+  const row = { patientId: 'test-patient', status: 'ACTIVE', disputeFrozen: false };
+  const h = await harness({ intents: subscriptionIntents, subscriptionRow: row });
+  try {
+    const won = subscriptionDispute('dp_test_early_won'), lost = subscriptionDispute('dp_test_early_lost');
+    assert.equal((await disputeDelivery(h, 'charge.dispute.closed', won, 'won')).status, 200);
+    assert.equal((await disputeDelivery(h, 'charge.dispute.created', { ...won, status: 'needs_response' })).status, 200);
+    assert.equal(row.disputeFrozen, false, 'the late creation event does not freeze a dispute already won');
+    assert.equal((await disputeDelivery(h, 'charge.dispute.closed', lost, 'lost')).status, 200);
+    assert.equal(row.disputeFrozen, true);
+    assert.equal((await disputeDelivery(h, 'charge.dispute.created', { ...lost, status: 'needs_response' })).status, 200);
+    assert.equal(row.disputeFrozen, true);
   } finally { await h.close(); }
 });
 
@@ -329,7 +394,9 @@ test('a failed compensation refund (no metadata) is routed via its PaymentIntent
   try {
     const response = await h.deliver({ id: 'evt_test_comp_failed', type: 'refund.failed', object: refund });
     assert.equal(response.status, 200, response.body);
-    assert.deepEqual(h.lookups, ['pi_test_comp'], 'ownership came from the PaymentIntent');
+    assert.deepEqual(h.lookups, ['pi_test_comp'], 'ownership came from the PaymentIntent, read once');
+    assert.deepEqual(h.revenue.mock.calls.map(call => [call.arguments[0].billId, call.arguments[0].amount, call.arguments[0].type]),
+      [['test-bill', 50, 'REFUND_REVERSAL']], 'the reversal uses the bill copied from the PaymentIntent (T3-4)');
     assert.equal(h.events.get('evt_test_comp_failed').status, 'COMPLETED');
     assert.ok(h.errors.mock.calls.some(call => /re_test_comp.*manual refund follow-up required/.test(String(call.arguments[0]))),
       'an operator-visible error asks a person to refund it');

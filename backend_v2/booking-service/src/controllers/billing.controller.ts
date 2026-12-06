@@ -260,8 +260,18 @@ const analyticsNumber = (value: unknown): number | undefined => {
     return typeof parsed === 'number' && Number.isFinite(parsed) ? parsed : undefined;
 };
 
+const eventTimestamp = (value: unknown): string => {
+    const parsed = typeof value === 'string' ? Date.parse(value) : NaN;
+    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : new Date().toISOString();
+};
+
 // GDPR: revenue analytics go to the caller's regional dataset through a free load job (owner plan M4).
-export const pushRevenueToBigQuery = async (txData: any, region: string) => {
+/**
+ * Load one revenue event. Best-effort by default (a failure is logged); with required: true the call waits until
+ * BigQuery reports the load job done (bounded polls) and rethrows any failure, so a webhook that is the only source of
+ * the row (refunds, T3-4) answers 5xx and Stripe redelivers it.
+ */
+export const pushRevenueToBigQuery = async (txData: any, region: string, options: { required?: boolean } = {}) => {
     try {
         const status = txData.status || "PAID";
         const amount = analyticsNumber(txData.amount);
@@ -269,7 +279,8 @@ export const pushRevenueToBigQuery = async (txData: any, region: string) => {
         // payment webhook (no type) report the same payment, so both count as PAYMENT; disputes, their resolution and
         // refunds keep their own type, so a dispute won (status PAID again) is not mistaken for the original payment.
         const ledgerType = !txData.type || txData.type === 'BOOKING_FEE' ? 'PAYMENT' : String(txData.type);
-        const eventKey = JSON.stringify(['revenue', txData.billId, status, amount ?? null, ledgerType]);
+        // eventRef separates repeated events with the same amount (e.g. two equal partial refunds, T3-4 review).
+        const eventKey = JSON.stringify(['revenue', txData.billId, status, amount ?? null, ledgerType, ...(txData.eventRef ? [String(txData.eventRef)] : [])]);
         const result = await loadAnalyticsRow('analytics_revenue', {
             transaction_id: txData.billId,
             patient_id: txData.patientId ? createHash('sha256').update(txData.patientId + HIPAA_SALT).digest('hex') : 'UNKNOWN',
@@ -277,11 +288,13 @@ export const pushRevenueToBigQuery = async (txData: any, region: string) => {
             amount,
             currency: getBillingSettings().currency.toUpperCase(),
             status,
-            timestamp: new Date().toISOString(),
-        }, region, { eventKey });
+            // A row loaded late (outbox, T3-4 review 3) keeps the time the event was recorded, not the load time.
+            timestamp: eventTimestamp(txData.timestamp),
+        }, region, { eventKey, waitForCompletion: options.required === true });
         logger.info("[BILLING] BigQuery revenue load", result);
     } catch (e: any) {
         logger.error("[BILLING] BigQuery revenue load failed", { error: e.message });
+        if (options.required) throw e;
     }
 };
 

@@ -139,7 +139,7 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
   const notices = [], receipts = [];
   mock.method(notifications, 'sendNotification', async notice => { notices.push(notice); });
   mock.method(eventBus, 'publishEvent', async () => {});
-  mock.method(billing, 'pushRevenueToBigQuery', async () => {});
+  const revenue = mock.method(billing, 'pushRevenueToBigQuery', async () => {});
   mock.method(billing, 'pushAppointmentToBigQuery', async () => {});
   mock.method(pdf.BookingPDFGenerator.prototype, 'generateReceipt', async data => { receipts.push(data); return 'test-receipt'; });
   mock.method(Stripe.prototype, '_prepResources', function () {
@@ -228,12 +228,14 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
   const invoke = controllerHttpHarness();
   const user = (sub, extra = {}) => ({ sub, region, email: `${sub}@example.test`, ...extra });
   return {
-    stripe, notices, receipts, regions, decryptRegions, loggedErrors, sub,
+    stripe, notices, receipts, regions, decryptRegions, loggedErrors, sub, revenue,
     bookedAppointments: () => table(APPOINTMENTS), lockFor: timeSlot => table(LOCKS).filter(l => l.lockId.endsWith(`#${timeSlot}`)),
     put: (tableName, item) => put(tableName, item),
     apt: (id = 'test-apt') => get(APPOINTMENTS, { appointmentId: id }),
     refundRows: () => table(BILLS).filter(b => b.type === 'REFUND'),
-    lock: (apt = appointment()) => get(LOCKS, { lockId: `${apt.doctorId}#${apt.timeSlot}` }),
+    // The stored appointment, not a fresh appointment(): its time slot is to the second, so a recomputed default could
+    // name another second under load and miss the lock (flaky 'slot lock untouched', 2026-12-06).
+    lock: (apt = get(APPOINTMENTS, { appointmentId: 'test-apt' }) ?? appointment()) => get(LOCKS, { lockId: `${apt.doctorId}#${apt.timeSlot}` }),
     patientCancel: (appointmentId = 'test-apt') => invoke(controller.cancelBookingUser, { body: { appointmentId }, user: user('test-patient') }),
     doctorCancel: (status = 'CANCELLED', appointmentId = 'test-apt') => invoke(controller.updateAppointment,
       { body: { appointmentId, status }, user: user('test-doctor', { isDoctor: true }) }),
@@ -437,6 +439,30 @@ test('cleanup refunds a doctor no-show with its key, keeps the patient no-show p
     assert.ok(noShowNotice, 'the patient is told about the no-show');
     assert.doesNotMatch(noShowNotice.message, /refund/i);
     assert.equal((await h.cleanup()).body.processed, 0, 'nothing is cancelled twice');
+  } finally { mock.restoreAll(); }
+});
+
+// T3-4 review: refund revenue analytics come only from Stripe's refund webhooks; a cancellation records its refund in
+// the ledger but pushes no refund analytics of its own (it would double count a refund the webhook also reports).
+test('patient, doctor and no-show cancellations push no refund analytics of their own', async () => {
+  const refundAnalytics = h => h.revenue.mock.calls.map(call => call.arguments[0]).filter(row => row.type === 'REFUND' || Number(row.amount) < 0);
+  try {
+    const h = harness({ refund: 'succeeded' });
+    assert.equal((await h.patientCancel()).status, 200);
+    assert.deepEqual(h.refundRows().map(r => r.status), ['PROCESSED'], 'the ledger still records the refund');
+    assert.deepEqual(refundAnalytics(h), []);
+  } finally { mock.restoreAll(); }
+  try {
+    const h = harness({ refund: 'succeeded' });
+    assert.equal((await h.doctorCancel()).status, 200);
+    assert.deepEqual(refundAnalytics(h), []);
+  } finally { mock.restoreAll(); }
+  try {
+    const doctorFault = appointment({ appointmentId: 'test-doctor-fault', timeSlot: slot(-40 * 60_000), patientArrived: true });
+    const h = harness({ appointments: [doctorFault] });
+    assert.equal((await h.cleanup()).status, 200);
+    assert.equal(h.apt('test-doctor-fault').status, 'CANCELLED_DOCTOR_FAULT');
+    assert.deepEqual(refundAnalytics(h), []);
   } finally { mock.restoreAll(); }
 });
 

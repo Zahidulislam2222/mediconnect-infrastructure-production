@@ -35,7 +35,8 @@ function harness(rows, { pageSize = 100, failDecrypt = false } = {}) {
     const kind = command.constructor.name; const input = command.input;
     if (kind === 'GetCommand') return { Item: structuredClone(table.get(input.Key.doctorId)) };
     if (kind === 'ScanCommand') {
-      assert.equal(input.FilterExpression, 'verificationStatus = :approved', 'the patient list asks only for bookable doctors');
+      // T8-62: an erased row keeps no APPROVED status, but the erasure marker excludes it even if the status was reset.
+      assert.equal(input.FilterExpression, 'verificationStatus = :approved AND attribute_not_exists(erasureStartedAt)', 'the patient list asks only for bookable doctors');
       const all = [...table.values()];
       const start = input.ExclusiveStartKey ? all.findIndex(row => row.doctorId === input.ExclusiveStartKey.doctorId) + 1 : 0;
       const page = all.slice(start, start + pageSize);

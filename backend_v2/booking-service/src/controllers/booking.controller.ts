@@ -377,7 +377,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
             doctorId, timeSlot: normalizedTime, region, ipAddress: req.ip
         });
 
-        // Push initial PAID revenue to BigQuery analytics (symmetric with REFUND push on cancel)
+        // Push initial PAID revenue to BigQuery analytics (refunds are recorded from Stripe's refund webhooks)
         pushRevenueToBigQuery({
             billId: transactionId,
             patientId,
@@ -746,7 +746,6 @@ export const cancelBookingUser = catchAsync(async (req: Request, res: Response) 
     }
 
     // 3b. Atomic: Update appointment status + create refund transaction (only when a payment was taken)
-    const transactionId = refundBillId(appointmentId);
     const ledgerDescription = refund.refundStatus === "REQUIRES_MANUAL_REFUND"
         ? CANCELLATION_COPY.ledgerPatient.manual : CANCELLATION_COPY.ledgerPatient.refunded;
     await finalizeCancellation(docClient, apt, { status: "CANCELLED", resource: fhirResource, refund, claim, ledgerDescription });
@@ -823,17 +822,8 @@ export const cancelBookingUser = catchAsync(async (req: Request, res: Response) 
         amountPaid: apt.amountPaid
     }, region).catch(e => logger.error("[BOOKING] BigQuery cancellation sync failed", { error: e.message }));
 
-    // Push refund revenue to BigQuery analytics
-    if (refund.recordLedger) {
-        pushRevenueToBigQuery({
-            billId: transactionId,
-            patientId: apt.patientId,
-            doctorId: apt.doctorId || "UNKNOWN",
-            amount: -(apt.amountPaid || 0),
-            status: REVENUE_STATUS[refund.refundStatus],
-            type: "REFUND",
-        }, region).catch(e => logger.error("[BOOKING] BigQuery refund revenue sync failed", { error: e.message }));
-    }
+    // Refund revenue analytics come only from Stripe's charge.refunded / refund.failed webhooks, i.e. money that actually
+    // moved (T3-4 review): a cancellation, no-show or retry here records its ledger row but never an analytics refund.
 
     // Fire-and-forget cancellation notification
     sendNotification({
@@ -952,9 +942,6 @@ export const updateAppointment = catchAsync(async (req: Request, res: Response) 
 type RefundOutcome = { refundId: string; refundStatus: RefundStatus; recordLedger: boolean };
 const PROVIDER_REFUND_STATUS: Record<string, RefundStatus> = { succeeded: "ISSUED", pending: "PENDING" };
 const RECORDED_REFUND_STATUSES: readonly string[] = ["ISSUED", "PENDING", "REQUIRES_MANUAL_REFUND"];
-const REVENUE_STATUS: Record<RefundStatus, string> = {
-    ISSUED: "REFUNDED", PENDING: "REFUND_PENDING", REQUIRES_MANUAL_REFUND: "REFUND_FAILED", NOT_APPLICABLE: "NOT_APPLICABLE"
-};
 const ledgerStatusOf = (refundStatus: RefundStatus) =>
     refundStatus === "ISSUED" || refundStatus === "PENDING" ? "PROCESSED" : MANUAL_REFUND_LEDGER_STATUS;
 
@@ -1163,7 +1150,6 @@ async function cancelAppointment(apt: any, newStatus: string, refund: RefundOutc
     const storedResource = apt.resource ? structuredClone(apt.resource) : null;
     // FIX #7: Decrypt PHI names for downstream use (PDF receipt)
     await decryptAppointmentNames(apt, region);
-    const refundBill = refundBillId(apt.appointmentId);
     if (storedResource) {
         storedResource.status = FHIR_CANCELLED;
         if (Array.isArray(storedResource.participant)) {
@@ -1203,17 +1189,7 @@ async function cancelAppointment(apt: any, newStatus: string, refund: RefundOutc
             specialization: apt.specialization
         }, region).catch(e => logger.error("[BOOKING] BigQuery cancellation sync failed", { error: e.message }));
 
-        // Push refund revenue to BigQuery analytics
-        if (refund.recordLedger) {
-            pushRevenueToBigQuery({
-                billId: refundBill,
-                patientId: apt.patientId,
-                doctorId: apt.doctorId || "UNKNOWN",
-                amount: -(apt.amountPaid || 0),
-                status: REVENUE_STATUS[refundStatus],
-                type: "REFUND",
-            }, region).catch(e => logger.error("[BOOKING] BigQuery refund revenue sync failed", { error: e.message }));
-        }
+        // Refund revenue analytics come only from Stripe's refund webhooks (T3-4 review); see cancelAppointmentForPatient.
 
         // FIX #10: Audit log for cancellation
         try {

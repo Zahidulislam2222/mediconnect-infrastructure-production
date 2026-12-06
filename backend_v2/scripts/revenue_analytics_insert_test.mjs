@@ -73,3 +73,50 @@ test('the amount in the key is the normalised one, so "25" and 25 are the same e
   const jobs = await capture([{ ...paid, amount: '25' }, { ...paid, amount: 25 }]);
   assert.equal(jobs[0].jobId, jobs[1].jobId);
 });
+
+// T3-4 review: two equal partial refunds differ only in their event reference (the cumulative refunded amount).
+test('equal refund amounts with different event references keep distinct job ids; the same reference repeats', async () => {
+  const refund = { ...paid, amount: -10, status: 'PARTIALLY_REFUNDED', type: 'REFUND' };
+  const jobs = await capture([{ ...refund, eventRef: 'refunded-to:1000' }, { ...refund, eventRef: 'refunded-to:2000' }, { ...refund, eventRef: 'refunded-to:2000' }]);
+  assert.notEqual(jobs[0].jobId, jobs[1].jobId);
+  assert.equal(jobs[1].jobId, jobs[2].jobId);
+});
+
+test('a failed load is logged and swallowed by default, rethrown when the caller requires the row', async () => {
+  mock.method(GoogleAuth.prototype, 'getClient', async () => ({ getAccessToken: async () => ({ token: 'test-token' }) }));
+  mock.method(GoogleAuth.prototype, 'getProjectId', async () => 'test-project');
+  mock.method(globalThis, 'fetch', async () => new Response('{}', { status: 503 }));
+  try {
+    await billing.pushRevenueToBigQuery(paid, 'EU');
+    await assert.rejects(billing.pushRevenueToBigQuery(paid, 'EU', { required: true }), /ANALYTICS_LOAD/);
+  } finally { mock.restoreAll(); }
+});
+
+// T3-4 review 2 #4: a required row waits for the load job, so a job that fails after it was accepted is not taken as
+// recorded; a best-effort row returns once the job is accepted.
+test('a required load waits for the job and fails on a job error; a best-effort load does not wait', async () => {
+  process.env.PRIVACY_BQ_POLL_DELAY_MS = '1';
+  const reads = [];
+  mock.method(GoogleAuth.prototype, 'getClient', async () => ({ getAccessToken: async () => ({ token: 'test-token' }) }));
+  mock.method(GoogleAuth.prototype, 'getProjectId', async () => 'test-project');
+  mock.method(globalThis, 'fetch', async (url, options) => {
+    if ((options?.method ?? 'GET') === 'GET') { reads.push(String(url)); return new Response('{"status":{"state":"DONE","errorResult":{"reason":"invalid"}}}'); }
+    return new Response('{"status":{"state":"PENDING"}}');
+  });
+  try {
+    await billing.pushRevenueToBigQuery(paid, 'EU');
+    assert.equal(reads.length, 0, 'best effort: accepted is enough');
+    await assert.rejects(billing.pushRevenueToBigQuery({ ...paid, status: 'REFUNDED' }, 'EU', { required: true }), /ANALYTICS_LOAD_FAILED/);
+    assert.ok(reads.length >= 1, 'required: the job status was read');
+  } finally { mock.restoreAll(); }
+});
+
+// T3-4 review 3 #4: a refund row loaded late (outbox) keeps the time the refund was recorded, so it lands in the right
+// revenue period; a row without a recorded time (or an unreadable one) is stamped with the load time as before.
+test('a recorded event time is kept; a missing or invalid one falls back to the load time', async () => {
+  const before = Date.now();
+  const jobs = await capture([{ ...paid, timestamp: '2026-12-31T23:59:00.000Z' }, paid, { ...paid, status: 'X', timestamp: 'not a time' }]);
+  assert.equal(jobs[0].row.timestamp, '2026-12-31T23:59:00.000Z');
+  for (const job of jobs.slice(1)) assert.ok(Date.parse(job.row.timestamp) >= before, 'load time');
+  assert.equal(jobs[0].jobId, jobs[1].jobId, 'the time is not part of the event key');
+});

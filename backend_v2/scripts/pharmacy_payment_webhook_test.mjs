@@ -147,7 +147,7 @@ function harness({ rx = {}, bill = {}, appointment, failTransactions = 0, failBi
   const stripe = new Stripe('sk_test_key');
   let sequence = 0;
   async function deliver(metadata = { billId: 'test-bill', patientId: 'test-patient', type: 'PHARMACY', region: 'us-east-1' }, eventId = `evt_test_${++sequence}`) {
-    const payload = JSON.stringify({ id: eventId, object: 'event', type: 'payment_intent.succeeded',
+    const payload = JSON.stringify({ id: eventId, object: 'event', api_version: '2023-10-16', type: 'payment_intent.succeeded',
       data: { object: { id: 'pi_test', object: 'payment_intent', amount: 1200, currency: 'usd', status: 'succeeded', metadata } } });
     const signature = stripe.webhooks.generateTestHeaderString({ payload, secret: WEBHOOK_SECRET });
     const result = { status: 200 };

@@ -72,7 +72,8 @@ test('a MediConnect refund created without metadata (compensation) is routed thr
   const refund = { object: 'refund', metadata: {}, payment_intent: 'pi_test_us' };
   assert.deepEqual(await routeWebhookEvent('refund.failed', refund, US, lookup(intents)), { kind: 'process', region: 'US' });
   assert.deepEqual(await routeWebhookEvent('refund.failed', refund, EU, lookup(intents)), { kind: 'ignore', reason: 'OTHER_REGION' });
-  assert.equal(refund.metadata.billId, undefined, 'only disputes receive the bill id');
+  assert.equal(refund.metadata.billId, 'test-bill', 'a refund without metadata receives its bill id for the failed-refund reversal (T3-4)');
+  assert.equal(refund.metadata.region, undefined, 'the region is used for routing only, never copied');
 });
 
 test('an object that already carries its region needs no lookup; a failed lookup propagates for retry', async () => {
