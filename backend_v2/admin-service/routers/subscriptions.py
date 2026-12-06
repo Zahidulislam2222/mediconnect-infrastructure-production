@@ -137,19 +137,25 @@ async def freeze_subscription(patient_id: str, body: FreezeRequest, region: str 
 
 @router.post("/subscriptions/{patient_id}/unfreeze")
 async def unfreeze_subscription(patient_id: str, region: str = Query("us-east-1"), admin: Dict[str, Any] = Depends(require_admin)):
-    """Remove the admin freeze; benefits return only when no Stripe dispute still blocks them."""
+    """Remove the admin freeze; benefits return only when no Stripe dispute still blocks them.
+
+    Phase 4 review #9: only an admin freeze can be removed here. A row without ADMIN_FREEZE in its blocking set (a
+    Stripe dispute freeze, or a flag-only freeze from before T8-36) is answered 409 and left frozen.
+    """
     table = get_table(TABLE_SUBSCRIPTIONS, region)
     now = datetime.now(timezone.utc).isoformat()
     try:
         table.update_item(
             Key={"patientId": patient_id},
             UpdateExpression="DELETE blockingDisputeIds :ids SET updatedAt = :now REMOVE adminFrozenAt, adminFrozenBy, adminFreezeReason",
-            ConditionExpression="attribute_exists(patientId)",
-            ExpressionAttributeValues={":ids": {ADMIN_FREEZE_ID}, ":now": now},
+            ConditionExpression="attribute_exists(patientId) AND contains(blockingDisputeIds, :admin)",
+            ExpressionAttributeValues={":ids": {ADMIN_FREEZE_ID}, ":admin": ADMIN_FREEZE_ID, ":now": now},
         )
     except ClientError as error:
         if is_condition_failure(error):
-            raise HTTPException(status_code=404, detail="No subscription found for this patient") from error
+            if not table.get_item(Key={"patientId": patient_id}, ConsistentRead=True).get("Item"):
+                raise HTTPException(status_code=404, detail="No subscription found for this patient") from error
+            raise HTTPException(status_code=409, detail="This subscription has no admin freeze to remove") from error
         raise
     still_frozen = False
     try:

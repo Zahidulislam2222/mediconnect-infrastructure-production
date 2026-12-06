@@ -314,3 +314,31 @@ test('an unfreeze landing between the read and the replacement write makes the w
     assert.equal(h.sub().disputeFrozen, false);
   } finally { await h.close(); }
 });
+// Phase 4 review #8: an admin freeze (ADMIN_FREEZE in the blocking set, adminFrozenAt) travels with the replacement,
+// and an admin freeze landing between the read and the replacement write makes the write retry.
+test('a replacement keeps the admin freeze, and an admin freeze in between makes the write retry', async () => {
+  const adminFrozen = { ...frozenCancelled, blockingDisputeIds: new Set(['ADMIN_FREEZE']), adminFrozenAt: '2026-01-20T00:00:00.000Z',
+    adminFrozenBy: 'admin-1', adminFreezeReason: 'Card testing pattern' };
+  let h = await harness({ subscription: adminFrozen });
+  try {
+    assert.equal(await h.deliver({ id: 'evt_test_replacement_admin', type: 'customer.subscription.created', object: replacementObject }), 200);
+    assert.equal(h.sub().disputeFrozen, true);
+    assert.deepEqual([...h.sub().blockingDisputeIds], ['ADMIN_FREEZE']);
+    assert.equal(h.sub().adminFrozenBy, 'admin-1');
+    assert.equal(h.sub().adminFreezeReason, 'Card testing pattern');
+  } finally { await h.close(); }
+  h = await harness({ subscription: { ...frozenCancelled, disputeFrozen: false, blockingDisputeIds: undefined }, blockFirst: true });
+  try {
+    const pending = h.deliver({ id: 'evt_test_replacement_admin_race', type: 'customer.subscription.created', object: replacementObject });
+    let settled = false; pending.finally(() => { settled = true; });
+    for (let i = 0; i < 10_000 && h.calls() < 1 && !settled; i++) await new Promise(done => setImmediate(done));
+    assert.equal(h.calls(), 1, 'the replacement write is waiting');
+    // The admin freeze writes the set, the flag and adminFrozenAt together (routers/subscriptions.py freeze).
+    Object.assign(h.sub(), { blockingDisputeIds: new Set(['ADMIN_FREEZE']), adminFrozenAt: '2026-02-01T00:00:02.000Z' });
+    h.resume();
+    assert.equal(await pending, 503, 'the stale write is refused and Stripe redelivers');
+    assert.equal(await h.deliver({ id: 'evt_test_replacement_admin_race', type: 'customer.subscription.created', object: replacementObject }), 200);
+    assert.deepEqual([...h.sub().blockingDisputeIds], ['ADMIN_FREEZE']);
+    assert.equal(h.sub().adminFrozenAt, '2026-02-01T00:00:02.000Z');
+  } finally { await h.close(); }
+});

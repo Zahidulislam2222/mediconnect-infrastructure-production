@@ -238,10 +238,16 @@ const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : 
     } catch (error) {
         // T8-69: the comparison failed after this request replaced the ID card; if erasure ran meanwhile, that card is
         // the retained legal record and must get its retention tags back before the error propagates.
+        // Phase 4 review #10: strongly consistent (an erasure that just started is seen), and a failure of this clean-up
+        // is logged, never thrown in place of the comparison error.
         if (idImage) {
-            const latest = await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: userId } }))
-                .catch(() => undefined);
-            if (!latest || isErasedRow(latest.Item)) await applyErasureFileRules(regionalS3, bucketName, { idCardKey });
+            try {
+                const latest = await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: userId }, ConsistentRead: true }))
+                    .catch(() => undefined);
+                if (!latest || isErasedRow(latest.Item)) await applyErasureFileRules(regionalS3, bucketName, { idCardKey });
+            } catch (cleanupError: any) {
+                safeError("Erasure re-check after a failed face comparison failed", cleanupError);
+            }
         }
         throw error;
     }
@@ -323,8 +329,32 @@ const NOT_ERASED_CONDITION = 'attribute_exists(doctorId) AND attribute_not_exist
 /** The same rule for a row already read (early checks before uploads). */
 const isErasedRow = (row: Record<string, any> | undefined) => !row || row.verificationStatus === ERASED_STATUS || row.erasureStartedAt !== undefined;
 const isErasedOrMissing = (error: any) => error?.name === 'ConditionalCheckFailedException';
+/**
+ * Phase 4 review #6: a suspended doctor stays suspended until an admin reactivates them; an identity change, a diploma
+ * upload or an officer approval cannot move them to another status. Used with ":suspendedStatus": SUSPENDED_STATUS.
+ */
+const NOT_SUSPENDED_CONDITION = '(attribute_not_exists(verificationStatus) OR verificationStatus <> :suspendedStatus)';
+/** After a refused conditional write: was the row erased (404) or is the doctor suspended (409)? */
+async function refusedStatusWrite(docClient: any, id: string): Promise<'erased' | 'suspended' | 'changed'> {
+    const row = (await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: id }, ConsistentRead: true }))).Item;
+    if (isErasedRow(row)) return 'erased';
+    return row?.verificationStatus === SUSPENDED_STATUS ? 'suspended' : 'changed';
+}
+const SUSPENDED_ANSWER = { error: 'Your account is suspended; an administrator must review it first.' };
 /** S3's answer for an object that does not exist (tagging a key never uploaded). */
 const isMissingObject = (error: any) => error?.name === 'NoSuchKey' || error?.Code === 'NoSuchKey' || error?.$metadata?.httpStatusCode === 404;
+/**
+ * A doctor's legal records (ID card, diploma) are retained after account deletion. Any key under the doctor's folder
+ * that is, or names, one of them is a legal record (Phase 4 review #1).
+ */
+export function isLegalRecordKey(doctorId: string, key: string, known: string[] = []): boolean {
+    const prefix = `doctor/${doctorId}/`;
+    if (known.includes(key)) return true;
+    if (!key.startsWith(prefix)) return false;
+    const name = key.slice(prefix.length).toLowerCase();
+    return name.startsWith('id_card') || name.includes('diploma');
+}
+
 // S3 lifecycle tags of an erased doctor's files (bucket rules key on them): the ID card and diploma are legal records
 // kept 7 years; face photos are biometric and deleted.
 const LEGAL_RETENTION_TAGS = { Tagging: { TagSet: [{ Key: "Status", Value: "Deleted" }, { Key: "RetentionPeriod", Value: "7Years" }] } };
@@ -352,7 +382,9 @@ const applyErasureFileRules = async (s3: any, bucket: string, uploaded: { selfie
 };
 
 /** Stored for the service itself, never returned, not even to the doctor (T8-53). */
-const INTERNAL_DOCTOR_FIELDS = ['googleRefreshToken', 'erasureStartedAt', 'erasureIncompleteSteps'] as const;
+// Phase 4 review #14: suspension/closure bookkeeping, the admin's id and the ID-check selfie key stay internal too.
+const INTERNAL_DOCTOR_FIELDS = ['googleRefreshToken', 'erasureStartedAt', 'erasureIncompleteSteps', 'identitySelfieKey',
+    'statusBeforeSuspension', 'statusBeforeClosure', 'suspendedBy'] as const;
 
 function withoutInternalFields<T extends Record<string, any> | undefined>(row: T): T {
     if (!row) return row;
@@ -492,6 +524,12 @@ export const updateDoctor = catchAsync(async (req: Request, res: Response) => {
         }
         const match = updates.avatar.match(/(patient|doctor)\/[a-zA-Z0-9-]+\/[^?]+/);
         if (match) updates.avatar = match[0];
+        // Phase 4 review #1: a profile photo can never name a legal record (ID card, diploma), which account deletion
+        // must retain; naming one is refused instead of stored.
+        if (isLegalRecordKey(id, updates.avatar)) {
+            await writeAuditLog(authUser.sub, id, "SPOOF_ATTEMPT", "Attempted to use a legal record as the profile photo", { region: extractRegion(req), ipAddress: req.ip });
+            return res.status(400).json({ error: "A profile photo cannot be an identity or credential document." });
+        }
     }
 
     // Only a real change of name or specialization is a credential change. The settings page sends both with every
@@ -580,9 +618,9 @@ export const updateDoctor = catchAsync(async (req: Request, res: Response) => {
             TableName: CONFIG.DYNAMO_TABLE,
             Key: { doctorId: id },
             UpdateExpression: "SET " + parts.join(", "),
-            ConditionExpression: NOT_ERASED_CONDITION,
+            ConditionExpression: requiresReverification ? `${NOT_ERASED_CONDITION} AND ${NOT_SUSPENDED_CONDITION}` : NOT_ERASED_CONDITION,
             ExpressionAttributeNames: names,
-            ExpressionAttributeValues: { ...values, ":erasedStatus": ERASED_STATUS },
+            ExpressionAttributeValues: { ...values, ":erasedStatus": ERASED_STATUS, ...(requiresReverification ? { ":suspendedStatus": SUSPENDED_STATUS } : {}) },
             ReturnValues: "ALL_NEW"
         }));
 
@@ -606,7 +644,12 @@ export const updateDoctor = catchAsync(async (req: Request, res: Response) => {
             profile: withoutInternalFields(response.Attributes)
         });
     } catch (dbError: any) {
-        if (isErasedOrMissing(dbError)) return res.status(404).json({ error: 'Doctor not found' });
+        if (isErasedOrMissing(dbError)) {
+            const refused = requiresReverification ? await refusedStatusWrite(docClient, id) : 'erased';
+            if (refused === 'suspended') return res.status(409).json(SUSPENDED_ANSWER);
+            if (refused === 'changed') return res.status(409).json({ error: 'Account status changed; please retry' });
+            return res.status(404).json({ error: 'Doctor not found' });
+        }
         safeError("DynamoDB Update Error:", dbError.message);
         res.status(500).json({ error: "Database update failed" });
     }
@@ -762,18 +805,24 @@ export const verifyDiploma = catchAsync(async (req: Request, res: Response) => {
                 TableName: CONFIG.DYNAMO_TABLE,
                 Key: { doctorId: id },
                 UpdateExpression: "SET isDiplomaAutoVerified = :v, isOfficerApproved = :o, verificationStatus = :s, diplomaUrl = :u, aiExtractedText = :txt",
-                ConditionExpression: NOT_ERASED_CONDITION,
+                ConditionExpression: `${NOT_ERASED_CONDITION} AND ${NOT_SUSPENDED_CONDITION}`,
                 ExpressionAttributeValues: {
                     ":v": isLegit,
                     ":o": false,
                     ":s": status,
                     ":u": `s3://${bucketName}/${s3Key}`,
                     ":txt": fullOcrText.substring(0, 500),
-                    ":erasedStatus": ERASED_STATUS
+                    ":erasedStatus": ERASED_STATUS,
+                    ":suspendedStatus": SUSPENDED_STATUS
                 }
             }));
         } catch (error: any) {
-            if (isErasedOrMissing(error)) return res.status(404).json({ error: 'Doctor not found' });
+            if (isErasedOrMissing(error)) {
+                const refused = await refusedStatusWrite(docClient, id);
+                if (refused === 'suspended') return res.status(409).json(SUSPENDED_ANSWER);
+                if (refused === 'changed') return res.status(409).json({ error: 'Account status changed; please retry' });
+                return res.status(404).json({ error: 'Doctor not found' });
+            }
             throw error;
         }
 
@@ -949,6 +998,11 @@ export const requestDoctorClosure = catchAsync(async (req: Request, res: Respons
         return res.status(403).json({ error: "You can only request closure for your own account." });
     }
 
+    // Phase 4 review #2: a repeated request (double submit, retry) changes nothing; otherwise it would record the
+    // SUSPENDED status the first request set as the status to restore.
+    if (userCheck.Item.closureStatus === PENDING_CLOSURE_STATUS) {
+        return res.status(200).json({ message: "Closure already requested", status: PENDING_CLOSURE_STATUS });
+    }
     // T8-66: keep the status held at the request (statusBeforeClosure) so that an admin who rejects the closure
     // restores it instead of approving the doctor. The write is fenced on the status read: a concurrent change is a 409.
     const prior = userCheck.Item.verificationStatus;
@@ -957,7 +1011,8 @@ export const requestDoctorClosure = catchAsync(async (req: Request, res: Respons
         Key: { doctorId: id },
         UpdateExpression: prior === undefined ? "SET closureStatus = :p, verificationStatus = :s"
             : "SET closureStatus = :p, verificationStatus = :s, statusBeforeClosure = :prior",
-        ConditionExpression: `${NOT_ERASED_CONDITION} AND ${prior === undefined ? 'attribute_not_exists(verificationStatus)' : 'verificationStatus = :prior'}`,
+        ConditionExpression: `${NOT_ERASED_CONDITION} AND ${prior === undefined ? 'attribute_not_exists(verificationStatus)' : 'verificationStatus = :prior'}`
+            + ' AND (attribute_not_exists(closureStatus) OR closureStatus <> :p)',
         ExpressionAttributeValues: { ":p": PENDING_CLOSURE_STATUS, ":s": SUSPENDED_STATUS, ":erasedStatus": ERASED_STATUS,
             ...(prior === undefined ? {} : { ":prior": prior }) }
     })).catch(async (error: any) => {
@@ -1452,15 +1507,14 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
     // 3. TAG S3 FILES FOR 7-YEAR PURGE (Law 2026)
     const retentionTags = LEGAL_RETENTION_TAGS;
 
+    // Phase 4 review #1: the legal records are computed once; the photo sweep below must never delete one of them.
+    const legalRecords = [`doctor/${id}/id_card.jpg`];
+    if (typeof userCheck.Item.diplomaUrl === 'string') {
+        const exactDiplomaKey = userCheck.Item.diplomaUrl.split('/').slice(3).join('/');
+        if (exactDiplomaKey) legalRecords.push(exactDiplomaKey);
+    }
+
     try {
-
-        const legalRecords =[`doctor/${id}/id_card.jpg`];
-
-        if (userCheck.Item.diplomaUrl) {
-
-            const exactDiplomaKey = userCheck.Item.diplomaUrl.split('/').slice(3).join('/');
-            if (exactDiplomaKey) legalRecords.push(exactDiplomaKey);
-        }
 
         // T8-69: one try per file, so a file that was never uploaded (NoSuchKey: nothing to retain) or one failure
         // does not stop the others; a real failure is recorded as incomplete for the retry.
@@ -1485,7 +1539,8 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         const photos = [`doctor/${id}/profile_picture.jpg`, `doctor/${id}/profile_picture.png`, `doctor/${id}/selfie_verified.jpg`, `doctor/${id}/selfie_verified.png` ];
         // T8-69: an uploaded profile photo can live under another name; include the row's own photo keys.
         for (const stored of [userCheck.Item.avatar, userCheck.Item.identitySelfieKey]) {
-            if (typeof stored === 'string' && stored.startsWith(`doctor/${id}/`) && !photos.includes(stored)) photos.push(stored);
+            if (typeof stored === 'string' && stored.startsWith(`doctor/${id}/`) && !photos.includes(stored)
+                && !isLegalRecordKey(id, stored, legalRecords)) photos.push(stored);
         }
         // T8-69: one try per photo. Tag first (the bucket's biometric rule also catches it), then delete; a photo that
         // does not exist needs no deletion, and one failure does not leave the remaining photos in place.
@@ -1620,15 +1675,18 @@ export const approveDoctorByOfficer = catchAsync(async (req: Request, res: Respo
         TableName: CONFIG.DYNAMO_TABLE,
         Key: { doctorId: id },
         UpdateExpression: "SET isOfficerApproved = :t, verificationStatus = :s, #res.active = :t",
-        ConditionExpression: NOT_ERASED_CONDITION,
+        ConditionExpression: `${NOT_ERASED_CONDITION} AND ${NOT_SUSPENDED_CONDITION}`,
         ExpressionAttributeNames: { "#res": "resource" },
         ExpressionAttributeValues: {
             ":t": true,
             ":s": "APPROVED",
-            ":erasedStatus": ERASED_STATUS
+            ":erasedStatus": ERASED_STATUS,
+            ":suspendedStatus": SUSPENDED_STATUS
         }
-    })).catch((error: any) => { if (isErasedOrMissing(error)) return 'erased'; throw error; });
+    })).catch(async (error: any) => { if (isErasedOrMissing(error)) return refusedStatusWrite(docClient, id); throw error; });
     if (approvalWrite === 'erased') return res.status(404).json({ error: 'Doctor not found' });
+    if (approvalWrite === 'suspended') return res.status(409).json({ error: 'The doctor is suspended; an administrator must reactivate them first.' });
+    if (approvalWrite === 'changed') return res.status(409).json({ error: 'Account status changed; please retry' });
 
     await writeAuditLog(authUser.sub, id, "OFFICER_APPROVAL", "Human Medical Officer manually verified AI data and diploma", {
         region,

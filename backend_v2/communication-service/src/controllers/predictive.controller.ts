@@ -14,11 +14,12 @@ const extractRegion = (req: Request): string => requestJurisdiction(req);
 
 export const predictRisk = async (req: Request, res: Response) => {
     const doctor = (req as any).user;
-    const { patientId, vitals, modelType } = req.body;
+    const { patientId, vitals, modelType, history } = req.body;
     const predictionId = uuidv4();
     const userRegion = extractRegion(req);
 
-    const isDoctor = doctor.role === 'practitioner' || doctor.role === 'doctor' || doctor['cognito:groups']?.includes('doctor');
+    // Phase 4 review #5: identify doctors the way the auth middleware does (isDoctor), as T8-54 did for chat.
+    const isDoctor = doctor?.isDoctor === true;
     
     if (!isDoctor) {
         await writeAuditLog(doctor.sub, patientId, "UNAUTHORIZED_AI_ACCESS", "Blocked non-doctor prediction attempt", { region: userRegion, ipAddress: req.ip });
@@ -26,7 +27,8 @@ export const predictRisk = async (req: Request, res: Response) => {
     }
 
     try {
-        const clinicalContext = `Model Type: ${modelType} | Vitals: Temp: ${vitals.temperature}°F, HR: ${vitals.heartRate} BPM, BP: ${vitals.systolicBP}/${vitals.diastolicBP}, RR: ${vitals.respRate}, Age: ${vitals.age}`;
+        const visits = history ? ` | Visits in the last 30 days: ${history.recentVisits ?? 'unknown'}, missed/cancelled: ${history.missedAppointments ?? 'unknown'}` : '';
+        const clinicalContext = `Model Type: ${modelType} | Vitals: Temp: ${vitals.temp}°F, HR: ${vitals.heartRate} BPM, Systolic BP: ${vitals.bpSys}, Age: ${vitals.age}${visits}`;
 
         const prompt = `Act as a clinical data scientist. Analyze these vitals: ${clinicalContext}. Provide a Risk Assessment following this EXACT JSON format: {"riskScore": number (0-100), "riskLevel": "Low" | "Medium" | "High", "clinicalJustification": "string", "recommendedIntervention": "string"}. Return ONLY JSON. No markdown.`;
 

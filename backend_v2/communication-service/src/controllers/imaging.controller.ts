@@ -21,7 +21,9 @@ export const analyzeClinicalImage = async (req: Request, res: Response) => {
     const reportId = uuidv4();
     const userRegion = extractRegion(req);
 
-    const isAuthorized = doctor.role === 'practitioner' || doctor.role === 'doctor' || doctor.role === 'patient';
+    // Phase 4 review #5: the auth middleware sets isDoctor/isPatient (never role); requireAiPatientAccess has already
+    // limited the caller to the patient or an approved doctor with a care link.
+    const isAuthorized = doctor?.isDoctor === true || doctor?.isPatient === true;
 
     if (!isAuthorized) {
         await writeAuditLog(doctor.sub, patientId || "UNKNOWN", "UNAUTHORIZED_AI_ACCESS", "Blocked AI Vision access", { region: userRegion, ipAddress: req.ip });

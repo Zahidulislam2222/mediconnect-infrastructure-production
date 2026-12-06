@@ -1236,12 +1236,16 @@ async function handleSubscriptionCreated(subscription: Stripe.Subscription, regi
             + ` AND ${existing.disputedAt === undefined ? 'attribute_not_exists(disputedAt)' : 'disputedAt = :previousDisputedAt'}`
             + ` AND ${existing.disputeResolvedAt === undefined ? 'attribute_not_exists(disputeResolvedAt)' : 'disputeResolvedAt = :previousResolvedAt'}`
             + ` AND ${existing.disputeFrozen === undefined ? 'attribute_not_exists(disputeFrozen)' : 'disputeFrozen = :previousFrozen'}`
+            // Phase 4 review #8: an admin freeze or unfreeze (adminFrozenAt set/removed) between the read and this write
+            // changes the blocking set; the replacement must not overwrite it.
+            + ` AND ${existing.adminFrozenAt === undefined ? 'attribute_not_exists(adminFrozenAt)' : 'adminFrozenAt = :previousAdminFrozenAt'}`
             : 'attribute_not_exists(patientId)',
         ...(existing ? { ExpressionAttributeNames: { '#status': 'status' }, ExpressionAttributeValues: {
             ':previous': existing.stripeSubscriptionId, ':cancelled': SubscriptionStatus.CANCELLED, ':previousEnd': existing.cycleEnd,
             ...(existing.disputedAt === undefined ? {} : { ':previousDisputedAt': existing.disputedAt }),
             ...(existing.disputeResolvedAt === undefined ? {} : { ':previousResolvedAt': existing.disputeResolvedAt }),
             ...(existing.disputeFrozen === undefined ? {} : { ':previousFrozen': existing.disputeFrozen }),
+            ...(existing.adminFrozenAt === undefined ? {} : { ':previousAdminFrozenAt': existing.adminFrozenAt }),
         } } : {}),
         Item: {
             patientId,
@@ -1263,6 +1267,9 @@ async function handleSubscriptionCreated(subscription: Stripe.Subscription, regi
             ...(existing?.releasedDisputeIds ? { releasedDisputeIds: existing.releasedDisputeIds } : {}),
             ...(existing?.disputedAt === undefined ? {} : { disputedAt: existing.disputedAt }),
             ...(existing?.disputeResolvedAt === undefined ? {} : { disputeResolvedAt: existing.disputeResolvedAt }),
+            // The admin freeze (Phase 4 T4-5) travels with the blocking set it belongs to.
+            ...Object.fromEntries((['adminFrozenAt', 'adminFrozenBy', 'adminFreezeReason'] as const)
+                .filter(field => existing?.[field] !== undefined).map(field => [field, existing![field]])),
             consentTimestamp: consentTimestamp || now,
             consentTermsVersion: consentTermsVersion || '1.0',
             createdAt: now,

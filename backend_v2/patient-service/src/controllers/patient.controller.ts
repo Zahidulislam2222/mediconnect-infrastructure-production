@@ -1511,6 +1511,8 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
             FilterExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId },
             ProjectionExpression: 'logId, #ts, actorId, #action, #region', ExpressionAttributeNames: { '#ts': 'timestamp', '#action': 'action', '#region': 'region' },
             ExclusiveStartKey: startKey })))
+            // Phase 4 review #7: who acted is shown as a label (the patient themself, or staff), never a staff id.
+            .map(({ actorId, ...entry }): Record<string, unknown> => ({ ...entry, actor: actorId === userId ? 'SELF' : 'STAFF' }))
             .sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)));
     }
     catch {

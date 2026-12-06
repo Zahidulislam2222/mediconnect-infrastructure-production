@@ -17,7 +17,7 @@ const audit = require('./dist/shared/audit.js');
 const { GoogleAuth } = require('google-auth-library');
 const { deleteProfile, reviewErasure, exportPatientData } = require('./dist/patient-service/src/controllers/patient.controller.js');
 
-async function scenario(run, { approved = false, analyticsAvailable = false, identity = { id: 'test-patient', region: 'EU' }, subscription = null, subscriptionFails = false, auditFails = false } = {}) {
+async function scenario(run, { approved = false, analyticsAvailable = false, identity = { id: 'test-patient', region: 'EU' }, subscription = null, subscriptionFails = false, auditFails = false, tableRows = {} } = {}) {
   process.env.PRIVACY_EXECUTION_ENABLED = approved ? 'true' : 'false';
   const requestId = '00000000-0000-4000-8000-000000000001';
   let row = { patientId: 'test-patient', name: 'Synthetic Person', isIdentityVerified: true,
@@ -33,6 +33,9 @@ async function scenario(run, { approved = false, analyticsAvailable = false, ide
         return { Item: subscription ? structuredClone(subscription) : undefined };
       }
       if (command.constructor.name === 'GetCommand') return { Item: structuredClone(row) };
+      if (['QueryCommand', 'ScanCommand'].includes(command.constructor.name) && tableRows[command.input.TableName]) {
+        return { Items: structuredClone(tableRows[command.input.TableName]) };
+      }
       if (command.input.ExpressionAttributeValues?.[':progress']) row.erasure = structuredClone(command.input.ExpressionAttributeValues[':progress']);
       if (command.input.ExpressionAttributeValues?.[':approval']) row.erasureApproval = structuredClone(command.input.ExpressionAttributeValues[':approval']);
       return { Items: [] };
@@ -199,4 +202,39 @@ test('HTTP export fails explicitly when a required source is unavailable, withou
     assert.equal((await response.json()).code, 'DATA_EXPORT_INCOMPLETE');
     assert.equal(response.headers.get('X-Export-Encryption'), null);
   });
+});
+
+// T4-3 and Phase 4 review #7: the export carries the health assistant's sessions and usage and the audit history; the
+// audit actor is a label (SELF / STAFF), never a staff member's id.
+test('HTTP export includes assistant sessions and usage and an audit history that names no staff id', async (t) => {
+  // .env.example gives every table the same placeholder; these three need their own names here.
+  const saved = Object.fromEntries(['TABLE_CHAT_SESSIONS', 'TABLE_CHATBOT_USAGE', 'TABLE_AUDIT'].map(name => [name, process.env[name]]));
+  Object.assign(process.env, { TABLE_CHAT_SESSIONS: 'test-chat-sessions', TABLE_CHATBOT_USAGE: 'test-chatbot-usage', TABLE_AUDIT: 'test-audit-logs' });
+  t.after(() => Object.assign(process.env, saved));
+  const tableRows = {
+    [process.env.TABLE_CHAT_SESSIONS]: [
+      { sessionId: 's1', messageIndex: 0, patientId: 'test-patient', role: 'user', text: 'test question' },
+      { sessionId: 's2', messageIndex: 0, patientId: 'test-other-patient', role: 'user', text: 'someone else' },
+    ],
+    [process.env.TABLE_CHATBOT_USAGE]: [{ patientId: 'test-patient', date: '2026-12-06', count: 3 }],
+    [process.env.TABLE_AUDIT]: [
+      { logId: 'l2', timestamp: '2026-12-06T10:00:02Z', actorId: 'test-staff-member', action: 'VIEW_RECORD', region: 'EU' },
+      { logId: 'l1', timestamp: '2026-12-06T10:00:01Z', actorId: 'test-patient', action: 'LOGIN', region: 'EU' },
+    ],
+  };
+  await scenario(async h => {
+    const response = await fetch(`${h.base}/me/export`);
+    assert.equal(response.status, 200);
+    const bundle = await response.json();
+    const collections = Object.fromEntries(bundle.entry.map(({ resource }) => {
+      const decoded = JSON.parse(Buffer.from(resource.data, 'base64').toString('utf8'));
+      return [decoded.collection, decoded.records];
+    }));
+    assert.deepEqual(collections.chatbotSessions.map(row => row.sessionId), ['s1'], "only the subject's own messages");
+    assert.deepEqual(collections.chatbotUsage, [{ patientId: 'test-patient', date: '2026-12-06', count: 3 }]);
+    assert.deepEqual(collections.auditHistory.map(entry => [entry.logId, entry.actor, entry.action]), [['l1', 'SELF', 'LOGIN'], ['l2', 'STAFF', 'VIEW_RECORD']]);
+    assert.equal(JSON.stringify(collections.auditHistory).includes('test-staff-member'), false, 'no staff id in the export');
+    const auditScan = h.commands.find(command => command.input.TableName === process.env.TABLE_AUDIT);
+    assert.equal(auditScan.input.ExpressionAttributeValues[':pid'], 'test-patient', 'the audit read is filtered to the subject');
+  }, { analyticsAvailable: true, tableRows });
 });

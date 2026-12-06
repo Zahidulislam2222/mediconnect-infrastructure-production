@@ -79,6 +79,23 @@ def test_unfreeze_keeps_a_dispute_freeze(mock_get_table, mock_audit, blocked, st
     assert first["UpdateExpression"].startswith("DELETE blockingDisputeIds :ids")
     assert first["ExpressionAttributeValues"][":ids"] == {"ADMIN_FREEZE"}
     assert second["ConditionExpression"] == "attribute_exists(patientId) AND attribute_not_exists(blockingDisputeIds)"
+    assert first["ConditionExpression"] == "attribute_exists(patientId) AND contains(blockingDisputeIds, :admin)"
+
+
+# Phase 4 review #9: a row with no admin freeze (a Stripe dispute freeze, or a flag-only freeze from before T8-36) is
+# never released by the admin unfreeze; a missing subscription is 404.
+@pytest.mark.parametrize("row, status", [({"patientId": "p1", "disputeFrozen": True, "blockingDisputeIds": {"dp_1"}}, 409),
+                                         ({"patientId": "p1", "disputeFrozen": True}, 409), (None, 404)])
+@patch("routers.subscriptions.write_audit_log", new_callable=AsyncMock)
+@patch("routers.subscriptions.get_table")
+def test_unfreeze_without_an_admin_freeze_changes_nothing(mock_get_table, mock_audit, row, status, client, mock_require_admin):
+    table = MagicMock()
+    table.update_item.side_effect = CONDITIONAL
+    table.get_item.return_value = {"Item": row} if row else {}
+    mock_get_table.return_value = table
+    assert client.post("/api/v1/admin/subscriptions/p1/unfreeze").status_code == status
+    assert table.update_item.call_count == 1, "the flag-clearing write never runs"
+    mock_audit.assert_not_called()
 
 
 @patch("routers.subscriptions.write_audit_log", new_callable=AsyncMock)

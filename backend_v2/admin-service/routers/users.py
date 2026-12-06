@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from middleware.auth import require_admin
 from utils.dynamo import get_table, TABLE_PATIENTS, TABLE_DOCTORS, TABLE_APPOINTMENTS
 from utils.audit import write_audit_log
-from utils.doctor_status import (ERASED_DOCTOR_STATUS, NOT_ERASED_CONDITION, SUSPENDED_DOCTOR_STATUS, is_condition_failure,
+from utils.doctor_status import (ERASED_DOCTOR_STATUS, NOT_ERASED_CONDITION, PENDING_CLOSURE_STATUS, SUSPENDED_DOCTOR_STATUS, is_condition_failure,
                                  is_erased)
 
 logger = logging.getLogger("admin-users")
@@ -302,6 +302,10 @@ async def reactivate_doctor(
     item = response["Item"]
     if item.get("verificationStatus") != SUSPENDED_DOCTOR_STATUS:
         raise HTTPException(status_code=400, detail="Doctor is not suspended")
+    # Phase 4 review #3: while the doctor's own closure request is pending, the suspension belongs to that request;
+    # the closure is decided first (reject_closure restores the right status).
+    if item.get("closureStatus") == PENDING_CLOSURE_STATUS:
+        raise HTTPException(status_code=409, detail="Closure request pending; approve or reject it first")
     restored = item.get("statusBeforeSuspension")
     if restored in (None, SUSPENDED_DOCTOR_STATUS, ERASED_DOCTOR_STATUS):
         restored = "APPROVED" if item.get("isIdentityVerified") is True else "UNVERIFIED"
@@ -311,10 +315,12 @@ async def reactivate_doctor(
             Key={"doctorId": doctor_id},
             UpdateExpression="SET verificationStatus = :s, reactivatedAt = :now, reactivatedBy = :admin "
                              "REMOVE suspendedAt, suspendedBy, suspendReason, statusBeforeSuspension",
-            ConditionExpression="attribute_not_exists(erasureStartedAt) AND verificationStatus = :suspended",
+            ConditionExpression="attribute_not_exists(erasureStartedAt) AND verificationStatus = :suspended "
+                                "AND (attribute_not_exists(closureStatus) OR closureStatus <> :pendingClosure)",
             ExpressionAttributeValues={
                 ":s": restored,
                 ":suspended": SUSPENDED_DOCTOR_STATUS,
+                ":pendingClosure": PENDING_CLOSURE_STATUS,
                 ":now": datetime.now(timezone.utc).isoformat(),
                 ":admin": admin["id"],
             },

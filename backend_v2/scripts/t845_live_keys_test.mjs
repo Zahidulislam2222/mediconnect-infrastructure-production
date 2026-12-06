@@ -664,6 +664,55 @@ test('doctor erasure: missing files are skipped, one failing photo does not stop
   assert.equal(row.identitySelfieKey, null, 'T8-60: the selfie key is cleared with the other personal fields');
 });
 
+// Phase 4 review #1: the photo sweep never deletes a legal record, even when the stored avatar names one, and a doctor
+// cannot set a legal record as their photo.
+test('doctor erasure keeps the ID card and diploma even when the avatar names them; such an avatar is refused', async () => {
+  const doctor = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(row => row.doctorId === DOCTOR);
+  Object.assign(doctor, { verificationStatus: 'APPROVED', resource: { resourceType: 'Practitioner', id: DOCTOR } });
+  const profile = app([['put', '/doctors/:id', doctorController.updateDoctor]]);
+  for (const avatar of [`doctor/${DOCTOR}/id_card.jpg`, `doctor/${DOCTOR}/diploma.pdf`, `https://x.example/doctor/${DOCTOR}/ID_CARD.png?sig=1`]) {
+    const refused = await call(profile, 'PUT', `/doctors/${DOCTOR}`, DOCTOR, { avatar });
+    assert.equal(refused.status, 400, `${avatar}: ${JSON.stringify(refused.body)}`);
+  }
+  const server = prepareErasure();
+  const row = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(candidate => candidate.doctorId === DOCTOR);
+  Object.assign(row, { avatar: `doctor/${DOCTOR}/id_card.jpg`, diplomaUrl: `s3://test-bucket/doctor/${DOCTOR}/diploma.pdf`,
+    identitySelfieKey: `doctor/${DOCTOR}/diploma.pdf` });
+  const files = [];
+  mock.method(services[0].aws, 'getRegionalS3Client', () => ({ send: async command => { files.push([command.constructor.name, command.input.Key]); return {}; } }));
+  const erased = await call(server, 'DELETE', `/doctors/${DOCTOR}`, DOCTOR);
+  assert.equal(erased.status, 200, JSON.stringify(erased.body));
+  const deleted = files.filter(([kind]) => kind === 'DeleteObjectCommand').map(([, key]) => key);
+  assert.equal(deleted.includes(`doctor/${DOCTOR}/id_card.jpg`), false, 'the ID card is retained');
+  assert.equal(deleted.includes(`doctor/${DOCTOR}/diploma.pdf`), false, 'the diploma is retained');
+  assert.ok(files.some(([kind, key]) => kind === 'PutObjectTaggingCommand' && key === `doctor/${DOCTOR}/id_card.jpg`), 'and tagged for retention');
+});
+
+// Phase 4 review #6: a suspended doctor stays suspended until an admin reactivates them.
+test('a suspended doctor cannot leave suspension by an identity change, a diploma upload or an officer approval', async () => {
+  const doctor = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(row => row.doctorId === DOCTOR);
+  Object.assign(doctor, { verificationStatus: 'SUSPENDED', suspendedBy: 'admin-1', specialization: 'General Practice',
+    resource: { resourceType: 'Practitioner', id: DOCTOR } });
+  const { TextractClient } = doctorRequire('@aws-sdk/client-textract');
+  mock.method(TextractClient.prototype, 'send', async () => ({ Blocks: [{ BlockType: 'LINE', Text: 'Mehz Doctor of Medicine' }] }));
+  const server = app([
+    ['put', '/doctors/:id', doctorController.updateDoctor],
+    ['post', '/doctors/:id/verify-diploma', doctorController.verifyDiploma],
+    ['post', '/doctors/:id/officer-approve', doctorController.approveDoctorByOfficer],
+  ]);
+  const change = await call(server, 'PUT', `/doctors/${DOCTOR}`, DOCTOR, { specialization: 'Cardiology' });
+  assert.equal(change.status, 409, JSON.stringify(change.body));
+  const diploma = await call(server, 'POST', `/doctors/${DOCTOR}/verify-diploma`, DOCTOR, { s3Key: `doctor/${DOCTOR}/diploma.pdf`, bucketName: 'test-bucket', expectedName: 'Mehz' });
+  assert.equal(diploma.status, 409, JSON.stringify(diploma.body));
+  const approval = await call(server, 'POST', `/doctors/${DOCTOR}/officer-approve`, STRANGER, {});
+  assert.equal(approval.status, 409, JSON.stringify(approval.body));
+  assert.equal(doctor.verificationStatus, 'SUSPENDED');
+  assert.equal(doctor.specialization, 'General Practice');
+  const bio = await call(server, 'PUT', `/doctors/${DOCTOR}`, DOCTOR, { bio: 'Still allowed' });
+  assert.equal(bio.status, 200, 'a non-identity edit is still allowed');
+  assert.equal('suspendedBy' in bio.body.profile, false, 'review #14: internal fields are not returned');
+});
+
 test('doctor erasure: a failed first write stops before any sweep or account deletion (503, nothing changed)', async () => {
   const server = prepareErasure();
   beforeUpdate = input => {
@@ -1118,6 +1167,11 @@ test('a doctor who is not erased: every guarded write still succeeds and lands (
   assert.equal(doctor.closureStatus, 'PENDING_CLOSURE');
   assert.equal(doctor.verificationStatus, 'SUSPENDED');
   assert.equal(doctor.statusBeforeClosure, 'APPROVED', 'T8-66: the status at the request is kept for a rejected closure');
+  // Phase 4 review #2: a repeated request (double submit) changes nothing; the kept status is still the real one.
+  const again = await call(server, 'POST', `/doctors/${DOCTOR}/request-closure`, DOCTOR, {});
+  assert.equal(again.status, 200, JSON.stringify(again.body));
+  assert.equal(doctor.statusBeforeClosure, 'APPROVED', 'not overwritten with SUSPENDED');
+  assert.equal(audits.filter(action => action === 'REQUEST_CLOSURE').length, 1, 'one request recorded');
 
   for (const action of ['UPDATE_SCHEDULE', 'IDENTITY_VERIFIED', 'VERIFY_DIPLOMA', 'GOOGLE_CALENDAR_CONNECTED', 'GOOGLE_CALENDAR_DISCONNECTED', 'REQUEST_CLOSURE']) {
     assert.ok(audits.includes(action), `${action} audited`);

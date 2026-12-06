@@ -175,7 +175,8 @@ def test_reactivate_suspended_doctor_conditionally(mock_get_table, mock_audit, c
     response = client.post("/api/v1/admin/users/doctors/d1/reactivate", json={"reason": "Review complete"})
     assert response.status_code == 200
     kwargs = mock_table.update_item.call_args.kwargs
-    assert kwargs["ConditionExpression"] == "attribute_not_exists(erasureStartedAt) AND verificationStatus = :suspended"
+    assert kwargs["ConditionExpression"] == ("attribute_not_exists(erasureStartedAt) AND verificationStatus = :suspended "
+                                           "AND (attribute_not_exists(closureStatus) OR closureStatus <> :pendingClosure)")
     assert kwargs["ExpressionAttributeValues"][":suspended"] == "SUSPENDED"
     assert kwargs["ExpressionAttributeValues"][":s"] == "APPROVED"
 
@@ -322,3 +323,17 @@ def test_reactivate_restores_prior_status(mock_get_table, mock_audit, item, rest
     kwargs = mock_table.update_item.call_args.kwargs
     assert kwargs["ExpressionAttributeValues"][":s"] == restored
     assert "statusBeforeSuspension" in kwargs["UpdateExpression"].split("REMOVE", 1)[1]
+
+
+# Phase 4 review #3: while the doctor's own closure request is pending, the closure is decided first.
+@patch("routers.users.write_audit_log", new_callable=AsyncMock)
+@patch("routers.users.get_table")
+def test_reactivate_refused_while_closure_pending(mock_get_table, mock_audit, client, mock_require_admin):
+    mock_table = MagicMock()
+    mock_get_table.return_value = mock_table
+    mock_table.get_item.return_value = {"Item": {"doctorId": "d1", "verificationStatus": "SUSPENDED",
+                                                 "closureStatus": "PENDING_CLOSURE", "statusBeforeClosure": "APPROVED"}}
+    response = client.post("/api/v1/admin/users/doctors/d1/reactivate", json={"reason": "Reviewed the account in full."})
+    assert response.status_code == 409
+    mock_table.update_item.assert_not_called()
+    mock_audit.assert_not_called()

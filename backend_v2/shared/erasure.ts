@@ -13,9 +13,18 @@ export const PATIENT_ERASED_STATUS = 'ERASED_WITH_RETENTION';
 /** Status doctor-service gives an erased doctor row (doctor.controller deleteDoctor). */
 export const DOCTOR_ERASED_STATUS = 'DELETED';
 
-/** A patient row whose erasure was approved (in progress or finished). */
-export const patientErasureConfirmed = (row: Record<string, any> | undefined): boolean =>
-    !!row && (row.status === PATIENT_ERASED_STATUS || row.erasureApproval !== undefined);
+/**
+ * A patient row whose erasure was approved (in progress or finished). A review that refused the erasure also writes
+ * erasureApproval (decision REFUSED), so only an APPROVED decision for the current request counts (Phase 4 review #4).
+ */
+export const patientErasureConfirmed = (row: Record<string, any> | undefined): boolean => {
+    if (!row) return false;
+    if (row.status === PATIENT_ERASED_STATUS) return true;
+    const approval = row.erasureApproval;
+    if (approval?.decision !== 'APPROVED') return false;
+    const requested = row.erasure?.requestId;
+    return requested === undefined || approval.requestId === requested;
+};
 /** A doctor row that was erased (status DELETED, or the erasure marker that is never removed). */
 export const doctorErasureConfirmed = (row: Record<string, any> | undefined): boolean =>
     !!row && (row.verificationStatus === DOCTOR_ERASED_STATUS || row.erasureStartedAt !== undefined);

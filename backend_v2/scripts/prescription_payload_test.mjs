@@ -87,7 +87,8 @@ test('rows that cannot be checked are reported as such, not as tampering', () =>
   const erasedPatient = { patient: { patientId: 'test-patient', status: 'ERASED_WITH_RETENTION' } };
   assert.throws(() => candidates({ ...stored, doctorName: 'ANONYMIZED_DOCTOR' }, erasedDoctor), /PRESCRIPTION_ERASED/);
   assert.throws(() => candidates({ ...stored, patientName: 'ANONYMIZED_GDPR' }, erasedPatient), /PRESCRIPTION_ERASED/);
-  assert.throws(() => candidates({ ...stored, patientName: 'ANONYMIZED_GDPR' }, { patient: { patientId: 'test-patient', erasureApproval: {} } }),
+  assert.throws(() => candidates({ ...stored, patientName: 'ANONYMIZED_GDPR' }, { patient: { patientId: 'test-patient',
+    erasure: { requestId: 'req-1' }, erasureApproval: { requestId: 'req-1', decision: 'APPROVED' } } }),
     /PRESCRIPTION_ERASED/, 'an approved erasure still in progress');
   assert.throws(() => candidates({ ...stored, doctorName: 'ANONYMIZED_DOCTOR' }, { doctor: { doctorId: 'test-doctor', erasureStartedAt: 1 } }), /PRESCRIPTION_ERASED/);
 });
@@ -97,6 +98,12 @@ test('an erasure marker the patient or doctor record does not confirm is reporte
   for (const [row, owners] of [
     [{ ...stored, patientName: 'ANONYMIZED_GDPR' }, {}],
     [{ ...stored, patientName: 'ANONYMIZED_GDPR' }, { patient: { patientId: 'test-patient', status: 'active' } }],
+    // Phase 4 review #4: reviewErasure writes erasureApproval for a refusal too; a refused or stale approval confirms nothing.
+    [{ ...stored, patientName: 'ANONYMIZED_GDPR' }, { patient: { patientId: 'test-patient', erasure: { requestId: 'req-1' },
+      erasureApproval: { requestId: 'req-1', decision: 'REFUSED' } } }],
+    [{ ...stored, patientName: 'ANONYMIZED_GDPR' }, { patient: { patientId: 'test-patient', erasure: { requestId: 'req-2' },
+      erasureApproval: { requestId: 'req-1', decision: 'APPROVED' } } }],
+    [{ ...stored, patientName: 'ANONYMIZED_GDPR' }, { patient: { patientId: 'test-patient', erasureApproval: {} } }],
     [{ ...stored, doctorName: 'ANONYMIZED_DOCTOR' }, { doctor: { doctorId: 'test-doctor', verificationStatus: 'APPROVED' } }],
     [{ ...stored, patientName: 'ANONYMIZED_GDPR', doctorName: 'ANONYMIZED_DOCTOR' }, { patient: { status: 'ERASED_WITH_RETENTION' } }],
   ]) assert.throws(() => candidates(row, owners), /PRESCRIPTION_TAMPERED/, JSON.stringify(owners));

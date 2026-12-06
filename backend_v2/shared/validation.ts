@@ -228,9 +228,21 @@ export const ClinicalImageBody = z.object({
     prompt: z.string().max(2000).optional(),
 });
 
+// Phase 4 review #5: the hub (PatientRecords.tsx) sends modelType and vitals {temp, heartRate, bpSys, age} plus visit
+// counts; the schema used to strip them, so the handler read undefined vitals.
+const clinicalMeasure = (max: number) => z.number().finite().min(0).max(max);
+export const PREDICTION_MODEL_TYPES = ['SEPSIS', 'READMISSION', 'NO_SHOW'] as const;
 export const PredictRiskBody = z.object({
     patientId: z.string().min(1, 'Patient ID is required'),
-    symptoms: z.array(z.string()).optional(),
+    modelType: z.enum(PREDICTION_MODEL_TYPES),
+    vitals: z.object({
+        temp: clinicalMeasure(120), heartRate: clinicalMeasure(400), bpSys: clinicalMeasure(400), age: clinicalMeasure(150),
+    }),
+    history: z.object({
+        recentVisits: z.number().int().min(0).max(10000).optional(),
+        missedAppointments: z.number().int().min(0).max(10000).optional(),
+    }).optional(),
+    symptoms: z.array(z.string().max(500)).max(50).optional(),
     medicalHistory: z.string().max(10000).optional(),
 });
 

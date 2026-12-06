@@ -67,7 +67,8 @@ export const getUploadUrl = async (req: Request, res: Response) => {
         const uploadUrl = await getSignedUrl(s3Client, command, { expiresIn: 300,
             signableHeaders: new Set(fileSize !== undefined ? ['content-type', 'content-length'] : ['content-type']) });
 
-        await writeAuditLog(authUser.sub, patientId, "REQUEST_UPLOAD_URL", `File: ${fileName}`, { region: userRegion, ipAddress: req.ip });
+        // Phase 4 review #11: the raw file name can carry PHI; the audit keeps the reduced name used in the key.
+        await writeAuditLog(authUser.sub, patientId, "REQUEST_UPLOAD_URL", `File: ${safeKeyName(fileName)}`, { region: userRegion, ipAddress: req.ip });
         res.json({ uploadUrl, s3Key });
     } catch (error: any) {
         safeError("EHR signed URL failed", error);

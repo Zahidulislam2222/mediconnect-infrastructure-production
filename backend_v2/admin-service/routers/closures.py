@@ -15,10 +15,10 @@ from pydantic import BaseModel
 from middleware.auth import require_admin
 from utils.dynamo import get_table, TABLE_DOCTORS, TABLE_APPOINTMENTS
 from utils.audit import write_audit_log
-from utils.doctor_status import ERASED_DOCTOR_STATUS, NOT_ERASED_CONDITION, is_condition_failure, is_erased
+from utils.doctor_status import (ERASED_DOCTOR_STATUS, NOT_ERASED_CONDITION, PENDING_CLOSURE_STATUS, SUSPENDED_DOCTOR_STATUS,
+                                 is_condition_failure, is_erased)
 
 # closureStatus of a doctor waiting for an admin decision (protocol constant, set by doctor-service requestDoctorClosure).
-PENDING_CLOSURE_STATUS = "PENDING_CLOSURE"
 # Both decisions are conditioned on the doctor still waiting and not erased (T8-62 review 1).
 CLOSURE_DECISION_CONDITION = NOT_ERASED_CONDITION + " AND closureStatus = :pending"
 
@@ -161,24 +161,37 @@ async def reject_closure(
     # T8-66: restore the status held when the closure was requested (doctor-service records statusBeforeClosure);
     # a doctor who was suspended by an admin stays suspended. A request made before T8-66 has none recorded: the
     # doctor returns to APPROVED only if identity-verified, otherwise to UNVERIFIED.
-    restored = item.get("statusBeforeClosure")
-    if restored in (None, ERASED_DOCTOR_STATUS):
-        restored = "APPROVED" if item.get("isIdentityVerified") is True else "UNVERIFIED"
+    before_closure = item.get("statusBeforeClosure")
+    if before_closure in (None, ERASED_DOCTOR_STATUS):
+        before_closure = "APPROVED" if item.get("isIdentityVerified") is True else "UNVERIFIED"
+    # Phase 4 review #3: an admin suspension (suspendedBy) made before or during the pending closure outlives the
+    # rejection: the doctor stays SUSPENDED and the pre-closure status is kept for a later reactivation. The write is
+    # fenced on the suspension state read here, so a suspension landing in between is answered 409, not undone.
+    admin_suspended = item.get("suspendedBy") is not None
+    restored = SUSPENDED_DOCTOR_STATUS if admin_suspended else before_closure
+    update = ("SET closureStatus = :removed, verificationStatus = :s, closureRejectedAt = :now, closureRejectedBy = :admin, "
+              "closureRejectionReason = :reason")
+    values = {
+        ":removed": "REJECTED",
+        ":s": restored,
+        ":pending": PENDING_CLOSURE_STATUS,
+        ":erased": ERASED_DOCTOR_STATUS,
+        ":now": datetime.now(timezone.utc).isoformat(),
+        ":admin": admin["id"],
+        ":reason": body.reason,
+    }
+    if admin_suspended and before_closure != SUSPENDED_DOCTOR_STATUS:
+        update += ", statusBeforeSuspension = if_not_exists(statusBeforeSuspension, :before)"
+        values[":before"] = before_closure
+    update += " REMOVE closureApprovedAt, closureApprovedBy, statusBeforeClosure"
+    fence = "attribute_exists(suspendedBy)" if admin_suspended else "attribute_not_exists(suspendedBy)"
 
     try:
         table.update_item(
             Key={"doctorId": doctor_id},
-            UpdateExpression="SET closureStatus = :removed, verificationStatus = :s, closureRejectedAt = :now, closureRejectedBy = :admin, closureRejectionReason = :reason REMOVE closureApprovedAt, closureApprovedBy, statusBeforeClosure",
-            ConditionExpression=CLOSURE_DECISION_CONDITION,
-            ExpressionAttributeValues={
-                ":removed": "REJECTED",
-                ":s": restored,
-                ":pending": PENDING_CLOSURE_STATUS,
-                ":erased": ERASED_DOCTOR_STATUS,
-                ":now": datetime.now(timezone.utc).isoformat(),
-                ":admin": admin["id"],
-                ":reason": body.reason,
-            },
+            UpdateExpression=update,
+            ConditionExpression=f"{CLOSURE_DECISION_CONDITION} AND {fence}",
+            ExpressionAttributeValues=values,
         )
     except ClientError as error:
         if is_condition_failure(error):

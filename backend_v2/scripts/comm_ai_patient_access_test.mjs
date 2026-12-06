@@ -70,6 +70,50 @@ test('only the patient themself or an approved treating doctor reaches the AI ha
   } finally { mock.restoreAll(); }
 });
 
+// Phase 4 review #5: the real /imaging and /predict chains (validation, access rule, handler) answer the patient and the
+// treating doctor; the handlers identify doctors by isDoctor and /predict keeps the hub's modelType and vitals.
+const { AICircuitBreaker } = require(`${DIST}/communication-service/src/utils/ai-circuit-breaker.js`);
+test('the real imaging and prediction handlers answer the patient and the treating doctor, never a stranger', async () => {
+  mock.method(aws, 'getRegionalClient', () => rows());
+  const audits = [];
+  mock.method(audit, 'writeAuditLog', async (...args) => { audits.push(args[2]); });
+  const prompts = [];
+  mock.method(AICircuitBreaker.prototype, 'generateResponse', async prompt => { prompts.push(prompt);
+    return { text: '{"riskScore": 40, "riskLevel": "Medium", "clinicalJustification": "test", "recommendedIntervention": "test"}', provider: 'test' }; });
+  mock.method(AICircuitBreaker.prototype, 'generateVisionResponse', async () => ({ text: 'No anomaly in this test image.', provider: 'test' }));
+  try {
+    const chains = Object.fromEntries(aiRoutes.stack.filter(layer => layer.route).map(layer => [layer.route.path, layer.route.stack.map(s => s.handle)]));
+    const app = express();
+    app.use(express.json({ limit: '1mb' }));
+    app.use((req, _res, next) => { const id = req.get('x-test-user'); const isDoctor = id.includes('doctor');
+      req.user = { id, sub: id, region: 'us-east-1', isDoctor, isPatient: !isDoctor }; next(); });
+    // The real chain after sign-in and identity verification: validation, access rule, handler.
+    for (const path of ['/imaging', '/predict']) app.post(path, ...chains[path].slice(2));
+    const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
+    const post = async (user, path, body) => { const r = await fetch(`http://127.0.0.1:${server.address().port}${path}`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-test-user': user }, body: JSON.stringify(body) });
+      return { status: r.status, body: await r.json() }; };
+    const predict = { patientId: PATIENT, modelType: 'SEPSIS', vitals: { temp: 101.2, heartRate: 118, bpSys: 92, age: 67 },
+      history: { recentVisits: 2, missedAppointments: 1 } };
+    const image = { patientId: PATIENT, imageBase64: 'aGVsbG8=' };
+    try {
+      const doctorPredict = await post(DOCTOR, '/predict', predict);
+      assert.equal(doctorPredict.status, 200, JSON.stringify(doctorPredict.body));
+      assert.equal(doctorPredict.body.analysis.riskLevel, 'Medium');
+      assert.match(prompts.at(-1), /SEPSIS .*Temp: 101\.2°F, HR: 118 BPM, Systolic BP: 92, Age: 67 .*missed\/cancelled: 1/,
+        'the hub vitals reach the model, not undefined');
+      assert.equal((await post(PATIENT, '/predict', predict)).status, 403, 'risk prediction is for practitioners');
+      assert.equal((await post(STRANGER_DOCTOR, '/predict', predict)).status, 403, 'no care relationship');
+      assert.equal((await post(DOCTOR, '/predict', { ...predict, vitals: { temp: 101 } })).status, 400, 'incomplete vitals');
+      assert.equal((await post(DOCTOR, '/predict', { ...predict, modelType: 'OTHER' })).status, 400, 'unknown model');
+      assert.equal((await post(PATIENT, '/imaging', image)).status, 200, 'the patient on their own record');
+      assert.equal((await post(DOCTOR, '/imaging', image)).status, 200, 'the treating doctor');
+      assert.equal((await post(STRANGER_DOCTOR, '/imaging', image)).status, 403);
+      assert.equal(audits.includes('UNAUTHORIZED_AI_ACCESS'), true, 'the patient prediction attempt is audited as blocked');
+    } finally { server.close(); }
+  } finally { mock.restoreAll(); }
+});
+
 // T8-54: chat history answers both copies of a message decrypted (never "phi:" ciphertext), and a doctor reads the
 // conversation through their own care edge (the auth middleware sets isDoctor; there is no role field).
 const kms = require(`${DIST}/shared/kms-crypto.js`);

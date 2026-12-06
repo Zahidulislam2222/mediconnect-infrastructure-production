@@ -12,6 +12,8 @@ from botocore.exceptions import ClientError
 # Protocol constants of the doctors table (shared with doctor-service).
 ERASED_DOCTOR_STATUS = "DELETED"
 SUSPENDED_DOCTOR_STATUS = "SUSPENDED"
+# closureStatus while a doctor's own closure request waits for an admin (doctor-service PENDING_CLOSURE_STATUS).
+PENDING_CLOSURE_STATUS = "PENDING_CLOSURE"
 
 # Used with ExpressionAttributeValues {":erased": ERASED_DOCTOR_STATUS}.
 NOT_ERASED_CONDITION = (

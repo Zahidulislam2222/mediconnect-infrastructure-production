@@ -104,7 +104,10 @@ def test_closure_decision_is_conditioned(mock_get_table, mock_audit, action, cli
     response = client.post(f"/api/v1/admin/closures/d1/{action}", json={"reason": "Reviewed the request in full."})
     assert response.status_code == 200
     kwargs = mock_table.update_item.call_args.kwargs
-    assert kwargs["ConditionExpression"] == NOT_ERASED_CONDITION + " AND closureStatus = :pending"
+    expected = NOT_ERASED_CONDITION + " AND closureStatus = :pending"
+    if action == "reject":  # Phase 4 review #3: also fenced on the admin suspension state that was read
+        expected += " AND attribute_not_exists(suspendedBy)"
+    assert kwargs["ConditionExpression"] == expected
     assert kwargs["ExpressionAttributeValues"][":erased"] == "DELETED"
     assert kwargs["ExpressionAttributeValues"][":pending"] == "PENDING_CLOSURE"
 
@@ -135,3 +138,29 @@ def test_reject_closure_restores_status_at_request(mock_get_table, mock_audit, i
     kwargs = mock_table.update_item.call_args.kwargs
     assert kwargs["ExpressionAttributeValues"][":s"] == restored
     assert "statusBeforeClosure" in kwargs["UpdateExpression"].split("REMOVE", 1)[1]
+
+
+# Phase 4 review #3: an admin suspension made before or while the closure is pending outlives the rejection; the
+# pre-closure status is kept for a later reactivation, and the write is fenced on the suspension that was read.
+@pytest.mark.parametrize("before_closure, kept", [("APPROVED", "APPROVED"), (None, "UNVERIFIED"), ("SUSPENDED", None)])
+@patch("routers.closures.write_audit_log", new_callable=AsyncMock)
+@patch("routers.closures.get_table")
+def test_reject_closure_keeps_an_admin_suspension(mock_get_table, mock_audit, before_closure, kept, client, mock_require_admin):
+    mock_table = MagicMock()
+    mock_get_table.return_value = mock_table
+    item = {"doctorId": "d1", "verificationStatus": "SUSPENDED", "closureStatus": "PENDING_CLOSURE", "suspendedBy": "admin-1"}
+    if before_closure is not None:
+        item["statusBeforeClosure"] = before_closure
+    mock_table.get_item.return_value = {"Item": item}
+    response = client.post("/api/v1/admin/closures/d1/reject", json={"reason": "Misconduct review open"})
+    assert response.status_code == 200, response.text
+    assert response.json()["verificationStatus"] == "SUSPENDED"
+    kwargs = mock_table.update_item.call_args.kwargs
+    assert kwargs["ExpressionAttributeValues"][":s"] == "SUSPENDED"
+    assert kwargs["ConditionExpression"].endswith(" AND attribute_exists(suspendedBy)")
+    set_part = kwargs["UpdateExpression"].split("REMOVE", 1)[0]
+    if kept is None:
+        assert "statusBeforeSuspension" not in set_part
+    else:
+        assert "statusBeforeSuspension = if_not_exists(statusBeforeSuspension, :before)" in set_part
+        assert kwargs["ExpressionAttributeValues"][":before"] == kept
