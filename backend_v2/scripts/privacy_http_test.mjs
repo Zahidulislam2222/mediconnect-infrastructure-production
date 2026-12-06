@@ -155,7 +155,9 @@ test('an erasure review whose audit record cannot be persisted is never stored',
 });
 
 test('HTTP export includes the retained subscription record, read consistently by the subject only', async () => {
-  const subscription = { patientId: 'test-patient', plan: 'test-plan', status: 'active', stripeSubscriptionId: 'sub_test_synthetic' };
+  // DynamoDB string sets arrive as JS Sets (T8-36 dispute sets); the export must carry their members, not {}.
+  const subscription = { patientId: 'test-patient', plan: 'test-plan', status: 'active', stripeSubscriptionId: 'sub_test_synthetic',
+    blockingDisputeIds: new Set(['dp_test_b', 'dp_test_a']) };
   await scenario(async h => {
     const response = await fetch(`${h.base}/me/export`);
     assert.equal(response.status, 200);
@@ -164,7 +166,7 @@ test('HTTP export includes the retained subscription record, read consistently b
       const decoded = JSON.parse(Buffer.from(resource.data, 'base64').toString('utf8'));
       return [decoded.collection, decoded.records];
     }));
-    assert.deepEqual(collections.subscriptions, [subscription]);
+    assert.deepEqual(collections.subscriptions, [{ ...subscription, blockingDisputeIds: ['dp_test_a', 'dp_test_b'] }]);
     const reads = h.commands.filter(command => command.constructor.name === 'GetCommand' && command.input.TableName === process.env.TABLE_SUBSCRIPTIONS);
     assert.equal(reads.length, 1);
     assert.deepEqual(reads[0].input.Key, { patientId: 'test-patient' });

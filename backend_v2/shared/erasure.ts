@@ -7,3 +7,15 @@ export const ERASED_MARKER = 'ANONYMIZED_GDPR';
 
 /** Value the doctor-service erasure workflow writes over a doctor's name (doctor.controller.ts still writes the literal). */
 export const ERASED_DOCTOR_MARKER = 'ANONYMIZED_DOCTOR';
+
+/** Status patient-service gives a patient row at the end of an approved erasure (patient.controller "profile" stage). */
+export const PATIENT_ERASED_STATUS = 'ERASED_WITH_RETENTION';
+/** Status doctor-service gives an erased doctor row (doctor.controller deleteDoctor). */
+export const DOCTOR_ERASED_STATUS = 'DELETED';
+
+/** A patient row whose erasure was approved (in progress or finished). */
+export const patientErasureConfirmed = (row: Record<string, any> | undefined): boolean =>
+    !!row && (row.status === PATIENT_ERASED_STATUS || row.erasureApproval !== undefined);
+/** A doctor row that was erased (status DELETED, or the erasure marker that is never removed). */
+export const doctorErasureConfirmed = (row: Record<string, any> | undefined): boolean =>
+    !!row && (row.verificationStatus === DOCTOR_ERASED_STATUS || row.erasureStartedAt !== undefined);

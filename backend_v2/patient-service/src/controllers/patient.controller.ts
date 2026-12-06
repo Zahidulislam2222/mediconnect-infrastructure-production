@@ -51,6 +51,20 @@ const catchAsync = (fn: any) => (req: Request, res: Response, next: NextFunction
 };
 
 // 🟢 COMPILER & GDPR FIX: Safely parse headers to determine Legal Jurisdiction
+
+/**
+ * A stored value in portable JSON form: DynamoDB sets (JS Set, e.g. the T8-36 dispute sets) become sorted arrays, which
+ * JSON.stringify would otherwise write as {} and so drop from the export.
+ */
+function portableValue(value: unknown): unknown {
+    if (value instanceof Set) return [...value].map(portableValue).sort();
+    if (Array.isArray(value)) return value.map(portableValue);
+    if (value && typeof value === 'object' && value.constructor === Object) {
+        return Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, portableValue(inner)]));
+    }
+    return value;
+}
+
 export const extractRegion = (req: Request): string => requestJurisdiction(req);
 
 /**
@@ -1461,7 +1475,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     let transactions: any[] = [];
     try {
         const r = await dynamicDb.send(new ScanCommand({ TableName: setting("TABLE_TRANSACTIONS"), FilterExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
-        transactions = r.Items || [];
+        transactions = (r.Items || []).map(portableValue);
     }
     catch {
         throw new Error("PRIVACY_EXPORT_INCOMPLETE");
@@ -1470,7 +1484,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     let subscriptions: Record<string, unknown>[] = [];
     try {
         const r = await dynamicDb.send(new GetCommand({ TableName: setting("TABLE_SUBSCRIPTIONS"), Key: { patientId: userId }, ConsistentRead: true }));
-        subscriptions = r.Item ? [r.Item] : [];
+        subscriptions = r.Item ? [portableValue(r.Item) as Record<string, unknown>] : [];
     }
     catch {
         throw new Error("PRIVACY_EXPORT_INCOMPLETE");

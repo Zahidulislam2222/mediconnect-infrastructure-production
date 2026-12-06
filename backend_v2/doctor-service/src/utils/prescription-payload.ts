@@ -5,7 +5,7 @@
  * the payload cannot drift between them. Field order is part of the format: do not reorder.
  */
 
-import { ERASED_DOCTOR_MARKER, ERASED_MARKER } from '../../../shared/erasure';
+import { ERASED_DOCTOR_MARKER, ERASED_MARKER, doctorErasureConfirmed, patientErasureConfirmed } from '../../../shared/erasure';
 
 export interface IssuedPrescription {
     prescriptionId: string;
@@ -56,14 +56,21 @@ const issuedNameOptions = (decrypted: string | null | undefined): Array<string |
  * Every payload the issuance could have signed for a stored row, given its decrypted names. Throws
  * PRESCRIPTION_ERASED when GDPR erasure replaced a name (the original bytes no longer exist) and
  * PRESCRIPTION_RECORD_INCOMPLETE when the issued refill count is missing. Both are logged as verification failures,
- * never as passes. Limit: the erasure marker is taken from the row itself, so a writer who also sets a marker gets
- * "erased" instead of "tampered"; confirming erasure against the patient or doctor record is a follow-up.
+ * never as passes. T8-19: an erasure marker on the row is believed only when the named person's own record shows the
+ * erasure (owners); otherwise the row is reported as PRESCRIPTION_TAMPERED, since a writer could set a marker to
+ * avoid a "tampered" verdict.
  */
 export function issuedPayloadCandidates(
     item: Record<string, any>,
     names: { patientName?: string | null; doctorName?: string | null },
+    owners: { patient?: Record<string, any>; doctor?: Record<string, any> } = {},
 ): string[] {
-    if (ERASED_NAME_MARKERS.includes(item.patientName) || ERASED_NAME_MARKERS.includes(item.doctorName)) {
+    const patientMarked = ERASED_NAME_MARKERS.includes(item.patientName);
+    const doctorMarked = ERASED_NAME_MARKERS.includes(item.doctorName);
+    if (patientMarked || doctorMarked) {
+        if ((patientMarked && !patientErasureConfirmed(owners.patient)) || (doctorMarked && !doctorErasureConfirmed(owners.doctor))) {
+            throw new Error('PRESCRIPTION_TAMPERED: an erasure marker that the patient or doctor record does not confirm');
+        }
         throw new Error('PRESCRIPTION_ERASED: a name was erased under GDPR, so the signature can no longer be checked');
     }
     const issuedRefills = item.resource?.dispenseRequest?.numberOfRepeatsAllowed;

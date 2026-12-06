@@ -35,7 +35,7 @@ function issue(body = {}) {
     resource: { resourceType: 'MedicationRequest', id: rxData.prescriptionId, dispenseRequest: { numberOfRepeatsAllowed: refills } } });
   return { signed, stored };
 }
-const candidates = row => issuedPayloadCandidates(row, { patientName: decrypt(row.patientName || ''), doctorName: decrypt(row.doctorName || '') });
+const candidates = (row, owners) => issuedPayloadCandidates(row, { patientName: decrypt(row.patientName || ''), doctorName: decrypt(row.doctorName || '') }, owners);
 
 test('the shared builder produces the bytes the controller previously signed', () => {
   const { signed } = issue();
@@ -82,6 +82,22 @@ test('the old verifier input (the FHIR resource) never matched the signature', (
 test('rows that cannot be checked are reported as such, not as tampering', () => {
   const { stored } = issue();
   assert.throws(() => candidates({ ...stored, resource: {} }), /PRESCRIPTION_RECORD_INCOMPLETE/);
-  assert.throws(() => candidates({ ...stored, doctorName: 'ANONYMIZED_DOCTOR' }), /PRESCRIPTION_ERASED/);
-  assert.throws(() => candidates({ ...stored, patientName: 'ANONYMIZED_GDPR' }), /PRESCRIPTION_ERASED/);
+  // T8-19: an erasure marker counts only when the named person's record confirms the erasure.
+  const erasedDoctor = { doctor: { doctorId: 'test-doctor', verificationStatus: 'DELETED' } };
+  const erasedPatient = { patient: { patientId: 'test-patient', status: 'ERASED_WITH_RETENTION' } };
+  assert.throws(() => candidates({ ...stored, doctorName: 'ANONYMIZED_DOCTOR' }, erasedDoctor), /PRESCRIPTION_ERASED/);
+  assert.throws(() => candidates({ ...stored, patientName: 'ANONYMIZED_GDPR' }, erasedPatient), /PRESCRIPTION_ERASED/);
+  assert.throws(() => candidates({ ...stored, patientName: 'ANONYMIZED_GDPR' }, { patient: { patientId: 'test-patient', erasureApproval: {} } }),
+    /PRESCRIPTION_ERASED/, 'an approved erasure still in progress');
+  assert.throws(() => candidates({ ...stored, doctorName: 'ANONYMIZED_DOCTOR' }, { doctor: { doctorId: 'test-doctor', erasureStartedAt: 1 } }), /PRESCRIPTION_ERASED/);
+});
+
+test('an erasure marker the patient or doctor record does not confirm is reported as tampering (T8-19)', () => {
+  const { stored } = issue();
+  for (const [row, owners] of [
+    [{ ...stored, patientName: 'ANONYMIZED_GDPR' }, {}],
+    [{ ...stored, patientName: 'ANONYMIZED_GDPR' }, { patient: { patientId: 'test-patient', status: 'active' } }],
+    [{ ...stored, doctorName: 'ANONYMIZED_DOCTOR' }, { doctor: { doctorId: 'test-doctor', verificationStatus: 'APPROVED' } }],
+    [{ ...stored, patientName: 'ANONYMIZED_GDPR', doctorName: 'ANONYMIZED_DOCTOR' }, { patient: { status: 'ERASED_WITH_RETENTION' } }],
+  ]) assert.throws(() => candidates(row, owners), /PRESCRIPTION_TAMPERED/, JSON.stringify(owners));
 });

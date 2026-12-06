@@ -6,7 +6,7 @@ import { writeAuditLog } from "../../../shared/audit";
 import { safeLog, safeError } from '../../../shared/logger';
 import { decryptPHI } from '../../../shared/kms-crypto';
 import { requiredEnv, requiredResourceName } from '../../../shared/settings';
-import { issuedPayloadCandidates } from './prescription-payload';
+import { ERASED_NAME_MARKERS, issuedPayloadCandidates } from './prescription-payload';
 
 /**
  * runPerfectAudit - Clinical Integrity Verifier
@@ -35,7 +35,14 @@ async function runPerfectAudit(prescriptionId: string, region: string) {
     // stored row holds encrypted names and the later refill/payment state, so rebuild exactly what was signed.
     const issuedPayloads = async (): Promise<string[]> => {
         const names = await decryptPHI({ patientName: item.patientName || '', doctorName: item.doctorName || '' }, region);
-        return issuedPayloadCandidates(item, { patientName: names.patientName, doctorName: names.doctorName });
+        // T8-19: an erasure marker is checked against the named person's own record.
+        const owner = async (table: string, key: Record<string, string>, marked: boolean) => marked && Object.values(key)[0]
+            ? (await docClient.send(new GetCommand({ TableName: table, Key: key, ConsistentRead: true }))).Item : undefined;
+        const owners = {
+            patient: await owner(requiredResourceName('TABLE_PATIENTS'), { patientId: item.patientId }, ERASED_NAME_MARKERS.includes(item.patientName)),
+            doctor: await owner(requiredEnv('DYNAMO_TABLE'), { doctorId: item.doctorId }, ERASED_NAME_MARKERS.includes(item.doctorName)),
+        };
+        return issuedPayloadCandidates(item, { patientName: names.patientName, doctorName: names.doctorName }, owners);
     };
 
     safeLog("🔒 Step 2: Validating digital signature against the regional verification keys...");
