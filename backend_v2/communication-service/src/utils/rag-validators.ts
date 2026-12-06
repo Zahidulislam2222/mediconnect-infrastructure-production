@@ -217,6 +217,8 @@ export interface ValidationResult {
     overallVerdict: 'pass' | 'fail' | 'warn';
     skipped: boolean;
     skipReason?: string;
+    /** True only when the answer passed a validation call or skipped it for high confidence: only these are cached. */
+    trusted: boolean;
 }
 
 const VALIDATION_PROMPT = `You are a healthcare AI response auditor. Evaluate if the RESPONSE is grounded in the CONTEXT and appropriate for the QUERY.
@@ -240,6 +242,23 @@ Check:
 Respond ONLY with valid JSON (no markdown, no explanation):
 {"hallucination":{"detected":false,"details":""},"contradiction":{"detected":false,"details":""},"coherence":{"answersQuestion":true,"appropriateForIntent":true,"followsRules":true},"verdict":"pass"}`;
 
+/**
+ * A validation result for an answer that is not validated (no billed validation call is made). `trusted` is true only
+ * for a high-confidence skip; any other skip (no model answer) is not cached.
+ */
+export function skippedValidation(reason: string, trusted = false): ValidationResult {
+    return {
+        passed: true,
+        hallucination: { detected: false, details: '' },
+        contradiction: { detected: false, details: '' },
+        coherence: { answersQuestion: true, appropriateForIntent: true, followsRules: true },
+        overallVerdict: 'pass',
+        skipped: true,
+        skipReason: reason,
+        trusted,
+    };
+}
+
 export async function validateResponse(
     query: string,
     ragContext: string,
@@ -250,15 +269,7 @@ export async function validateResponse(
 ): Promise<ValidationResult> {
     // Skip validation if confidence is high enough
     if (confidenceScore >= VALIDATION_SKIP_THRESHOLD) {
-        return {
-            passed: true,
-            hallucination: { detected: false, details: '' },
-            contradiction: { detected: false, details: '' },
-            coherence: { answersQuestion: true, appropriateForIntent: true, followsRules: true },
-            overallVerdict: 'pass',
-            skipped: true,
-            skipReason: `Confidence ${confidenceScore.toFixed(2)} >= threshold ${VALIDATION_SKIP_THRESHOLD}`,
-        };
+        return skippedValidation(`Confidence ${confidenceScore.toFixed(2)} >= threshold ${VALIDATION_SKIP_THRESHOLD}`, true);
     }
 
     try {
@@ -298,6 +309,7 @@ export async function validateResponse(
             coherence,
             overallVerdict: verdict,
             skipped: false,
+            trusted: verdict === 'pass',
         };
     } catch (err: any) {
         safeError(`Validation failed: ${err.message}`);
@@ -315,5 +327,7 @@ function buildDefaultResult(passed: boolean, verdict: 'pass' | 'fail' | 'warn', 
         overallVerdict: verdict,
         skipped: true,
         skipReason,
+        // A validation that could not run (cap reached, provider down, unreadable verdict) never makes an answer cacheable.
+        trusted: false,
     };
 }

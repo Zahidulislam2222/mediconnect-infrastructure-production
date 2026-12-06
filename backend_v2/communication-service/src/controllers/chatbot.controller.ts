@@ -20,7 +20,8 @@ import { safeLog, safeError } from '../../../shared/logger';
 import { publishEvent, EventType } from '../../../shared/event-bus';
 import { scrubPII } from '../utils/fhir-mapper';
 import { modelRouter } from '../utils/model-router';
-import { scoreConfidence, rerankByRelevance, validateResponse, ConfidenceScore, ValidationResult } from '../utils/rag-validators';
+import { AiTurnUsage, runAiTurn } from '../utils/ai-provider';
+import { scoreConfidence, rerankByRelevance, validateResponse, skippedValidation, ConfidenceScore, ValidationResult } from '../utils/rag-validators';
 import { planQuery, executeQueryPlan } from '../utils/query-planner';
 import { publishMetric, MetricName } from '../../../shared/metrics';
 import { randomUUID } from 'crypto';
@@ -210,7 +211,7 @@ async function generateAIResponse(
     ragContext: string,
     conversationHistory: Array<{ role: string; content: string }>,
     region: string,
-): Promise<string> {
+): Promise<{ text: string; available: boolean }> {
     try {
         const systemParts = [SYSTEM_PROMPT];
         if (ragContext) {
@@ -227,11 +228,25 @@ async function generateAIResponse(
         ].join('\n');
 
         const result = await modelRouter.route('generation', prompt, region);
-        return result.text || 'I apologize, I was unable to generate a response. Please try again.';
+        if (!result.text) return { text: 'I apologize, I was unable to generate a response. Please try again.', available: false };
+        return { text: result.text, available: true };
     } catch (err: any) {
         safeError(`AI generation failed: ${err.message}`);
-        return 'Our AI assistant is temporarily unavailable. Please try again in a few minutes or contact support.';
+        return { text: 'Our AI assistant is temporarily unavailable. Please try again in a few minutes or contact support.', available: false };
     }
+}
+
+/**
+ * What a generated turn may persist (reviews 2 #7 and 3 #2). Only answers that passed validation or skipped it for high
+ * confidence are cached (a fallback text, a failed or an unrun validation must not be served for 24 h). A turn counts
+ * against the user's daily messages whenever any model attempt in it (planning, generation, validation) reserved on the
+ * AI ledger, even if no answer came back, so one client cannot drain the global cap for free; it is not counted only
+ * when every call was refused before reserving (cap reached, provider settings missing). Fallback texts are not saved
+ * to the session history, so they are never fed back into later prompts.
+ */
+export function turnPersistence(available: boolean, validation: ValidationResult, reserved: boolean): { cache: boolean; countUsage: boolean; saveHistory: boolean } {
+    const modelAnswered = available && validation.overallVerdict !== 'fail';
+    return { cache: modelAnswered && validation.trusted, countUsage: reserved || available, saveHistory: modelAnswered };
 }
 
 // ─── Main Endpoint ──────────────────────────────────────────────────────
@@ -240,7 +255,12 @@ async function generateAIResponse(
  * POST /chatbot/message
  * Main chatbot endpoint — 10-step pipeline.
  */
-export const sendMessage = catchAsync(async (req: Request, res: Response) => {
+export const sendMessage = catchAsync((req: Request, res: Response) => {
+    const aiUsage: AiTurnUsage = { reserved: false };
+    return runAiTurn(aiUsage, () => handleMessage(req, res, aiUsage));
+});
+
+async function handleMessage(req: Request, res: Response, aiUsage: AiTurnUsage) {
     const region = getRegion(req);
     const db = getRegionalClient(region);
     const user = (req as any).user;
@@ -346,6 +366,26 @@ export const sendMessage = catchAsync(async (req: Request, res: Response) => {
         });
     }
 
+    // ── Step 7b: Claim today's message before any model call (review 4 #1) ──
+    // One conditional write, so concurrent requests from one user cannot all pass the read in Step 1 and each spend
+    // model attempts from the global daily cap.
+    let claimedCount: number | undefined;
+    try {
+        claimedCount = await claimMessage(db, patientId, today, limits.messages);
+    } catch (err: any) {
+        safeError(`Chatbot message claim failed: ${err.message}`);
+        return res.status(503).json({ error: 'ASSISTANT_UNAVAILABLE', message: 'The assistant is temporarily unavailable. Please try again later.' });
+    }
+    if (claimedCount === undefined) {
+        publishEvent(EventType.CHATBOT_RATE_LIMITED, { patientId, tier, messagesUsed: limits.messages }, region).catch(() => {});
+        return res.status(429).json({
+            error: 'RATE_LIMIT_EXCEEDED',
+            message: `You've used all ${limits.messages} messages today.${tier === 'free' ? ' Upgrade to Plus for 50 messages/day.' : ''}`,
+            remaining: 0,
+            resetsAt: `${today}T23:59:59Z`,
+        });
+    }
+
     // ── Step 8: Query Planning ────────────────────────────────────
     const plan = await planQuery(scrubbedMessage, intent, region);
     const ragMode = intent === 'faq' || intent === 'action' ? 'naive' : 'mix';
@@ -386,13 +426,14 @@ export const sendMessage = catchAsync(async (req: Request, res: Response) => {
         }));
     } catch { /* No history yet */ }
 
-    let aiResponse = await generateAIResponse(scrubbedMessage, ragContext, history, region);
+    const generated = await generateAIResponse(scrubbedMessage, ragContext, history, region);
+    let aiResponse = generated.text;
 
     // ── Step 12: Validation (auditor + strategist combined) ────────
-    const validation = await validateResponse(
-        scrubbedMessage, ragContext, aiResponse, intent,
-        confidenceResult.score, region,
-    );
+    // A fallback text (no model answer: cap reached, provider down) is neither validated (a billed call) nor cached.
+    const validation = generated.available
+        ? await validateResponse(scrubbedMessage, ragContext, aiResponse, intent, confidenceResult.score, region)
+        : skippedValidation('No model answer to validate');
 
     if (validation.overallVerdict === 'fail') {
         aiResponse = "I'm not fully confident in my answer. Please contact our support team at support@mediconnect.health for accurate information.";
@@ -405,15 +446,12 @@ export const sendMessage = catchAsync(async (req: Request, res: Response) => {
 
     // ── Step 13: Response Pipeline ──────────────────────────────────
     const estimatedTokens = Math.ceil((scrubbedMessage.length + aiResponse.length + (ragContext?.length || 0)) / 4);
-
-    // Cache the response
-    await setCache(cacheKey, aiResponse);
-
-    // Update usage
-    await updateUsage(db, patientId, today, 1, estimatedTokens);
-
-    // Save chat messages (user + assistant)
-    await saveChatMessage(db, sessionId, messagesUsed * 2, patientId, message, aiResponse, intent, false, region);
+    const persist = turnPersistence(generated.available, validation, aiUsage.reserved);
+    if (persist.cache) await setCache(cacheKey, aiResponse);
+    // The message was claimed in Step 7b: add the tokens, or give the message back when no call reserved.
+    if (persist.countUsage) await updateUsage(db, patientId, today, 0, estimatedTokens);
+    else await releaseMessage(db, patientId, today);
+    if (persist.saveHistory) await saveChatMessage(db, sessionId, messagesUsed * 2, patientId, message, aiResponse, intent, false, region);
 
     // Audit log (enriched with confidence + validation)
     await writeAuditLog(patientId, patientId, 'CHATBOT_MESSAGE',
@@ -451,10 +489,10 @@ export const sendMessage = catchAsync(async (req: Request, res: Response) => {
         message: aiResponse,
         intent,
         cached: false,
-        remaining: limits.messages - messagesUsed - 1,
+        remaining: Math.max(0, limits.messages - claimedCount + (persist.countUsage ? 0 : 1)),
         responseTimeMs,
     });
-});
+}
 
 /**
  * GET /chatbot/history/:sessionId
@@ -505,6 +543,45 @@ export const getUsage = catchAsync(async (req: Request, res: Response) => {
 });
 
 // ─── Internal Helpers ───────────────────────────────────────────────────
+
+const USAGE_TTL_SECONDS = 365 * 24 * 60 * 60; // 1 year, as updateUsage
+
+/**
+ * Claims one of today's messages atomically: increments messagesUsed only while it is below the limit. Returns the new
+ * count, or undefined when the limit is reached. Store errors are thrown (the caller fails closed).
+ */
+async function claimMessage(db: any, patientId: string, date: string, limit: number): Promise<number | undefined> {
+    try {
+        const result = await db.send(new UpdateCommand({
+            TableName: TABLE_CHATBOT_USAGE,
+            Key: { patientId, date },
+            UpdateExpression: 'SET messagesUsed = if_not_exists(messagesUsed, :zero) + :one, #ttl = if_not_exists(#ttl, :ttl)',
+            ConditionExpression: 'attribute_not_exists(messagesUsed) OR messagesUsed < :limit',
+            ExpressionAttributeNames: { '#ttl': 'ttl' },
+            ExpressionAttributeValues: { ':zero': 0, ':one': 1, ':limit': limit, ':ttl': Math.floor(Date.now() / 1000) + USAGE_TTL_SECONDS },
+            ReturnValues: 'UPDATED_NEW',
+        }));
+        return Number(result?.Attributes?.messagesUsed ?? limit);
+    } catch (err: any) {
+        if (err?.name === 'ConditionalCheckFailedException') return undefined;
+        throw err;
+    }
+}
+
+/** Gives back a claimed message (never below 0). Best effort: a failure keeps the message counted. */
+async function releaseMessage(db: any, patientId: string, date: string) {
+    try {
+        await db.send(new UpdateCommand({
+            TableName: TABLE_CHATBOT_USAGE,
+            Key: { patientId, date },
+            UpdateExpression: 'SET messagesUsed = messagesUsed - :one',
+            ConditionExpression: 'messagesUsed >= :one',
+            ExpressionAttributeValues: { ':one': 1 },
+        }));
+    } catch (err: any) {
+        if (err?.name !== 'ConditionalCheckFailedException') safeError(`Usage release failed: ${err.message}`);
+    }
+}
 
 async function updateUsage(db: any, patientId: string, date: string, messages: number, tokens: number) {
     const ttl = Math.floor(Date.now() / 1000) + 365 * 24 * 60 * 60; // 1 year

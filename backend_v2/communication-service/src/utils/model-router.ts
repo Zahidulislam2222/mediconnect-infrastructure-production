@@ -11,13 +11,12 @@
  *   evaluation  — Offline LLM judge (cheap, runs infrequently)
  *
  * Compliance:
- *   HIPAA: All inputs scrubbed via scrubPII() in circuit breaker
- *   GDPR: Region passed through to circuit breaker for EU routing
+ *   HIPAA: All inputs and answers scrubbed via scrubPII() in the circuit breaker
+ *   Providers: Anthropic first, OpenRouter second, global daily call cap (ai-provider.ts)
  */
 
-import { AICircuitBreaker, ModelConfig, AIResponse } from './ai-circuit-breaker';
+import { AICircuitBreaker, ModelConfig, AIResponse, taskConfig } from './ai-circuit-breaker';
 import { safeLog, safeError } from '../../../shared/logger';
-import { requiredEnv, requiredPositiveInteger } from '../../../shared/settings';
 
 // ─── Types ─────────────────────────────────────────────────────────────
 
@@ -37,52 +36,13 @@ interface TaskModelConfig {
 
 // ─── Config Loader ─────────────────────────────────────────────────────
 
+/** MODEL_<TASK>_PRIMARY / _BACKUP / _MAX_TOKENS / _EFFORT per task; a missing setting fails closed (AIUnavailableError). */
 function loadTaskConfig(): TaskModelConfig {
-    const buildConfig = (
-        bedrockName: string,
-        vertexName: string,
-        azureName: string,
-        maxTokensName: string,
-    ): ModelConfig => ({
-        bedrock: {
-            modelId: requiredEnv(bedrockName),
-            maxTokens: requiredPositiveInteger(maxTokensName),
-        },
-        vertex: {
-            modelName: requiredEnv(vertexName),
-            maxTokens: requiredPositiveInteger(maxTokensName),
-        },
-        azure: {
-            deployment: requiredEnv(azureName),
-            maxTokens: requiredPositiveInteger(maxTokensName),
-        },
-    });
-
     return {
-        generation: buildConfig(
-            "MODEL_GENERATION_BEDROCK",
-            "MODEL_GENERATION_VERTEX",
-            "MODEL_GENERATION_AZURE",
-            "MODEL_GENERATION_MAX_TOKENS",
-        ),
-        validation: buildConfig(
-            "MODEL_VALIDATION_BEDROCK",
-            "MODEL_VALIDATION_VERTEX",
-            "MODEL_VALIDATION_AZURE",
-            "MODEL_VALIDATION_MAX_TOKENS",
-        ),
-        planning: buildConfig(
-            "MODEL_PLANNING_BEDROCK",
-            "MODEL_PLANNING_VERTEX",
-            "MODEL_PLANNING_AZURE",
-            "MODEL_PLANNING_MAX_TOKENS",
-        ),
-        evaluation: buildConfig(
-            "MODEL_EVALUATION_BEDROCK",
-            "MODEL_EVALUATION_VERTEX",
-            "MODEL_EVALUATION_AZURE",
-            "MODEL_EVALUATION_MAX_TOKENS",
-        ),
+        generation: taskConfig('GENERATION'),
+        validation: taskConfig('VALIDATION'),
+        planning: taskConfig('PLANNING'),
+        evaluation: taskConfig('EVALUATION'),
     };
 }
 
@@ -97,8 +57,7 @@ export class ModelRouter {
     }
 
     /** Model settings load on first use: with no model configured the service still starts and every AI call fails
-     * closed through the callers' existing fallbacks, instead of the whole service failing at startup (no paid model
-     * is configured under the owner's free-only rule, release 20261204-free-01). */
+     * closed (AIUnavailableError) through the callers' existing fallbacks instead of failing at startup. */
     private taskConfig(): TaskModelConfig {
         if (!this.config) this.config = loadTaskConfig();
         return this.config;

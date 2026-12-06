@@ -1,6 +1,7 @@
 import { requestJurisdiction } from '../../../shared/region-context';
 import { Request, Response } from "express";
 import { AICircuitBreaker } from "../utils/ai-circuit-breaker";
+import { sendAIFailure } from "../utils/ai-failure";
 import { getSSMParameter } from '../../../shared/aws-config';
 import { scrubPII, mapToFHIRImagingReport } from "../utils/fhir-mapper";
 import { writeAuditLog } from "../../../shared/audit";
@@ -11,7 +12,7 @@ import autoTable from 'jspdf-autotable';
 
 const aiService = new AICircuitBreaker();
 
-// 🟢 GDPR FIX: Extract region for Azure Cosmos DB routing
+// Region of the request (jurisdiction routing)
 const extractRegion = (req: Request): string => requestJurisdiction(req);
 
 export const analyzeClinicalImage = async (req: Request, res: Response) => {
@@ -97,6 +98,7 @@ export const analyzeClinicalImage = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
+        if (sendAIFailure(res, error)) return;
         logger.error("[IMAGING] Image analysis failed", { error: error.message });
         res.status(500).json({ error: "Image analysis failed" });
     }

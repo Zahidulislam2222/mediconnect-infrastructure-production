@@ -1,6 +1,7 @@
 import { requestJurisdiction } from '../../../shared/region-context';
 import { Request, Response } from "express";
 import { AICircuitBreaker } from "../utils/ai-circuit-breaker";
+import { sendAIFailure } from "../utils/ai-failure";
 import { getSSMParameter } from '../../../shared/aws-config';
 import { writeAuditLog } from "../../../shared/audit";
 import { logger } from "../../../shared/logger";
@@ -52,6 +53,7 @@ export const predictRisk = async (req: Request, res: Response) => {
         res.json({ success: true, predictionId, analysis, fhirResource: fhirRiskAssessment, provider: aiResponse.provider });
 
     } catch (error: any) {
+        if (sendAIFailure(res, error)) return;
         logger.error("[PREDICTIVE] Predictive analysis failed", { error: error.message });
         res.status(500).json({ error: "Predictive analysis failed" });
     }
@@ -91,6 +93,7 @@ export const summarizeConsultation = async (req: Request, res: Response) => {
 
         res.json({ success: true, summary: soapNote });
     } catch (error: any) {
+        if (sendAIFailure(res, error)) return;
         logger.error("[PREDICTIVE] Summarization failed", { error: error.message });
         res.status(500).json({ error: "Failed to generate summary" });
     }

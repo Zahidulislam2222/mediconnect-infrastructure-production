@@ -11,8 +11,8 @@
         "typecheck": "tsc --noEmit"
     },
     "dependencies": {
+        "@anthropic-ai/sdk": "^1.17.0",
         "@aws-sdk/client-apigatewaymanagementapi": "^3.995.0",
-        "@aws-sdk/client-bedrock-runtime": "^3.995.0",
         "@aws-sdk/client-chime-sdk-media-pipelines": "^3.995.0",
         "@aws-sdk/client-chime-sdk-meetings": "^3.995.0",
         "@aws-sdk/client-comprehendmedical": "^3.995.0",
@@ -36,7 +36,6 @@
         "jspdf": "^4.2.1",
         "jspdf-autotable": "^5.0.7",
         "morgan": "^1.10.1",
-        "openai": "^4.104.0",
         "uuid": "^8.3.2",
         "winston": "^3.11.0",
         "ws": "^8.23.1"

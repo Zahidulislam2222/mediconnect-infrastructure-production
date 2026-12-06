@@ -14,14 +14,7 @@ process.env.REDIS_URL = '';
 const require = createRequire(new URL('../communication-service/package.json', import.meta.url));
 const { parseClinicalAssessment, AIUnavailableError } = require('./dist/communication-service/src/utils/clinical-assessment.js');
 const { AICircuitBreaker } = require('./dist/communication-service/src/utils/ai-circuit-breaker.js');
-const { parseVertexText } = require('./dist/communication-service/src/utils/vertex-response.js');
-
-test('Vertex responses require non-empty typed text instead of accepting blocked/malformed data', () => {
-  for (const value of [null, {}, { candidates: [] }, { candidates: [{ content: { parts: [{ text: 42 }] } }] }, { candidates: [{ content: { parts: [{ text: ' ' }] } }] }]) {
-    assert.throws(() => parseVertexText(value), AIUnavailableError);
-  }
-  assert.equal(parseVertexText({ candidates: [{ content: { parts: [{ text: 'Synthetic ' }, { text: 'answer' }] } }] }), 'Synthetic answer');
-});
+const { AIProvider } = require('./dist/communication-service/src/utils/ai-provider.js');
 
 test('malformed assessments fail closed rather than inventing Medium', () => {
   for (const text of ['invalid', '{}', '{"risk":"Medium"}', '{"risk":"Low","reason":""}', '{"risk":"Error","reason":"test"}']) {
@@ -32,18 +25,17 @@ test('malformed assessments fail closed rather than inventing Medium', () => {
 
 for (const mode of ['generateResponse', 'generateWithConfig']) {
   test(`${mode}: all provider failures never manufacture a clinical score`, async () => {
-    const service = new AICircuitBreaker();
     const calls = [];
-    for (const provider of ['callBedrock', 'callVertexAI', 'callAzureOpenAI']) {
-      mock.method(service, provider, async () => { calls.push(provider); throw new Error('test unavailable'); });
-    }
+    const failing = { async create() { calls.push('call'); throw new Error('test unavailable'); } };
+    const provider = new AIProvider({
+      loadKey: async () => 'test-key', createClient: () => ({ messages: failing }),
+      reserveCall: async () => true, recordUsage: async () => undefined,
+    });
+    const service = new AICircuitBreaker(provider);
     await assert.rejects(service[mode]('Synthetic symptoms', [], 'EU', {
-      bedrock: { modelId: 'test-model', maxTokens: 1 },
-      vertex: { modelName: 'test-model', maxTokens: 1 },
-      azure: { deployment: 'test-model', maxTokens: 1 },
+      primaryModel: 'test-model', backupModel: 'test-backup', maxTokens: 1, effort: 'low',
     }), AIUnavailableError);
-    assert.deepEqual(calls, ['callBedrock', 'callVertexAI', 'callAzureOpenAI']);
-    mock.restoreAll();
+    assert.equal(calls.length, 1, 'a non-API error is not re-sent to the backup');
   });
 }
 
@@ -73,6 +65,7 @@ test('real local HTTP controller returns503 with no report or persistence on una
       assert.deepEqual(await response.json(), { success: false, status: 'unavailable', code: 'AI_ASSESSMENT_UNAVAILABLE' });
     }
   } finally {
+    server.closeAllConnections(); // keep-alive sockets would hold server.close() open (review 3 #7)
     await new Promise(resolve => server.close(resolve));
     mock.restoreAll();
   }
