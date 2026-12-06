@@ -58,8 +58,15 @@ function assertPlaceholdersUsed(spec) {
   for (const value of Object.keys(spec.ExpressionAttributeValues ?? {})) assert.ok(new RegExp(`${value}(?!\\w)`).test(text), `unused value ${value}`);
 }
 function apply(item, expression, names = {}, values = {}) {
-  const removal = expression.match(/^REMOVE\s+(.+)$/i);
-  if (removal) { for (const name of removal[1].split(',')) delete item[resolve(name.trim(), names)]; return; }
+  const [setPart, removePart] = expression.split(/\s*\bREMOVE\s+/i);
+  if (removePart !== undefined) { if (setPart.trim()) apply(item, setPart, names, values); for (const name of removePart.split(',')) delete item[resolve(name.trim(), names)]; return; }
+  // list_append(if_not_exists(x, :empty), :more) (refund analytics given up on, review 3 #2)
+  const append = expression.match(/^SET\s+(\S+)\s*=\s*list_append\(if_not_exists\((\S+),\s*(:\w+)\),\s*(:\w+)\)$/i);
+  if (append) {
+    assert.equal(append[1], append[2], 'list_append reads the attribute it writes');
+    item[resolve(append[1], names)] = [...(item[resolve(append[1], names)] ?? structuredClone(values[append[3]])), ...structuredClone(values[append[4]])];
+    return;
+  }
   for (const assignment of expression.replace(/^SET\s+/i, '').split(',')) {
     const [target, source] = assignment.split('=').map(s => s.trim());
     if (!/^:\w+$/.test(source)) throw new Error(`Test double cannot apply update: ${assignment}`);
@@ -69,7 +76,7 @@ function apply(item, expression, names = {}, values = {}) {
 const cancelled = codes => Object.assign(new Error('Transaction cancelled'), {
   name: 'TransactionCanceledException', CancellationReasons: codes.map(Code => ({ Code })) });
 
-function harness({ appointment = {}, refundRow = {}, withoutRefundRow = false, failTransactions = 0, withoutPatientEmail = false, failDecrypt = false, chargeBill = {} } = {}) {
+function harness({ appointment = {}, refundRow = {}, withoutRefundRow = false, failTransactions = 0, withoutPatientEmail = false, failDecrypt = false, chargeBill = {}, ledgerReadBarrier = 0 } = {}) {
   const rows = new Map();
   const key = (table, item) => `${table}|${KEYS[table].map(k => item[k]).join('|')}`;
   const put = (table, item) => rows.set(key(table, item), structuredClone(item));
@@ -79,7 +86,11 @@ function harness({ appointment = {}, refundRow = {}, withoutRefundRow = false, f
     refundId: 're_test_1', refundStatus: 'ISSUED', ...appointment });
   if (!withoutRefundRow) put(BILLS, { billId: 'refund-test-apt', referenceId: 'test-apt', type: 'REFUND', amount: -50, status: 'PROCESSED',
     refundId: 're_test_1', refundStatus: 'ISSUED', ...refundRow });
-  put(BILLS, { billId: 'test-bill', type: 'BOOKING_FEE', referenceId: 'test-apt', status: 'PAID', ...chargeBill });
+  put(BILLS, { billId: 'test-bill', type: 'BOOKING_FEE', referenceId: 'test-apt', status: 'PAID', patientId: 'test-patient', doctorId: 'test-doctor', ...chargeBill });
+  // ledgerReadBarrier n: the first n reads of the charge's bill all complete before any of them returns, so n
+  // overlapping deliveries are proven to read the same ledger state before either writes (review 3 #7).
+  let barrierReads = 0, openBarrier; const barrier = new Promise(done => { openBarrier = done; });
+  const ledgerReads = { overlapped: 0 };
   let transactionFailures = failTransactions;
   const regions = [], notices = [], intentLookups = [];
   // T3-4: a failed refund's bill comes from its PaymentIntent. Stub the provider read so no request leaves the test.
@@ -102,7 +113,14 @@ function harness({ appointment = {}, refundRow = {}, withoutRefundRow = false, f
   mock.method(aws, 'getRegionalClient', selected => { regions.push(selected); return { send: async command => {
     await new Promise(done => setImmediate(done));
     const input = command.input, kind = command.constructor.name;
-    if (kind === 'GetCommand') { const item = get(input.TableName, input.Key); return { Item: item && structuredClone(item) }; }
+    if (kind === 'GetCommand') {
+      const item = get(input.TableName, input.Key);
+      if (ledgerReadBarrier && input.TableName === BILLS && input.Key.billId === 'test-bill' && barrierReads < ledgerReadBarrier) {
+        if (++barrierReads === ledgerReadBarrier) openBarrier();
+        await barrier; ledgerReads.overlapped++;
+      }
+      return { Item: item && structuredClone(item) };
+    }
     if (kind === 'PutCommand') {
       if (!holds(get(input.TableName, input.Item), input.ConditionExpression, input.ExpressionAttributeNames, input.ExpressionAttributeValues))
         throw Object.assign(new Error('conditional'), { name: 'ConditionalCheckFailedException' });
@@ -156,7 +174,7 @@ function harness({ appointment = {}, refundRow = {}, withoutRefundRow = false, f
     });
     return { status: response.status, body: await response.text() };
   }
-  return { chargeBill: () => get(BILLS, { billId: 'test-bill' }), deliver, effects, notices, regions, decrypts, intentLookups, apt: () => get(APPOINTMENTS, { appointmentId: 'test-apt' }), refundRow: () => get(BILLS, { billId: 'refund-test-apt' }) };
+  return { chargeBill: () => get(BILLS, { billId: 'test-bill' }), setBill: bill => put(BILLS, bill), deliver, effects, notices, regions, decrypts, intentLookups, ledgerReads, apt: () => get(APPOINTMENTS, { appointmentId: 'test-apt' }), refundRow: () => get(BILLS, { billId: 'refund-test-apt' }) };
 }
 
 // The refund's own metadata region (EU) routes processing inside the EU service.
@@ -414,20 +432,72 @@ test('a refund whose analytics load fails stays pending on the bill and is loade
     assert.equal(h.chargeBill().refundAnalyticsPending, undefined, 'cleared once loaded');
     assert.deepEqual(revenueRows(h).map(row => [row.eventRef, row.amount]), [['refunded-to:5000', -50], ['refunded-to:5000', -50]],
       'the same key twice: the sink keeps one row');
+    // Review 3 #1: the failed load did not cost the audit entry or the patient notice, and the retry did not repeat them.
+    const refundAudits = h.effects.audit.mock.calls.filter(call => call.arguments[2] === 'CHARGE_REFUNDED');
+    assert.equal(refundAudits.length, 1, 'one CHARGE_REFUNDED audit entry across both deliveries');
+    assert.equal(h.notices.length, 1, 'one refund notice across both deliveries');
+    // Review 3 #4: the late row keeps the time the refund was recorded.
+    assert.deepEqual(revenueRows(h).map(row => row.timestamp), [h.chargeBill().refundedAt, h.chargeBill().refundedAt]);
+  } finally { mock.restoreAll(); }
+});
+
+test('the pending row holds no patient id: the load reads the bill, so an erasure before the load is honoured (review 3 #5)', async () => {
+  try {
+    const h = harness({ appointment: { status: 'CONFIRMED', refundId: undefined, refundStatus: undefined }, withoutRefundRow: true });
+    let failures = 1;
+    h.effects.revenue.mock.mockImplementation(async () => { if (failures-- > 0) throw new Error('ANALYTICS_LOAD_STATUS_503'); });
+    const charge = { id: 'ch_test_erased', amount: 5000, amount_refunded: 5000, refunded: true,
+      metadata: { patientId: 'test-patient', doctorId: 'test-doctor', billId: 'test-bill', region: 'EU' } };
+    assert.equal((await h.deliver('charge.refunded', charge, 'evt_test_erased')).status, 503);
+    assert.equal(JSON.stringify(h.chargeBill().refundAnalyticsPending).includes('test-patient'), false, 'no patient id in the pending row');
+    assert.equal(revenueRows(h)[0].patientId, 'test-patient', 'the first load used the bill');
+    // The patient's erasure anonymises the bill before Stripe redelivers.
+    const bill = h.chargeBill(); bill.patientId = 'ANONYMIZED_GDPR';
+    h.setBill(bill);
+    assert.equal((await h.deliver('charge.refunded', charge, 'evt_test_erased')).status, 200);
+    assert.equal(revenueRows(h)[1].patientId, 'ANONYMIZED_GDPR', 'the late load uses the anonymised bill, never the raw id');
+    assert.equal(revenueRows(h)[1].doctorId, 'test-doctor');
+  } finally { mock.restoreAll(); }
+});
+
+test('a refund row the analytics sink has given up on is set aside for reconciliation and never blocks later refunds (review 3 #2)', async () => {
+  try {
+    const h = harness({ appointment: { status: 'CONFIRMED', refundId: undefined, refundStatus: undefined }, withoutRefundRow: true });
+    let failures = 1;
+    h.effects.revenue.mock.mockImplementation(async () => { if (failures-- > 0) throw new Error('ANALYTICS_LOAD_STATUS_503'); });
+    const base = { id: 'ch_test_stuck', amount: 5000, refunded: false, metadata: { patientId: 'test-patient', billId: 'test-bill', region: 'EU' } };
+    assert.equal((await h.deliver('charge.refunded', { ...base, amount_refunded: 1000 })).status, 503);
+    assert.equal(h.chargeBill().refundAnalyticsPending?.ref, 'refunded-to:1000');
+    // Every later load of that key is refused: the sink has used its attempts (a job failed inside BigQuery three times).
+    h.effects.revenue.mock.mockImplementation(async row => { if (row.eventRef === 'refunded-to:1000') throw new Error('ANALYTICS_LOAD_RETRIES_EXHAUSTED'); });
+    assert.equal((await h.deliver('charge.refunded', { ...base, amount_refunded: 3000 })).status, 200, 'the next refund is recorded');
+    assert.equal(h.chargeBill().refundedAmountMinor, 3000);
+    assert.equal(h.chargeBill().refundAnalyticsPending, undefined);
+    assert.deepEqual(h.chargeBill().refundAnalyticsFailed.map(row => [row.ref, row.amountMinor]), [['refunded-to:1000', 1000]], 'kept for reconciliation');
+    assert.deepEqual(revenueRows(h).at(-1).eventRef, 'refunded-to:3000');
+    assert.equal(revenueRows(h).at(-1).amount, -20, 'the new part only');
+    assert.ok(h.effects.errors.mock.calls.some(call => String(call.arguments[0]).includes('REFUND_ANALYTICS_RECONCILIATION_REQUIRED')), 'logged for a person');
+    // A transient failure is still retried, never set aside.
+    h.effects.revenue.mock.mockImplementation(async () => { throw new Error('ANALYTICS_LOAD_STATUS_503'); });
+    assert.equal((await h.deliver('charge.refunded', { ...base, amount_refunded: 4000 })).status, 503);
+    assert.equal(h.chargeBill().refundAnalyticsPending?.ref, 'refunded-to:4000');
+    assert.equal(h.chargeBill().refundAnalyticsFailed.length, 1);
   } finally { mock.restoreAll(); }
 });
 
 test('overlapping refund events for one charge are counted once: the ledger write decides the delta (review 2 #1)', async () => {
   try {
-    const h = harness({ appointment: { status: 'CONFIRMED', refundId: undefined, refundStatus: undefined }, withoutRefundRow: true });
+    const h = harness({ appointment: { status: 'CONFIRMED', refundId: undefined, refundStatus: undefined }, withoutRefundRow: true, ledgerReadBarrier: 2 });
     const base = { id: 'ch_test_overlap', amount: 5000, refunded: false, metadata: { patientId: 'test-patient', billId: 'test-bill', region: 'EU' } };
     // Both read the empty ledger before either writes; the later cumulative wins the conditional write.
     const [first, second] = await Promise.all([
       h.deliver('charge.refunded', { ...base, amount_refunded: 500 }, 'evt_test_overlap_1'),
       h.deliver('charge.refunded', { ...base, amount_refunded: 1000 }, 'evt_test_overlap_2'),
     ]);
+    assert.equal(h.ledgerReads.overlapped, 2, 'both deliveries read the ledger before either wrote');
     const retried = [first, second].some(r => r.status === 503);
-    if (retried) {
+    assert.ok(retried, 'the losing write was refused and left for Stripe to retry');
+    {
       assert.equal((await h.deliver('charge.refunded', { ...base, amount_refunded: 500 }, 'evt_test_overlap_1')).status, 200);
       assert.equal((await h.deliver('charge.refunded', { ...base, amount_refunded: 1000 }, 'evt_test_overlap_2')).status, 200);
     }

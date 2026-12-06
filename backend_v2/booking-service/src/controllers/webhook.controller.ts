@@ -633,25 +633,42 @@ async function decrementPharmacyStock(regionalDb: ReturnType<typeof getRegionalC
     }
 }
 
-interface PendingRefundAnalytics { ref: string; amountMinor: number; status: string; patientId: string; doctorId: string }
+// Review 3: the pending row holds no patient identifier (the bill's own patientId is read at load time, so an erasure
+// that anonymises the bill also covers a row still pending) and keeps the time the refund was recorded.
+interface PendingRefundAnalytics { ref: string; amountMinor: number; status: string; doctorId: string; occurredAt: string }
+
+/** The analytics sink gives up on an event key after its last attempt; that key can never load (see analytics-sink). */
+const ANALYTICS_KEY_EXHAUSTED = 'ANALYTICS_LOAD_RETRIES_EXHAUSTED';
 
 /**
  * Load a refund analytics row recorded on the bill (refundAnalyticsPending) and clear it. The load is required (waits
  * for the job, throws on failure: the delivery is retried) and keyed by bill and ref, so loading it twice adds one row.
- * The clear is conditioned on the same ref, so it never removes a newer pending row.
+ * The clear is conditioned on the same ref, so it never removes a newer pending row. A key the sink has given up on
+ * (review 3 #2) is moved to refundAnalyticsFailed and logged for reconciliation (T8-72) instead of blocking every
+ * later refund of the bill.
  */
-async function flushRefundAnalytics(regionalDb: any, billId: string, pending: PendingRefundAnalytics, region: string) {
-    await pushRevenueToBigQuery({
-        billId, patientId: pending.patientId, doctorId: pending.doctorId,
-        amount: -pending.amountMinor / 100, status: pending.status, type: 'REFUND', eventRef: pending.ref,
-    }, region, { required: true });
+async function flushRefundAnalytics(regionalDb: any, billId: string, pending: PendingRefundAnalytics, bill: Record<string, any> | undefined, region: string) {
+    let exhausted = false;
+    try {
+        await pushRevenueToBigQuery({
+            billId, patientId: bill?.patientId || 'UNKNOWN', doctorId: pending.doctorId || bill?.doctorId || 'UNKNOWN',
+            amount: -pending.amountMinor / 100, status: pending.status, type: 'REFUND', eventRef: pending.ref,
+            timestamp: pending.occurredAt,
+        }, region, { required: true });
+    } catch (err: any) {
+        if (err?.message !== ANALYTICS_KEY_EXHAUSTED) throw err;
+        exhausted = true;
+        safeError(`[WEBHOOK] REFUND_ANALYTICS_RECONCILIATION_REQUIRED: refund analytics for bill ${billId} (${pending.ref}) could not be loaded`);
+    }
     try {
         await regionalDb.send(new UpdateCommand({
             TableName: requiredResourceName('TABLE_TRANSACTIONS'), Key: { billId },
-            UpdateExpression: 'REMOVE refundAnalyticsPending',
+            UpdateExpression: exhausted
+                ? 'SET refundAnalyticsFailed = list_append(if_not_exists(refundAnalyticsFailed, :empty), :failed) REMOVE refundAnalyticsPending'
+                : 'REMOVE refundAnalyticsPending',
             ConditionExpression: 'refundAnalyticsPending.#ref = :ref',
             ExpressionAttributeNames: { '#ref': 'ref' },
-            ExpressionAttributeValues: { ':ref': pending.ref },
+            ExpressionAttributeValues: { ':ref': pending.ref, ...(exhausted ? { ':empty': [], ':failed': [pending] } : {}) },
         }));
     } catch (err: any) {
         if (err?.name !== 'ConditionalCheckFailedException') throw err;
@@ -675,7 +692,7 @@ async function handleChargeRefunded(charge: Stripe.Charge, regionalDb: any, regi
     const refundNow = new Date().toISOString();
     const partial = charge.refunded === false || (typeof charge.amount === 'number' && charge.amount_refunded < charge.amount);
     // T3-4 review 2: a refund analytics row recorded with an earlier ledger write but not yet loaded is loaded first.
-    if (billId && ledger?.refundAnalyticsPending) await flushRefundAnalytics(regionalDb, billId, ledger.refundAnalyticsPending, region);
+    if (billId && ledger?.refundAnalyticsPending) await flushRefundAnalytics(regionalDb, billId, ledger.refundAnalyticsPending, ledger, region);
     const previousLedgerAmount = ledger?.refundedAmountMinor;
     if ((typeof previousLedgerAmount === 'number' && previousLedgerAmount >= charge.amount_refunded) ||
         (partial && ledger?.status === 'REFUNDED')) return;
@@ -695,7 +712,7 @@ async function handleChargeRefunded(charge: Stripe.Charge, regionalDb: any, regi
     const pendingAnalytics = billId && newlyRefundedMinor > 0 ? {
         ref: `refunded-to:${charge.amount_refunded}`, amountMinor: newlyRefundedMinor,
         status: partial ? 'PARTIALLY_REFUNDED' : 'REFUNDED',
-        patientId: patientId || 'UNKNOWN', doctorId: charge.metadata?.doctorId || 'UNKNOWN',
+        doctorId: charge.metadata?.doctorId || ledger?.doctorId || 'UNKNOWN', occurredAt: refundNow,
     } : undefined;
     try {
         const transactItems: any[] = [];
@@ -738,8 +755,17 @@ async function handleChargeRefunded(charge: Stripe.Charge, regionalDb: any, regi
         safeError(`Failed atomic refund update (billId: ${billId}, appointmentId: ${appointmentId})`);
         throw err;
     }
-    if (billId && pendingAnalytics) await flushRefundAnalytics(regionalDb, billId, pendingAnalytics, region);
+    // Review 3 #1: the audit entry, the analytics status and the patient notice run before the analytics load. A failed
+    // load answers 5xx; the redelivery finds the refund recorded, loads only the pending row and must not repeat them.
+    try {
+        await afterRefundRecorded(charge, regionalDb, region, billId, appointmentId);
+    } finally {
+        if (billId && pendingAnalytics) await flushRefundAnalytics(regionalDb, billId, pendingAnalytics, ledger, region);
+    }
+}
 
+async function afterRefundRecorded(charge: Stripe.Charge, regionalDb: any, region: string, billId: string | undefined, appointmentId: string | undefined) {
+    const patientId = charge.metadata?.patientId;
     // Audit log
     try {
         await writeAuditLog(

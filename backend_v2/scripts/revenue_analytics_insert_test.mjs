@@ -110,3 +110,13 @@ test('a required load waits for the job and fails on a job error; a best-effort 
     assert.ok(reads.length >= 1, 'required: the job status was read');
   } finally { mock.restoreAll(); }
 });
+
+// T3-4 review 3 #4: a refund row loaded late (outbox) keeps the time the refund was recorded, so it lands in the right
+// revenue period; a row without a recorded time (or an unreadable one) is stamped with the load time as before.
+test('a recorded event time is kept; a missing or invalid one falls back to the load time', async () => {
+  const before = Date.now();
+  const jobs = await capture([{ ...paid, timestamp: '2026-12-31T23:59:00.000Z' }, paid, { ...paid, status: 'X', timestamp: 'not a time' }]);
+  assert.equal(jobs[0].row.timestamp, '2026-12-31T23:59:00.000Z');
+  for (const job of jobs.slice(1)) assert.ok(Date.parse(job.row.timestamp) >= before, 'load time');
+  assert.equal(jobs[0].jobId, jobs[1].jobId, 'the time is not part of the event key');
+});

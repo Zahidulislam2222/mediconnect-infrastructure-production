@@ -260,6 +260,11 @@ const analyticsNumber = (value: unknown): number | undefined => {
     return typeof parsed === 'number' && Number.isFinite(parsed) ? parsed : undefined;
 };
 
+const eventTimestamp = (value: unknown): string => {
+    const parsed = typeof value === 'string' ? Date.parse(value) : NaN;
+    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : new Date().toISOString();
+};
+
 // GDPR: revenue analytics go to the caller's regional dataset through a free load job (owner plan M4).
 /**
  * Load one revenue event. Best-effort by default (a failure is logged); with required: true the call waits until
@@ -283,7 +288,8 @@ export const pushRevenueToBigQuery = async (txData: any, region: string, options
             amount,
             currency: getBillingSettings().currency.toUpperCase(),
             status,
-            timestamp: new Date().toISOString(),
+            // A row loaded late (outbox, T3-4 review 3) keeps the time the event was recorded, not the load time.
+            timestamp: eventTimestamp(txData.timestamp),
         }, region, { eventKey, waitForCompletion: options.required === true });
         logger.info("[BILLING] BigQuery revenue load", result);
     } catch (e: any) {
