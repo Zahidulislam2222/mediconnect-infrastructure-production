@@ -24,6 +24,7 @@ import { findPrescriptionBills } from '../../../shared/prescription-ledger';
 
 import { claimEvent, completeEvent, releaseEvent, eventClaimCondition, type EventClaim } from '../webhook-event';
 import { resolveAuthRegion } from '../../../shared/region-context';
+import { ANALYTICS_KEY_EXHAUSTED } from '../../../shared/analytics-sink';
 import { routeWebhookEvent, type WebhookRouting } from '../webhook-routing';
 
 const TABLE_PRESCRIPTIONS = setting("TABLE_PRESCRIPTIONS");
@@ -111,7 +112,7 @@ export const handleStripeWebhook = async (req: Request, res: Response) => {
             await handlePaymentFailure(event.data.object as Stripe.PaymentIntent, regionalDb, region);
         } else if (event.type === 'charge.refunded') {
             const charge = event.data.object as Stripe.Charge;
-            await handleChargeRefunded(charge, regionalDb, region);
+            await handleChargeRefunded(charge, regionalDb, region, event.created);
         } else if (['refund.updated', 'charge.refund.updated'].includes(event.type as string)) {
             await handleRefundUpdated(event.data.object as Stripe.Refund, regionalDb, region,
                 async intentId => (await stripe.paymentIntents.retrieve(intentId)).metadata ?? undefined);
@@ -637,8 +638,6 @@ async function decrementPharmacyStock(regionalDb: ReturnType<typeof getRegionalC
 // that anonymises the bill also covers a row still pending) and keeps the time the refund was recorded.
 interface PendingRefundAnalytics { ref: string; amountMinor: number; status: string; doctorId: string; occurredAt: string }
 
-/** The analytics sink gives up on an event key after its last attempt; that key can never load (see analytics-sink). */
-const ANALYTICS_KEY_EXHAUSTED = 'ANALYTICS_LOAD_RETRIES_EXHAUSTED';
 
 /**
  * Load a refund analytics row recorded on the bill (refundAnalyticsPending) and clear it. The load is required (waits
@@ -675,7 +674,7 @@ async function flushRefundAnalytics(regionalDb: any, billId: string, pending: Pe
     }
 }
 
-async function handleChargeRefunded(charge: Stripe.Charge, regionalDb: any, region: string) {
+async function handleChargeRefunded(charge: Stripe.Charge, regionalDb: any, region: string, eventCreated?: number) {
     const billId = charge.metadata?.billId;
     const patientId = charge.metadata?.patientId;
 
@@ -712,7 +711,9 @@ async function handleChargeRefunded(charge: Stripe.Charge, regionalDb: any, regi
     const pendingAnalytics = billId && newlyRefundedMinor > 0 ? {
         ref: `refunded-to:${charge.amount_refunded}`, amountMinor: newlyRefundedMinor,
         status: partial ? 'PARTIALLY_REFUNDED' : 'REFUNDED',
-        doctorId: charge.metadata?.doctorId || ledger?.doctorId || 'UNKNOWN', occurredAt: refundNow,
+        // Review 4 nit: Stripe's event time (when the refund happened), not when a retry was first processed.
+        doctorId: charge.metadata?.doctorId || ledger?.doctorId || 'UNKNOWN',
+        occurredAt: typeof eventCreated === 'number' ? new Date(eventCreated * 1000).toISOString() : refundNow,
     } : undefined;
     try {
         const transactItems: any[] = [];
