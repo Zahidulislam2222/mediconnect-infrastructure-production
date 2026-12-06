@@ -970,6 +970,34 @@ test('erased during identity or diploma checks: the late write is refused, nothi
   }
   compareFaces = async () => ({ FaceMatches: [{ Similarity: 99 }] });
 
+  // Review 3 #1/#3: S3 tagging failures never block the selfie delete, and a failed re-read never turns a mismatch into 500.
+  files.length = 0;
+  Object.assign(doctor, { verificationStatus: 'APPROVED' });
+  // (the race hook set at the top of this test stays in place: identity and diploma writes see the erasure)
+  mock.method(services[0].aws, 'getRegionalS3Client', () => ({ send: async command => {
+    files.push([command.constructor.name, command.input.Key]);
+    if (command.constructor.name === 'PutObjectTaggingCommand') throw Object.assign(new Error('AccessDenied'), { name: 'AccessDenied' });
+    return {};
+  } }));
+  const taggingFails = await call(server, 'POST', `/doctors/${DOCTOR}/verify-identity`, DOCTOR, { selfieImage: '/9j/selfie', gender: 'female' });
+  assert.equal(taggingFails.status, 404, JSON.stringify(taggingFails.body));
+  assert.ok(files.some(([name, key]) => name === 'DeleteObjectCommand' && key === selfie), 'the selfie is deleted even though tagging failed');
+
+  Object.assign(doctor, { verificationStatus: 'APPROVED' });
+  compareFaces = async () => ({ FaceMatches: [] });
+  let reads = 0;
+  mock.method(services[0].aws, 'getRegionalClient', () => ({ send: async command => {
+    // The handler's own row read passes; the re-read after the mismatch is throttled.
+    if (command.constructor.name === 'GetCommand' && command.input.TableName === LIVE.DYNAMO_TABLE_DOCTORS && ++reads === 2) {
+      throw Object.assign(new Error('throttled'), { name: 'ProvisionedThroughputExceededException' });
+    }
+    return execute(command);
+  } }));
+  const readFails = await call(server, 'POST', `/doctors/${DOCTOR}/verify-identity`, DOCTOR, { selfieImage: '/9j/selfie', idImage: '/9j/card', gender: 'female' });
+  assert.equal(readFails.status, 200, `a failed re-read keeps the mismatch answer (${JSON.stringify(readFails.body)})`);
+  assert.equal(readFails.body.verified, false);
+  compareFaces = async () => ({ FaceMatches: [{ Similarity: 99 }] });
+
   Object.assign(doctor, { verificationStatus: 'APPROVED' });
   const diploma = await call(server, 'POST', `/doctors/${DOCTOR}/verify-diploma`, DOCTOR, { s3Key: 'doctor/test-doctor/diploma.pdf', bucketName: 'test-bucket', expectedName: 'Mehz' });
   assert.equal(diploma.status, 404, `diploma: the late write is refused (${JSON.stringify(diploma.body)})`);
