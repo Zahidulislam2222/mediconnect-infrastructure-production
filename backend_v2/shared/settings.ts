@@ -279,6 +279,18 @@ export function requiredPositiveInteger(name: string): number {
     return parsed.data;
 }
 
+/**
+ * EHR uploads (T8-50): the largest file a presigned upload may carry and the content types it may declare.
+ * EHR_UPLOAD_MAX_BYTES is a positive integer; EHR_UPLOAD_CONTENT_TYPES is a comma-separated list of MIME types.
+ */
+export function getEhrUploadSettings(): { maxBytes: number; contentTypes: ReadonlySet<string> } {
+    const contentTypes = new Set(requiredEnv('EHR_UPLOAD_CONTENT_TYPES').split(',').map(type => type.trim().toLowerCase()).filter(Boolean));
+    if (contentTypes.size === 0 || [...contentTypes].some(type => !/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(type))) {
+        throw new Error('Invalid content type list configuration: EHR_UPLOAD_CONTENT_TYPES');
+    }
+    return { maxBytes: requiredPositiveInteger('EHR_UPLOAD_MAX_BYTES'), contentTypes };
+}
+
 export function requiredUnitInterval(name: string): number {
     const parsed = z.coerce.number().min(0).max(1).safeParse(requiredEnv(name));
     if (!parsed.success) {

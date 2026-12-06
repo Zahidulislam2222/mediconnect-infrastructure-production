@@ -729,7 +729,8 @@ test('doctor erasure without its restart-window setting fails before any change'
 
 test('doctor-service refuses to start without a valid erasure restart window or its crypto and signing settings (startup check, reviews 6-7)', () => {
   const { assertDoctorStartupSettings } = doctorRequire('./dist/doctor-service/src/startup-settings.js');
-  const names = ['DOCTOR_ERASURE_STALE_MINUTES', 'PHI_DATA_KEY_PARAMETER', 'PRESCRIPTION_SIGNING_KEY_PARAMETER', 'PRESCRIPTION_VERIFY_KEYS_PARAMETER'];
+  const names = ['DOCTOR_ERASURE_STALE_MINUTES', 'PHI_DATA_KEY_PARAMETER', 'PRESCRIPTION_SIGNING_KEY_PARAMETER', 'PRESCRIPTION_VERIFY_KEYS_PARAMETER',
+    'EHR_UPLOAD_MAX_BYTES', 'EHR_UPLOAD_CONTENT_TYPES'];
   const saved = Object.fromEntries(names.map(name => [name, process.env[name]]));
   const restore = () => {
     for (const name of names) {
@@ -745,7 +746,11 @@ test('doctor-service refuses to start without a valid erasure restart window or 
       else process.env.DOCTOR_ERASURE_STALE_MINUTES = bad;
       assert.throws(() => assertDoctorStartupSettings(), /DOCTOR_ERASURE_STALE_MINUTES/, `refused: ${bad}`);
     }
-    // The data key and both prescription signing settings are required too (signing: true).
+    // T8-50: a malformed upload type list is refused too.
+    restore();
+    process.env.EHR_UPLOAD_CONTENT_TYPES = 'application/pdf,not a type';
+    assert.throws(() => assertDoctorStartupSettings(), /EHR_UPLOAD_CONTENT_TYPES/);
+    // The data key, both prescription signing settings and the EHR upload limits are required too.
     for (const name of names.slice(1)) {
       restore();
       delete process.env[name];

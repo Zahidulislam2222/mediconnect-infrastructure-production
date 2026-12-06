@@ -10,7 +10,7 @@ import { getRegionalClient, getRegionalS3Client } from '../../../../shared/aws-c
 import { writeAuditLog } from '../../../../shared/audit';
 import { safeError } from '../../../../shared/logger';
 import { validateUSCore } from '../../../../shared/us-core-profiles';
-import { TABLE_NAMES, setting } from '../../../../shared/settings';
+import { TABLE_NAMES, setting, getEhrUploadSettings } from '../../../../shared/settings';
 import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
 
 const TABLE_EHR = TABLE_NAMES.ehr;
@@ -25,8 +25,11 @@ const getBucketName = (region: string) => {
         : (setting("EHR_BUCKET_US"));
 };
 
+/** A file name kept only as a readable suffix of the object key: safe characters, bounded length. */
+const safeKeyName = (fileName: string) => fileName.replace(/[^A-Za-z0-9._-]/g, '_').slice(-120) || 'file';
+
 export const getUploadUrl = async (req: Request, res: Response) => {
-    const { fileName, fileType, patientId } = req.body;
+    const { fileName, fileType, fileSize, patientId } = req.body;
     const authUser = (req as any).user;
     
     // 🟢 GDPR/INFRA FIX: Use Shared Cached Client
@@ -34,21 +37,35 @@ export const getUploadUrl = async (req: Request, res: Response) => {
     const s3Client = getRegionalS3Client(userRegion);
     const bucketName = getBucketName(userRegion);
 
-    if (!fileName || !patientId) return res.status(400).json({ error: "Missing fields" });
+    if (!fileName || !patientId || typeof fileName !== 'string') return res.status(400).json({ error: "Missing fields" });
+
+    // T8-50: only allowlisted content types; the signed URL binds the type, and the size when the client states it
+    // (the hub sends fileSize from the Phase 7 release on; until then a missing size is accepted for compatibility).
+    const limits = getEhrUploadSettings();
+    const contentType = typeof fileType === 'string' ? fileType.trim().toLowerCase() : '';
+    if (!limits.contentTypes.has(contentType)) {
+        return res.status(415).json({ error: "This file type cannot be uploaded", allowed: [...limits.contentTypes] });
+    }
+    if (fileSize !== undefined && (!Number.isInteger(fileSize) || fileSize <= 0 || fileSize > limits.maxBytes)) {
+        return res.status(413).json({ error: "The file is empty or too large", maxBytes: limits.maxBytes });
+    }
 
     // The patient, or an approved clinician with a care link (T8-45): the group test here never matched (groups are
     // not on req.user), so clinicians were refused and nothing else was checked.
     if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
 
-    const s3Key = `${patientId}/${uuidv4()}-${fileName}`;
+    const s3Key = `${patientId}/${uuidv4()}-${safeKeyName(fileName)}`;
 
     try {
         const command = new PutObjectCommand({
             Bucket: bucketName,
             Key: s3Key,
-            ContentType: fileType
+            ContentType: contentType,
+            ...(fileSize !== undefined ? { ContentLength: fileSize } : {}),
         });
-        const uploadUrl = await getSignedUrl(s3Client, command, { expiresIn: 300 });
+        // Signing content-type (and content-length when given) makes S3 refuse an upload that differs from them.
+        const uploadUrl = await getSignedUrl(s3Client, command, { expiresIn: 300,
+            signableHeaders: new Set(fileSize !== undefined ? ['content-type', 'content-length'] : ['content-type']) });
 
         await writeAuditLog(authUser.sub, patientId, "REQUEST_UPLOAD_URL", `File: ${fileName}`, { region: userRegion, ipAddress: req.ip });
         res.json({ uploadUrl, s3Key });

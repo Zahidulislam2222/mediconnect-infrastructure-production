@@ -1,0 +1,54 @@
+// T8-50: an EHR upload link is issued only for allowlisted content types, and binds the declared type (and the size,
+// when the client states it) into the signature, so S3 refuses a different or larger upload. Presigning is local:
+// fake credentials, no network request.
+import { test, mock } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { readFile } from 'node:fs/promises';
+for (const line of (await readFile(new URL('../.env.example', import.meta.url), 'utf8')).split(/\r?\n/)) {
+  const match = line.match(/^([A-Z][A-Z0-9_]*)=(.*)$/);
+  if (match) process.env[match[1]] = match[2] && match[2] !== 'replace-me' ? match[2] : `test-${match[1].toLowerCase().replaceAll('_', '-')}`;
+}
+process.env.AWS_EC2_METADATA_DISABLED = 'true';
+const require = createRequire(new URL('../doctor-service/package.json', import.meta.url));
+const { S3Client } = require('@aws-sdk/client-s3');
+const aws = require('./dist/shared/aws-config.js');
+const access = require('./dist/shared/patient-access-http.js');
+const audit = require('./dist/shared/audit.js');
+const { getUploadUrl } = require('./dist/doctor-service/src/modules/clinical/ehr.controller.js');
+
+function invoke(body) {
+  mock.method(aws, 'getRegionalS3Client', () => new S3Client({ region: 'us-east-1', credentials: { accessKeyId: 'test-access-key', secretAccessKey: 'test-secret' } }));
+  mock.method(access, 'requirePatientClinicalAccess', async () => true);
+  mock.method(audit, 'writeAuditLog', async () => undefined);
+  return new Promise((resolve, reject) => {
+    const res = { statusCode: 200, status(code) { this.statusCode = code; return this; }, json(payload) { resolve({ status: this.statusCode, body: payload }); } };
+    getUploadUrl({ body, user: { sub: 'test-patient', region: 'us-east-1' }, headers: {}, ip: '127.0.0.1', get: () => undefined }, res).catch(reject);
+  }).finally(() => mock.restoreAll());
+}
+const signed = url => new URL(url).searchParams.get('X-Amz-SignedHeaders').split(';');
+
+test('an allowlisted type with its size gets a link that signs both', async () => {
+  const { status, body } = await invoke({ patientId: 'test-patient', fileName: 'lab result (1).pdf', fileType: 'application/pdf', fileSize: 1024 });
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.deepEqual(signed(body.uploadUrl).sort(), ['content-length', 'content-type', 'host']);
+  assert.match(body.s3Key, /^test-patient\/[0-9a-f-]{36}-lab_result__1_\.pdf$/, 'the file name is reduced to safe characters');
+});
+
+test('without a size (current hub) the type is still signed', async () => {
+  const { status, body } = await invoke({ patientId: 'test-patient', fileName: 'scan.png', fileType: 'image/png' });
+  assert.equal(status, 200);
+  assert.deepEqual(signed(body.uploadUrl).sort(), ['content-type', 'host']);
+});
+
+test('other types, empty, oversized or non-integer sizes are refused before any link is made', async () => {
+  for (const [body, code] of [
+    [{ fileType: 'text/html' }, 415], [{ fileType: 'application/x-msdownload' }, 415], [{ fileType: undefined }, 415],
+    [{ fileType: 'application/pdf', fileSize: 0 }, 413], [{ fileType: 'application/pdf', fileSize: 20971521 }, 413],
+    [{ fileType: 'application/pdf', fileSize: 1.5 }, 413], [{ fileType: 'application/pdf', fileSize: '100' }, 413],
+  ]) {
+    const result = await invoke({ patientId: 'test-patient', fileName: 'x.pdf', ...body });
+    assert.equal(result.status, code, JSON.stringify(body));
+    assert.equal(result.body.uploadUrl, undefined);
+  }
+});
