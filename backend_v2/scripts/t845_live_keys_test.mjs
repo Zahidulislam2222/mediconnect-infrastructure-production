@@ -884,7 +884,7 @@ test('erased doctor: no write lands on the erased row; a missing doctor gets no 
   assert.deepEqual(doctor, marked, 'the marked row is unchanged by every refused write');
   Object.assign(doctor, { verificationStatus: 'DELETED' });
   delete doctor.erasureStartedAt;
-  const state = jwt.sign({ doctorId: DOCTOR }, process.env.GOOGLE_CLIENT_SECRET);
+  const state = jwt.sign({ doctorId: DOCTOR, region: 'US' }, process.env.GOOGLE_CLIENT_SECRET);
   const listener = server.listen(0, '127.0.0.1'); await once(listener, 'listening');
   let callback;
   try {
@@ -1020,7 +1020,7 @@ test('a doctor who is not erased: every guarded write still succeeds and lands (
   assert.equal(doctor.verificationStatus, 'APPROVED');
   assert.equal(doctor.resource.active, true);
 
-  const state = jwt.sign({ doctorId: DOCTOR }, process.env.GOOGLE_CLIENT_SECRET);
+  const state = jwt.sign({ doctorId: DOCTOR, region: 'US' }, process.env.GOOGLE_CLIENT_SECRET);
   const listener = server.listen(0, '127.0.0.1'); await once(listener, 'listening');
   let callback;
   try {
@@ -1041,4 +1041,44 @@ test('a doctor who is not erased: every guarded write still succeeds and lands (
   for (const action of ['UPDATE_SCHEDULE', 'IDENTITY_VERIFIED', 'VERIFY_DIPLOMA', 'GOOGLE_CALENDAR_CONNECTED', 'GOOGLE_CALENDAR_DISCONNECTED', 'REQUEST_CLOSURE']) {
     assert.ok(audits.includes(action), `${action} audited`);
   }
+});
+
+test('schedule writes keep the hub shape; calendar status is the owner\'s; the Google callback takes its region from the signed state (T8-61, T8-63, T8-64)', async () => {
+  const doctor = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(row => row.doctorId === DOCTOR);
+  Object.assign(doctor, { verificationStatus: 'APPROVED', schedule: { Monday: '09:00-17:00' }, googleRefreshToken: 'phi:aes1:test:TOKEN' });
+  const before = structuredClone(doctor.schedule);
+  const server = app([['put', '/doctors/:id/schedule', doctorController.updateSchedule],
+    ['get', '/doctors/:id/calendar/status', doctorController.getCalendarStatus],
+    ['get', '/doctors/auth/google/callback', doctorController.googleCallback]]);
+  for (const schedule of [['09:00-17:00'], { Funday: '09:00-10:00' }, { Monday: '17:00-09:00' }, { Monday: '9-5' },
+    { Monday: { startTime: '09:00', endTime: '10:00' } }, { Monday: '09:00-10:00', monday: 'OFF' }, { Monday: '<b>x</b>' }, 'OFF']) {
+    const answer = await call(server, 'PUT', `/doctors/${DOCTOR}/schedule`, DOCTOR, { schedule });
+    assert.equal(answer.status, 400, `rejected: ${JSON.stringify(schedule)}`);
+  }
+  assert.equal((await call(server, 'PUT', `/doctors/${DOCTOR}/schedule`, DOCTOR, { schedule: { Monday: 'OFF' }, timezone: 'Not/AZone' })).status, 400);
+  assert.deepEqual(doctor.schedule, before, 'nothing stored by a rejected write');
+  const hubShape = { Monday: '09:00-17:00', Tuesday: 'OFF', Wednesday: '08:30-12:00', Thursday: 'OFF', Friday: '10:00-11:00', Saturday: 'OFF', Sunday: 'OFF' };
+  const saved = await call(server, 'PUT', `/doctors/${DOCTOR}/schedule`, DOCTOR, { schedule: hubShape, timezone: 'Europe/Berlin' });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.deepEqual(doctor.schedule, hubShape); assert.equal(doctor.timezone, 'Europe/Berlin');
+
+  assert.equal((await call(server, 'GET', `/doctors/${DOCTOR}/calendar/status`, STRANGER)).status, 403, 'another doctor cannot see it');
+  const own = await call(server, 'GET', `/doctors/${DOCTOR}/calendar/status`, DOCTOR);
+  assert.equal(own.status, 200); assert.equal(own.body.connected, true);
+
+  const google = doctorRequire('googleapis').google;
+  mock.method(google.auth.OAuth2.prototype, 'getToken', async () => ({ tokens: { refresh_token: 'test-refresh-token' } }));
+  mock.method(services[0].crypto, 'encryptToken', async () => 'phi:aes1:test:NEWTOKEN');
+  const jwt = doctorRequire('jsonwebtoken');
+  const listener = server.listen(0, '127.0.0.1'); await once(listener, 'listening');
+  try {
+    const callback = state => fetch(`http://127.0.0.1:${listener.address().port}/doctors/auth/google/callback?code=test-code&state=${encodeURIComponent(state)}`, { redirect: 'manual' });
+    assert.equal((await callback(jwt.sign({ doctorId: DOCTOR }, process.env.GOOGLE_CLIENT_SECRET))).status, 403, 'a state without its region is refused');
+    assert.equal((await callback(jwt.sign({ doctorId: DOCTOR, region: 'MARS' }, process.env.GOOGLE_CLIENT_SECRET))).status, 403, 'an unknown region is refused');
+    const regions = [];
+    mock.method(services[0].aws, 'getRegionalClient', region => { regions.push(region); return { send: async command => execute(command) }; });
+    const ok = await callback(jwt.sign({ doctorId: DOCTOR, region: 'EU' }, process.env.GOOGLE_CLIENT_SECRET));
+    assert.equal(ok.status, 302);
+    assert.deepEqual([...new Set(regions)], ['EU'], 'the write went to the region named in the signed state');
+  } finally { listener.close(); }
 });

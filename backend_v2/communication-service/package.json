@@ -7,7 +7,7 @@
         "start": "node dist/communication-service/src/index.js",
         "dev": "nodemon src/index.ts",
         "build": "tsc",
-        "test": "npm run build && node ../scripts/service_health_test.mjs communication-service && node --test ../scripts/clinical_unavailable_test.mjs",
+        "test": "npm run build && node ../scripts/service_health_test.mjs communication-service && node --test ../scripts/clinical_unavailable_test.mjs && node ../scripts/comm_ai_patient_access_test.mjs",
         "typecheck": "tsc --noEmit"
     },
     "dependencies": {

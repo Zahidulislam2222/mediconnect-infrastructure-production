@@ -19,8 +19,30 @@ const catchAsync = (fn: any) => (req: Request, res: Response, next: NextFunction
 const DB_TABLES = {
     get HISTORY() { return TABLE_NAMES.chatHistory; },
     get CONNECTIONS() { return TABLE_NAMES.chatConnections; },
-    GRAPH: "mediconnect-graph-data"
+    get GRAPH() { return setting('TABLE_GRAPH'); },
 };
+
+const isCiphertext = (value: unknown) => typeof value === 'string' && value.startsWith('phi:');
+
+/**
+ * T8-54: a history item carries the message twice - text and the FHIR Communication copy
+ * (resource.payload[0].contentString) - both encrypted at rest. Both are answered with the decrypted text; if an
+ * encrypted message cannot be decrypted, neither copy is returned (never ciphertext), and the item says so.
+ */
+async function readableHistoryItem(item: any, region: string) {
+    if (!item.text) return item;
+    const withText = (text: string | null) => item.resource
+        ? { ...item.resource, payload: text === null ? [] : [{ contentString: text }] } : item.resource;
+    try {
+        const decrypted = await decryptPHI({ text: item.text }, region);
+        if (isCiphertext(decrypted.text)) throw new Error('still encrypted');
+        return { ...item, text: decrypted.text, resource: withText(decrypted.text) };
+    } catch {
+        if (!isCiphertext(item.text)) return { ...item, resource: withText(item.text) }; // legacy plaintext row
+        safeError("[CHAT] A history message could not be decrypted; withheld", { region });
+        return { ...item, text: null, textUnavailable: true, resource: withText(null) };
+    }
+}
 
 const generateConversationId = (userA: string, userB: string): string => {
     const sorted = [userA, userB].sort();
@@ -41,7 +63,8 @@ export const getChatHistory = catchAsync(async (req: Request, res: Response) => 
         if (!requesterId || !recipientId) return res.status(400).json({ error: "Missing recipientId or authentication." });
 
         const conversationId = generateConversationId(requesterId, String(recipientId));
-        const isDoctor = (req as any).user?.role === 'doctor';
+        // T8-54 fix: the auth middleware sets isDoctor (there is no role field), so doctors used the patient edge and got 403.
+        const isDoctor = (req as any).user?.isDoctor === true;
         
         const pk = isDoctor ? `DOCTOR#${requesterId}` : `PATIENT#${requesterId}`;
         const sk = isDoctor ? `PATIENT#${recipientId}` : `DOCTOR#${recipientId}`;
@@ -68,18 +91,7 @@ export const getChatHistory = catchAsync(async (req: Request, res: Response) => 
 
         // Decrypt PHI-encrypted message text (migration-safe: plaintext passes through)
         const items = (history.Items || []).reverse();
-        const decryptedItems = await Promise.all(items.map(async (item: any) => {
-            if (item.text) {
-                try {
-                    const decrypted = await decryptPHI({ text: item.text }, region);
-                    return { ...item, text: decrypted.text };
-                } catch {
-                    // Migration safety: return plaintext if decryption fails
-                    return item;
-                }
-            }
-            return item;
-        }));
+        const decryptedItems = await Promise.all(items.map((item: any) => readableHistoryItem(item, region)));
 
         res.json(decryptedItems);
 

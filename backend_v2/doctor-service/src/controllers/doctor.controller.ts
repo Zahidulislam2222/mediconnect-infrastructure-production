@@ -1,4 +1,4 @@
-import { requestJurisdiction } from '../../../shared/region-context';
+import { requestJurisdiction, resolveAuthRegion } from '../../../shared/region-context';
 // C:\Dev\mediconnect-project\mediconnect-infrastructure-develop\backend_v2\doctor-service\src\controllers\doctor.controller.ts
 
 import { NextFunction, Request, Response } from 'express';
@@ -349,6 +349,32 @@ function practitionerRoleOf(doctor: { doctorId: string; specialization?: string;
 }
 
 const SCHEDULE_TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+/**
+ * T8-61: the schedule is shown to every signed-in user (publicDoctorCard), so only the shape the hub saves is stored:
+ * a plain object of English day names (any case, each at most once) to "HH:MM-HH:MM" (start before end) or "OFF",
+ * and an optional IANA time zone. Returns why it is invalid, or undefined.
+ */
+function invalidScheduleReason(schedule: unknown, timezone: unknown): string | undefined {
+    if (!schedule || typeof schedule !== 'object' || Array.isArray(schedule)) return 'schedule must be an object of days';
+    const seen = new Set<string>();
+    for (const [day, value] of Object.entries(schedule as Record<string, unknown>)) {
+        const key = day.toLowerCase();
+        if (!Object.prototype.hasOwnProperty.call(FHIR_DAY_CODES, key)) return `unknown day: ${day.slice(0, 20)}`;
+        if (seen.has(key)) return `day given twice: ${day}`;
+        seen.add(key);
+        if (value === 'OFF') continue;
+        const parts = typeof value === 'string' ? value.split('-') : [];
+        if (parts.length !== 2 || !SCHEDULE_TIME.test(parts[0]) || !SCHEDULE_TIME.test(parts[1]) || parts[0] >= parts[1]) {
+            return `${day}: use HH:MM-HH:MM with the start before the end, or OFF`;
+        }
+    }
+    if (timezone !== undefined) {
+        if (typeof timezone !== 'string' || timezone.length > 64) return 'timezone must be an IANA name';
+        try { new Intl.DateTimeFormat('en-US', { timeZone: timezone }); } catch { return 'timezone must be an IANA name'; }
+    }
+    return undefined;
+}
 /** FHIR R4 days-of-week codes (protocol constant) for the day names the hub stores as schedule keys. */
 const FHIR_DAY_CODES: Record<string, string> = {
     monday: 'mon', tuesday: 'tue', wednesday: 'wed', thursday: 'thu', friday: 'fri', saturday: 'sat', sunday: 'sun',
@@ -628,7 +654,8 @@ export const updateSchedule = catchAsync(async (req: Request, res: Response) => 
     const authUser = (req as any).user;
 
     if (!authUser || authUser.sub !== id) return res.status(403).json({ error: "Unauthorized" });
-    if (!schedule || typeof schedule !== 'object') return res.status(400).json({ error: 'Invalid schedule format.' });
+    const scheduleError = invalidScheduleReason(schedule, timezone);
+    if (scheduleError) return res.status(400).json({ error: 'Invalid schedule format.', detail: scheduleError });
 
     try {
         await docClient.send(new UpdateCommand({
@@ -758,8 +785,11 @@ export const verifyDiploma = catchAsync(async (req: Request, res: Response) => {
 export const getCalendarStatus = catchAsync(async (req: Request, res: Response) => {
     const docClient = getRegionalClient(extractRegion(req) as string);
     const { id } = req.params;
-    const result = await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: id }, ProjectionExpression: "googleRefreshToken" })); // ✅ FIXED
-    if (!result.Item) return res.status(404).json({ error: 'Doctor not found' });
+    // T8-63: whether a doctor connected Google Calendar is their own business.
+    const authUser = (req as any).user;
+    if (!authUser || authUser.sub !== id) return res.status(403).json({ error: "You can only see your own calendar status." });
+    const result = await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: id }, ProjectionExpression: "googleRefreshToken, verificationStatus, erasureStartedAt" }));
+    if (!result.Item || isErasedRow(result.Item)) return res.status(404).json({ error: 'Doctor not found' });
     res.json({ connected: !!result.Item.googleRefreshToken });
 });
 
@@ -776,7 +806,8 @@ export const connectGoogleCalendar = catchAsync(async (req: Request, res: Respon
     const redirectUri = `${doctorBase.replace(/\/$/, '')}/doctors/auth/google/callback`;
 
     const secret = requiredEnv('GOOGLE_CLIENT_SECRET');
-    const secureState = jwt.sign({ doctorId: id }, secret, { expiresIn: '15m' });
+    // T8-64: Google's redirect carries no sign-in, so the signed state also carries the doctor's region.
+    const secureState = jwt.sign({ doctorId: id, region: extractRegion(req) }, secret, { expiresIn: '15m' });
 
     const oauth2Client = new google.auth.OAuth2(
         process.env.GOOGLE_CLIENT_ID,
@@ -797,7 +828,6 @@ export const connectGoogleCalendar = catchAsync(async (req: Request, res: Respon
 const settingsRedirectBase = () => (process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : ['http://localhost:8080'])[0].trim();
 
 export const googleCallback = catchAsync(async (req: Request, res: Response) => {
-    const docClient = getRegionalClient(extractRegion(req) as string);
     const { code, state } = req.query;
 
     if (!code || !state) return res.status(400).json({ error: "Invalid callback data" });
@@ -807,11 +837,15 @@ export const googleCallback = catchAsync(async (req: Request, res: Response) => 
     const redirectUri = `${doctorBase.replace(/\/$/, '')}/doctors/auth/google/callback`;
 
     let targetDoctorId: string;
+    let region: string;
     try {
         const secret = requiredEnv('GOOGLE_CLIENT_SECRET');
         const decoded = jwt.verify(state as string, secret) as any;
         targetDoctorId = decoded.doctorId;
+        // T8-64: the region comes from the signed state (there is no signed-in user on Google's redirect).
+        region = resolveAuthRegion(decoded.region);
     } catch (err) { return res.status(403).json({ error: "Security Violation: Invalid state." }); }
+    const docClient = getRegionalClient(region);
 
     const oauth2Client = new google.auth.OAuth2(
         process.env.GOOGLE_CLIENT_ID,
@@ -827,7 +861,6 @@ export const googleCallback = catchAsync(async (req: Request, res: Response) => 
         // RISK: Anyone with DB access could hijack doctors' Google Calendars.
         // FIX: Encrypt before writing. Stored as "aes1:<keyId>:<base64>" (legacy values: "kms:<base64>").
         // ─────────────────────────────────────────────────────────────────────
-        const region = extractRegion(req) as string;
         const encryptedToken = await encryptToken(tokens.refresh_token, region);
         try {
             await docClient.send(new UpdateCommand({
@@ -842,7 +875,7 @@ export const googleCallback = catchAsync(async (req: Request, res: Response) => 
             return res.redirect(`${settingsRedirectBase()}/settings?calendar=unavailable`);
         }
 
-        await writeAuditLog(targetDoctorId, targetDoctorId, "GOOGLE_CALENDAR_CONNECTED", "Google Calendar OAuth2 token stored", { region: extractRegion(req), ipAddress: req.ip });
+        await writeAuditLog(targetDoctorId, targetDoctorId, "GOOGLE_CALENDAR_CONNECTED", "Google Calendar OAuth2 token stored", { region, ipAddress: req.ip });
     }
     res.redirect(`${settingsRedirectBase()}/settings?calendar=connected`);
 });
