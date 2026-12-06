@@ -54,7 +54,8 @@ export const getUploadUrl = async (req: Request, res: Response) => {
     // not on req.user), so clinicians were refused and nothing else was checked.
     if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
 
-    const s3Key = `${patientId}/${uuidv4()}-${safeKeyName(fileName)}`;
+    const objectId = uuidv4();
+    const s3Key = `${patientId}/${objectId}-${safeKeyName(fileName)}`;
 
     try {
         const command = new PutObjectCommand({
@@ -67,8 +68,9 @@ export const getUploadUrl = async (req: Request, res: Response) => {
         const uploadUrl = await getSignedUrl(s3Client, command, { expiresIn: 300,
             signableHeaders: new Set(fileSize !== undefined ? ['content-type', 'content-length'] : ['content-type']) });
 
-        // Phase 4 review #11: the raw file name can carry PHI; the audit keeps the reduced name used in the key.
-        await writeAuditLog(authUser.sub, patientId, "REQUEST_UPLOAD_URL", `File: ${safeKeyName(fileName)}`, { region: userRegion, ipAddress: req.ip });
+        // Phase 4 review #11 and review 2 #7: a file name can carry PHI (e.g. a diagnosis), so the audit names the
+        // object by its random id and the file type only.
+        await writeAuditLog(authUser.sub, patientId, "REQUEST_UPLOAD_URL", `Object: ${objectId} (${contentType})`, { region: userRegion, ipAddress: req.ip });
         res.json({ uploadUrl, s3Key });
     } catch (error: any) {
         safeError("EHR signed URL failed", error);

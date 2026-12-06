@@ -135,3 +135,50 @@ test('Patient profile read: own record before verification, other records still 
     assert.equal((await read('test-verified')).status, 200, 'approved doctor with a relationship');
   } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
 });
+
+// Phase 4 review 2 #1 and #4: a patient's profile photo must be an object directly in their own folder (the old
+// "contains my id" test let another user's key through, which the profile read then signed for download), and
+// admin ids recorded on the row never come back.
+test('patient profile photo: own folder only; admin ids are not returned', async () => {
+  const { updateProfile } = require('./dist/patient-service/src/controllers/patient.controller.js');
+  const writes = [], audits = [];
+  mock.method(aws, 'getRegionalClient', () => ({ send: async command => {
+    writes.push(command.input);
+    return { Attributes: { patientId: 'test-patient', avatar: command.input.ExpressionAttributeValues?.[':avatar'],
+      suspendedBy: 'admin-1', reactivatedBy: 'admin-2' } };
+  } }));
+  mock.method(audit, 'writeAuditLog', async (...args) => { audits.push(args[2]); });
+  const app = express(); app.use(express.json());
+  app.use((req, _res, next) => { req.user = { id: 'test-patient', region: 'US' }; next(); });
+  app.put('/patients/:id', updateProfile);
+  app.use((_err, _req, res, _next) => res.status(500).json({ error: 'Internal Server Error' }));
+  const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const put = async body => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/patients/test-patient`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() };
+  };
+  try {
+    for (const avatar of ['patient/test-other/id_card.jpg?x=test-patient', 'doctor/test-doctor/id_card.jpg#test-patient',
+      'https://bucket.example/patient/test-other/selfie_verified.jpg?sig=test-patient', 'patient/test-patient/sub/x.jpg']) {
+      writes.length = 0;
+      const refused = await put({ avatar });
+      assert.equal(refused.status, 403, `${avatar}: ${JSON.stringify(refused.body)}`);
+      assert.equal(writes.length, 0, `${avatar}: nothing written`);
+    }
+    assert.ok(audits.every(action => action === 'SPOOF_ATTEMPT'));
+    for (const [avatar, stored] of [['patient/test-patient/profile_picture.png', 'patient/test-patient/profile_picture.png'],
+      ['https://bucket.example/patient/test-patient/profile_picture.jpg?X-Amz-Signature=1', 'patient/test-patient/profile_picture.jpg']]) {
+      writes.length = 0;
+      const saved = await put({ avatar });
+      assert.equal(saved.status, 200, JSON.stringify(saved.body));
+      assert.equal(writes.at(-1).ExpressionAttributeValues[':avatar'], stored);
+      assert.equal('suspendedBy' in saved.body.profile || 'reactivatedBy' in saved.body.profile, false, 'admin ids stay internal');
+    }
+    writes.length = 0;
+    const external = await put({ avatar: 'test-patient-initials', preferences: { theme: 'dark' } });
+    assert.equal(external.status, 200, JSON.stringify(external.body));
+    assert.equal(Object.values(writes.at(-1).ExpressionAttributeValues ?? {}).includes('test-patient-initials'), false,
+      'a value that is no stored object is not saved as the photo');
+  } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
+});

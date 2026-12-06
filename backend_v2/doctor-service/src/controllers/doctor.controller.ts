@@ -20,6 +20,7 @@ import { SendEmailCommand } from "@aws-sdk/client-ses";
 import { AdminDeleteUserCommand } from "@aws-sdk/client-cognito-identity-provider";
 import { createHash, randomUUID } from 'crypto';
 import { safeLog, safeError } from '../../../shared/logger';
+import { ownAvatarKey } from '../../../shared/avatar-key';
 import { publishEvent, EventType } from '../../../shared/event-bus';
 import { TABLE_NAMES, requiredEnv, requiredPositiveInteger, setting } from '../../../shared/settings';
 
@@ -242,9 +243,9 @@ const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : 
         // is logged, never thrown in place of the comparison error.
         if (idImage) {
             try {
-                const latest = await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: userId }, ConsistentRead: true }))
-                    .catch(() => undefined);
-                if (!latest || isErasedRow(latest.Item)) await applyErasureFileRules(regionalS3, bucketName, { idCardKey });
+                // Review 2 #5: a failed re-read is logged below; it never tags a live doctor's current ID card.
+                const latest = await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: userId }, ConsistentRead: true }));
+                if (isErasedRow(latest.Item)) await applyErasureFileRules(regionalS3, bucketName, { idCardKey });
             } catch (cleanupError: any) {
                 safeError("Erasure re-check after a failed face comparison failed", cleanupError);
             }
@@ -318,6 +319,8 @@ async function publicDoctorCard(doc: any, name: string, _region: string) {
 const ERASED_STATUS = 'DELETED';
 // Shared with admin-service (utils/doctor_status.py, routers/closures.py): closure requested, account paused meanwhile.
 const PENDING_CLOSURE_STATUS = 'PENDING_CLOSURE';
+/** closureStatus set by admin-service approve_closure (protocol constant shared with routers/closures.py). */
+const CLOSURE_APPROVED_STATUS = 'APPROVED_FOR_DELETION';
 const SUSPENDED_STATUS = 'SUSPENDED';
 /**
  * Condition for every doctor write except the erasure itself (T8-62): the row exists (no upsert of a phantom row) and
@@ -340,6 +343,12 @@ async function refusedStatusWrite(docClient: any, id: string): Promise<'erased' 
     if (isErasedRow(row)) return 'erased';
     return row?.verificationStatus === SUSPENDED_STATUS ? 'suspended' : 'changed';
 }
+/** The only diploma key the hub writes: `doctor/<id>/diploma.<extension>` (Auth.tsx). */
+export function isOwnDiplomaKey(doctorId: string, key: string): boolean {
+    const prefix = `doctor/${doctorId}/diploma.`;
+    return !!doctorId && key.startsWith(prefix) && /^[A-Za-z0-9]{1,8}$/.test(key.slice(prefix.length));
+}
+
 const SUSPENDED_ANSWER = { error: 'Your account is suspended; an administrator must review it first.' };
 /** S3's answer for an object that does not exist (tagging a key never uploaded). */
 const isMissingObject = (error: any) => error?.name === 'NoSuchKey' || error?.Code === 'NoSuchKey' || error?.$metadata?.httpStatusCode === 404;
@@ -384,7 +393,9 @@ const applyErasureFileRules = async (s3: any, bucket: string, uploaded: { selfie
 /** Stored for the service itself, never returned, not even to the doctor (T8-53). */
 // Phase 4 review #14: suspension/closure bookkeeping, the admin's id and the ID-check selfie key stay internal too.
 const INTERNAL_DOCTOR_FIELDS = ['googleRefreshToken', 'erasureStartedAt', 'erasureIncompleteSteps', 'identitySelfieKey',
-    'statusBeforeSuspension', 'statusBeforeClosure', 'suspendedBy'] as const;
+    'statusBeforeSuspension', 'statusBeforeClosure', 'suspendedBy',
+    // Review 2 #4: every admin id the admin service records on the row.
+    'reactivatedBy', 'closureApprovedBy', 'closureRejectedBy'] as const;
 
 function withoutInternalFields<T extends Record<string, any> | undefined>(row: T): T {
     if (!row) return row;
@@ -518,12 +529,17 @@ export const updateDoctor = catchAsync(async (req: Request, res: Response) => {
     if (!authUser || authUser.sub !== id) return res.status(403).json({ error: "HIPAA Violation: Unauthorized." });
 
     if (updates.avatar && typeof updates.avatar === 'string') {
-        if (!updates.avatar.includes(id)) {
+        // Phase 4 review 2 #1: the key must lie directly in the caller's own folder; "contains the caller's id" let
+        // `doctor/<other>/id_card.jpg?x=<own id>` through, and the profile read then signed the other doctor's ID card.
+        const decision = ownAvatarKey('doctor', id, updates.avatar);
+        if (decision.kind === 'refused') {
             await writeAuditLog(authUser.sub, id, "SPOOF_ATTEMPT", "Attempted to link external S3 asset", { region: extractRegion(req), ipAddress: req.ip });
             return res.status(403).json({ error: "Security Violation: Cannot link to another user's avatar." });
         }
-        const match = updates.avatar.match(/(patient|doctor)\/[a-zA-Z0-9-]+\/[^?]+/);
-        if (match) updates.avatar = match[0];
+        if (decision.kind === 'not-a-key') delete updates.avatar;
+        else updates.avatar = decision.key;
+    }
+    if (typeof updates.avatar === 'string') {
         // Phase 4 review #1: a profile photo can never name a legal record (ID card, diploma), which account deletion
         // must retain; naming one is refused instead of stored.
         if (isLegalRecordKey(id, updates.avatar)) {
@@ -775,6 +791,15 @@ export const verifyDiploma = catchAsync(async (req: Request, res: Response) => {
          return res.status(401).json({ error: "Security Alert: Doctor account no longer exists." });
     }
     if (!s3Key || !bucketName) return res.status(400).json({ error: "Missing file data" });
+    // Review 2 #3 (and found with it): the document must be the caller's own diploma in this region's doctor bucket;
+    // any other bucket or key would have the service read (and store the text of) an object the caller does not own.
+    const baseBucket = setting("BUCKET_NAME");
+    const ownBucket = (region.toUpperCase() === 'EU' && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : baseBucket;
+    if (bucketName !== ownBucket || typeof s3Key !== 'string' || !isOwnDiplomaKey(id, s3Key) || typeof expectedName !== 'string' || !expectedName.trim()) {
+        return res.status(400).json({ error: "Invalid diploma upload" });
+    }
+    // A suspended doctor is refused before the paid document analysis runs (the write below stays fenced as well).
+    if (userCheck.Item?.verificationStatus === SUSPENDED_STATUS) return res.status(409).json(SUSPENDED_ANSWER);
 
     const command = new AnalyzeDocumentCommand({
         Document: { S3Object: { Bucket: bucketName, Name: s3Key } },
@@ -1000,8 +1025,15 @@ export const requestDoctorClosure = catchAsync(async (req: Request, res: Respons
 
     // Phase 4 review #2: a repeated request (double submit, retry) changes nothing; otherwise it would record the
     // SUSPENDED status the first request set as the status to restore.
+    // An erased row keeps closureStatus APPROVED_FOR_DELETION: it is answered as missing before the no-ops below.
+    if (isErasedRow(userCheck.Item)) return res.status(404).json({ error: "Doctor not found" });
     if (userCheck.Item.closureStatus === PENDING_CLOSURE_STATUS) {
         return res.status(200).json({ message: "Closure already requested", status: PENDING_CLOSURE_STATUS });
+    }
+    // Review 2 #2: the same after the admin approved; a new request would undo the approval and record SUSPENDED as the
+    // status to restore, so a later rejection skipped officer review.
+    if (userCheck.Item.closureStatus === CLOSURE_APPROVED_STATUS) {
+        return res.status(200).json({ message: "Closure already approved", status: CLOSURE_APPROVED_STATUS });
     }
     // T8-66: keep the status held at the request (statusBeforeClosure) so that an admin who rejects the closure
     // restores it instead of approving the doctor. The write is fenced on the status read: a concurrent change is a 409.
@@ -1012,8 +1044,8 @@ export const requestDoctorClosure = catchAsync(async (req: Request, res: Respons
         UpdateExpression: prior === undefined ? "SET closureStatus = :p, verificationStatus = :s"
             : "SET closureStatus = :p, verificationStatus = :s, statusBeforeClosure = :prior",
         ConditionExpression: `${NOT_ERASED_CONDITION} AND ${prior === undefined ? 'attribute_not_exists(verificationStatus)' : 'verificationStatus = :prior'}`
-            + ' AND (attribute_not_exists(closureStatus) OR closureStatus <> :p)',
-        ExpressionAttributeValues: { ":p": PENDING_CLOSURE_STATUS, ":s": SUSPENDED_STATUS, ":erasedStatus": ERASED_STATUS,
+            + ' AND (attribute_not_exists(closureStatus) OR (closureStatus <> :p AND closureStatus <> :approved))',
+        ExpressionAttributeValues: { ":p": PENDING_CLOSURE_STATUS, ":approved": CLOSURE_APPROVED_STATUS, ":s": SUSPENDED_STATUS, ":erasedStatus": ERASED_STATUS,
             ...(prior === undefined ? {} : { ":prior": prior }) }
     })).catch(async (error: any) => {
         if (!isErasedOrMissing(error)) throw error;
@@ -1061,7 +1093,7 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
     }
 
     // Authorization check: admin must have approved the closure first
-    if (userCheck.Item.closureStatus !== "APPROVED_FOR_DELETION") {
+    if (userCheck.Item.closureStatus !== CLOSURE_APPROVED_STATUS) {
         await writeAuditLog(authUser.id, id, "ILLEGAL_DELETE_ATTEMPT", "Doctor tried to delete without admin approval", { region, ipAddress: req.ip });
         return res.status(403).json({
             error: "Security Violation: Your closure request must be approved by an administrator before deletion can proceed."
@@ -1667,6 +1699,9 @@ export const approveDoctorByOfficer = catchAsync(async (req: Request, res: Respo
     const { id } = req.params;
     const authUser = (req as any).user;
 
+    // Review 2 #6: not mounted today; only an administrator may ever approve, so mounting it later cannot let any
+    // signed-in user approve doctors.
+    if (!authUser?.isAdmin) return res.status(403).json({ error: "Only an administrator can approve credentials." });
     if (authUser.sub === id) {
         return res.status(403).json({ error: "Conflict of Interest: Doctors cannot approve their own credentials." });
     }

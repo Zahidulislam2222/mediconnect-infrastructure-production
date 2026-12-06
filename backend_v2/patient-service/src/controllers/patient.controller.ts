@@ -21,6 +21,7 @@ import { GoogleAuth } from "google-auth-library";
 
 // Shared Utilities
 import { safeLog, safeError } from '../../../shared/logger';
+import { ownAvatarKey } from '../../../shared/avatar-key';
 import { writeAuditLog } from '../../../shared/audit';
 import { encryptPHI, decryptPHI, decryptToken } from '../../../shared/kms-crypto';
 import axios from 'axios';
@@ -255,6 +256,15 @@ export const createPatient = catchAsync(async (req: Request, res: Response) => {
 /**
  * 2. GET PROFILE (Strict Ownership Check)
  */
+/** Admin ids the admin service records on a patient row (suspend/reactivate); never returned (Phase 4 review 2 #4). */
+const ADMIN_ID_FIELDS = ['suspendedBy', 'reactivatedBy'] as const;
+function withoutAdminIds<T extends Record<string, any> | undefined>(row: T): T {
+    if (!row) return row;
+    const copy: Record<string, any> = { ...row };
+    for (const field of ADMIN_ID_FIELDS) delete copy[field];
+    return copy as T;
+}
+
 export const getProfile = catchAsync(async (req: Request, res: Response) => {
     const region = extractRegion(req);
     const dynamicDb = getRegionalClient(region);
@@ -298,7 +308,7 @@ export const getProfile = catchAsync(async (req: Request, res: Response) => {
         ipAddress: req.ip
     });
 
-    res.json(response.Item);
+    res.json(withoutAdminIds(response.Item));
 });
 
 /**
@@ -319,12 +329,15 @@ export const updateProfile = catchAsync(async (req: Request, res: Response) => {
 
     // 🟢 SECURITY FIX: Prevent S3 Avatar Spoofing
     if (body.avatar && typeof body.avatar === 'string') {
-        if (!body.avatar.includes(requesterId)) {
+        // Phase 4 review 2 #1: only an object directly in the caller's own folder ("contains the caller's id" let
+        // another user's key through, which the profile read then signed for download).
+        const decision = ownAvatarKey('patient', requesterId, body.avatar);
+        if (decision.kind === 'refused') {
             await writeAuditLog(requesterId, requestedId, "SPOOF_ATTEMPT", "Attempted to link external S3 asset", { region, ipAddress: req.ip });
             return res.status(403).json({ error: "Security Violation: Cannot link to another user's avatar." });
         }
-        const match = body.avatar.match(/(patient|doctor)\/[a-zA-Z0-9-]+\/[^?]+/);
-        if (match) body.avatar = match[0];
+        if (decision.kind === 'not-a-key') delete body.avatar;
+        else body.avatar = decision.key;
     }
 
     // 🟢 SECURITY FIX: Removed 'isEmailVerified' to prevent Privilege Escalation
@@ -404,7 +417,7 @@ export const updateProfile = catchAsync(async (req: Request, res: Response) => {
     // Event bus: patient updated
     publishEvent(EventType.PATIENT_UPDATED, { patientId: requestedId, updatedBy: requesterId }, region).catch(() => {});
 
-    res.json({ message: "Profile updated successfully", profile: response.Attributes });
+    res.json({ message: "Profile updated successfully", profile: withoutAdminIds(response.Attributes) });
 });
 
 /**

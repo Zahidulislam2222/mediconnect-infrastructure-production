@@ -48,6 +48,7 @@ const priorAuth = bookingRequire('./dist/booking-service/src/controllers/prior-a
 const eligibility = bookingRequire('./dist/booking-service/src/controllers/eligibility.controller.js');
 
 const PATIENT = 'test-patient', DOCTOR = 'test-doctor', TARGET = 'test-target', STRANGER = 'test-stranger', OUTSIDER = 'test-outsider';
+const ADMIN = 'test-admin';
 const PENDING = 'test-pending-doctor';
 const dynamoError = (name, message) => Object.assign(new Error(message), { name });
 
@@ -291,7 +292,7 @@ function app(routes) {
   server.use(express.json());
   server.use((req, _res, next) => {
     const id = req.get('x-test-user');
-    req.user = { id, sub: id, region: 'us-east-1', isDoctor: id !== PATIENT && id !== OUTSIDER };
+    req.user = { id, sub: id, region: 'us-east-1', isDoctor: id !== PATIENT && id !== OUTSIDER && id !== ADMIN, isAdmin: id === ADMIN };
     next();
   });
   for (const [method, path, ...handlers] of routes) server[method](path, ...handlers);
@@ -702,15 +703,70 @@ test('a suspended doctor cannot leave suspension by an identity change, a diplom
   ]);
   const change = await call(server, 'PUT', `/doctors/${DOCTOR}`, DOCTOR, { specialization: 'Cardiology' });
   assert.equal(change.status, 409, JSON.stringify(change.body));
-  const diploma = await call(server, 'POST', `/doctors/${DOCTOR}/verify-diploma`, DOCTOR, { s3Key: `doctor/${DOCTOR}/diploma.pdf`, bucketName: 'test-bucket', expectedName: 'Mehz' });
+  const diploma = await call(server, 'POST', `/doctors/${DOCTOR}/verify-diploma`, DOCTOR, { s3Key: `doctor/${DOCTOR}/diploma.pdf`, bucketName: process.env.BUCKET_NAME, expectedName: 'Mehz' });
   assert.equal(diploma.status, 409, JSON.stringify(diploma.body));
-  const approval = await call(server, 'POST', `/doctors/${DOCTOR}/officer-approve`, STRANGER, {});
+  assert.equal(TextractClient.prototype.send.mock.callCount(), 0, 'review 2 #3: no paid document analysis for a suspended doctor');
+  const approval = await call(server, 'POST', `/doctors/${DOCTOR}/officer-approve`, ADMIN, {});
   assert.equal(approval.status, 409, JSON.stringify(approval.body));
+  const notAdmin = await call(server, 'POST', `/doctors/${DOCTOR}/officer-approve`, STRANGER, {});
+  assert.equal(notAdmin.status, 403, 'review 2 #6: only an administrator may approve credentials');
   assert.equal(doctor.verificationStatus, 'SUSPENDED');
   assert.equal(doctor.specialization, 'General Practice');
   const bio = await call(server, 'PUT', `/doctors/${DOCTOR}`, DOCTOR, { bio: 'Still allowed' });
   assert.equal(bio.status, 200, 'a non-identity edit is still allowed');
   assert.equal('suspendedBy' in bio.body.profile, false, 'review #14: internal fields are not returned');
+});
+
+// Phase 4 review 2: #1 another doctor's file can never become the profile photo; #2 a closure request after the
+// admin's approval changes nothing; #3 the diploma check reads only the caller's own diploma; #4 admin ids stay internal.
+test('review 2: own-folder photo only, approved closure kept, own diploma only, admin ids hidden', async () => {
+  const doctor = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(row => row.doctorId === DOCTOR);
+  Object.assign(doctor, { verificationStatus: 'APPROVED', isIdentityVerified: true, resource: { resourceType: 'Practitioner', id: DOCTOR } });
+  delete doctor.avatar;
+  const { TextractClient } = doctorRequire('@aws-sdk/client-textract');
+  mock.method(TextractClient.prototype, 'send', async () => ({ Blocks: [{ BlockType: 'LINE', Text: 'Mehz Doctor of Medicine' }] }));
+  const server = app([
+    ['put', '/doctors/:id', doctorController.updateDoctor],
+    ['post', '/doctors/:id/verify-diploma', doctorController.verifyDiploma],
+    ['post', '/doctors/:id/request-closure', doctorController.requestDoctorClosure],
+  ]);
+  for (const avatar of [`doctor/${TARGET}/id_card.jpg?x=${DOCTOR}`, `doctor/${TARGET}/selfie_verified.jpg#${DOCTOR}`,
+    `https://bucket.example/doctor/${TARGET}/profile_picture.jpg?sig=${DOCTOR}`, `patient/${DOCTOR}/profile_picture.jpg`,
+    `doctor/${DOCTOR}/sub/profile_picture.jpg`]) {
+    const refused = await call(server, 'PUT', `/doctors/${DOCTOR}`, DOCTOR, { avatar });
+    assert.equal(refused.status, 403, `${avatar}: ${JSON.stringify(refused.body)}`);
+    assert.equal(doctor.avatar, undefined, `${avatar}: nothing stored`);
+  }
+  const own = await call(server, 'PUT', `/doctors/${DOCTOR}`, DOCTOR,
+    { avatar: `https://bucket.example/doctor/${DOCTOR}/profile_picture.png?X-Amz-Signature=1` });
+  assert.equal(own.status, 200, JSON.stringify(own.body));
+  assert.equal(doctor.avatar, `doctor/${DOCTOR}/profile_picture.png`);
+  const notKey = await call(server, 'PUT', `/doctors/${DOCTOR}`, DOCTOR, { avatar: `initials-${DOCTOR}`, bio: 'Synthetic bio' });
+  assert.equal(notKey.status, 200, JSON.stringify(notKey.body));
+  assert.equal(doctor.avatar, `doctor/${DOCTOR}/profile_picture.png`, 'a value naming no stored object leaves the photo unchanged');
+
+  for (const body of [{ s3Key: `doctor/${TARGET}/diploma.pdf`, bucketName: process.env.BUCKET_NAME },
+    { s3Key: `doctor/${DOCTOR}/diploma.pdf`, bucketName: 'some-other-bucket' },
+    { s3Key: `doctor/${DOCTOR}/id_card.jpg`, bucketName: process.env.BUCKET_NAME },
+    { s3Key: `doctor/${DOCTOR}/diploma.pdf`, bucketName: process.env.BUCKET_NAME, expectedName: 42 }]) {
+    const refused = await call(server, 'POST', `/doctors/${DOCTOR}/verify-diploma`, DOCTOR, { expectedName: 'Mehz', ...body });
+    assert.equal(refused.status, 400, `${JSON.stringify(body)}: ${JSON.stringify(refused.body)}`);
+  }
+  assert.equal(TextractClient.prototype.send.mock.callCount(), 0, 'no document outside the caller\'s own diploma is analysed');
+
+  Object.assign(doctor, { verificationStatus: 'SUSPENDED', closureStatus: 'APPROVED_FOR_DELETION', statusBeforeClosure: 'PENDING_OFFICER_APPROVAL',
+    closureApprovedBy: 'admin-1', closureRejectedBy: 'admin-2', reactivatedBy: 'admin-3' });
+  const again = await call(server, 'POST', `/doctors/${DOCTOR}/request-closure`, DOCTOR, {});
+  assert.equal(again.status, 200, JSON.stringify(again.body));
+  assert.equal(doctor.closureStatus, 'APPROVED_FOR_DELETION', 'the approval is not undone');
+  assert.equal(doctor.statusBeforeClosure, 'PENDING_OFFICER_APPROVAL', 'the status to restore is not overwritten with SUSPENDED');
+  const bio = await call(server, 'PUT', `/doctors/${DOCTOR}`, DOCTOR, { bio: 'Another synthetic bio' });
+  assert.equal(bio.status, 200, JSON.stringify(bio.body));
+  for (const field of ['closureApprovedBy', 'closureRejectedBy', 'reactivatedBy', 'statusBeforeClosure']) {
+    assert.equal(field in bio.body.profile, false, `${field} is not returned`);
+  }
+  for (const field of ['closureStatus', 'statusBeforeClosure', 'closureApprovedBy', 'closureRejectedBy', 'reactivatedBy']) delete doctor[field];
+  Object.assign(doctor, { verificationStatus: 'APPROVED' });
 });
 
 test('doctor erasure: a failed first write stops before any sweep or account deletion (503, nothing changed)', async () => {
@@ -951,7 +1007,7 @@ test('erased doctor: no write lands on the erased row; a missing doctor gets no 
       const answer = await call(server, method, path, DOCTOR, body);
       assert.equal(answer.status, status, `${label} ${method} ${path}: refused for an erased doctor (${JSON.stringify(answer.body)})`);
     }
-    const approval = await call(server, 'POST', `/doctors/${DOCTOR}/officer-approve`, STRANGER, {});
+    const approval = await call(server, 'POST', `/doctors/${DOCTOR}/officer-approve`, ADMIN, {});
     assert.equal(approval.status, 404, `${label}: an erased doctor cannot be approved back into the booking list`);
   };
   await refuseAll('DELETED:');
@@ -1094,10 +1150,19 @@ test('erased during identity or diploma checks: the late write is refused, nothi
   const readFails = await call(server, 'POST', `/doctors/${DOCTOR}/verify-identity`, DOCTOR, { selfieImage: '/9j/selfie', idImage: '/9j/card', gender: 'female' });
   assert.equal(readFails.status, 200, `a failed re-read keeps the mismatch answer (${JSON.stringify(readFails.body)})`);
   assert.equal(readFails.body.verified, false);
+  // Review 2 #5: the comparison fails AND the re-read fails: the live doctor's new ID card is not given the deleted-
+  // account retention tags, and the comparison error (not the read error) is what the caller gets.
+  reads = 0; files.length = 0;
+  Object.assign(doctor, { verificationStatus: 'APPROVED' });
+  compareFaces = async () => { throw Object.assign(new Error('test: rekognition throttled'), { name: 'ThrottlingException' }); };
+  const bothFail = await call(server, 'POST', `/doctors/${DOCTOR}/verify-identity`, DOCTOR, { selfieImage: '/9j/selfie', idImage: '/9j/card', gender: 'female' });
+  assert.ok(bothFail.status >= 500, `the comparison failure is reported (${bothFail.status})`);
+  assert.equal(files.some(([name, key]) => name === 'PutObjectTaggingCommand' && key === card), false,
+    'a failed re-read never tags the live ID card as a retained legal record');
   compareFaces = async () => ({ FaceMatches: [{ Similarity: 99 }] });
 
   Object.assign(doctor, { verificationStatus: 'APPROVED' });
-  const diploma = await call(server, 'POST', `/doctors/${DOCTOR}/verify-diploma`, DOCTOR, { s3Key: 'doctor/test-doctor/diploma.pdf', bucketName: 'test-bucket', expectedName: 'Mehz' });
+  const diploma = await call(server, 'POST', `/doctors/${DOCTOR}/verify-diploma`, DOCTOR, { s3Key: 'doctor/test-doctor/diploma.pdf', bucketName: process.env.BUCKET_NAME, expectedName: 'Mehz' });
   assert.equal(diploma.status, 404, `diploma: the late write is refused (${JSON.stringify(diploma.body)})`);
   assert.equal(doctor.verificationStatus, 'DELETED', 'the status stays DELETED');
   assert.equal(doctor.diplomaUrl === undefined && doctor.aiExtractedText === undefined, true, 'no diploma data written');
@@ -1138,12 +1203,12 @@ test('a doctor who is not erased: every guarded write still succeeds and lands (
   assert.equal(doctor.gender, 'female');
   assert.equal(doctor.resource.gender, 'female', 'the nested FHIR field is written too');
 
-  const diploma = await call(server, 'POST', `/doctors/${DOCTOR}/verify-diploma`, DOCTOR, { s3Key: 'doctor/test-doctor/diploma.pdf', bucketName: 'test-bucket', expectedName: 'Mehz' });
+  const diploma = await call(server, 'POST', `/doctors/${DOCTOR}/verify-diploma`, DOCTOR, { s3Key: 'doctor/test-doctor/diploma.pdf', bucketName: process.env.BUCKET_NAME, expectedName: 'Mehz' });
   assert.equal(diploma.status, 200, JSON.stringify(diploma.body));
   assert.equal(doctor.verificationStatus, 'PENDING_OFFICER_APPROVAL');
-  assert.equal(doctor.diplomaUrl, 's3://test-bucket/doctor/test-doctor/diploma.pdf');
+  assert.equal(doctor.diplomaUrl, `s3://${process.env.BUCKET_NAME}/doctor/test-doctor/diploma.pdf`);
 
-  const approval = await call(server, 'POST', `/doctors/${DOCTOR}/officer-approve`, STRANGER, {});
+  const approval = await call(server, 'POST', `/doctors/${DOCTOR}/officer-approve`, ADMIN, {});
   assert.equal(approval.status, 200, JSON.stringify(approval.body));
   assert.equal(doctor.verificationStatus, 'APPROVED');
   assert.equal(doctor.resource.active, true);
