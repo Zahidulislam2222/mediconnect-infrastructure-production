@@ -15,9 +15,8 @@ from pydantic import BaseModel
 from middleware.auth import require_admin
 from utils.dynamo import get_table, TABLE_PATIENTS, TABLE_DOCTORS, TABLE_APPOINTMENTS
 from utils.audit import write_audit_log
-
-# verificationStatus of a suspended doctor (protocol constant of the doctors table, set by suspend and closure requests).
-SUSPENDED_DOCTOR_STATUS = "SUSPENDED"
+from utils.doctor_status import (ERASED_DOCTOR_STATUS, NOT_ERASED_CONDITION, SUSPENDED_DOCTOR_STATUS, is_condition_failure,
+                                 is_erased)
 
 logger = logging.getLogger("admin-users")
 router = APIRouter()
@@ -224,23 +223,30 @@ async def suspend_doctor(
     region: str = Query("us-east-1"),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
-    """Suspend a doctor account."""
+    """Suspend a doctor account. An erased doctor is never suspended (T8-62: suspend then reactivate would undo it)."""
     table = get_table(TABLE_DOCTORS, region)
 
     response = table.get_item(Key={"doctorId": doctor_id})
-    if "Item" not in response:
+    if is_erased(response.get("Item")):
         raise HTTPException(status_code=404, detail="Doctor not found")
 
-    table.update_item(
-        Key={"doctorId": doctor_id},
-        UpdateExpression="SET verificationStatus = :s, suspendedAt = :now, suspendedBy = :admin, suspendReason = :reason",
-        ExpressionAttributeValues={
-            ":s": "SUSPENDED",
-            ":now": datetime.now(timezone.utc).isoformat(),
-            ":admin": admin["id"],
-            ":reason": body.reason,
-        },
-    )
+    try:
+        table.update_item(
+            Key={"doctorId": doctor_id},
+            UpdateExpression="SET verificationStatus = :s, suspendedAt = :now, suspendedBy = :admin, suspendReason = :reason",
+            ConditionExpression=NOT_ERASED_CONDITION,
+            ExpressionAttributeValues={
+                ":s": SUSPENDED_DOCTOR_STATUS,
+                ":erased": ERASED_DOCTOR_STATUS,
+                ":now": datetime.now(timezone.utc).isoformat(),
+                ":admin": admin["id"],
+                ":reason": body.reason,
+            },
+        )
+    except ClientError as error:
+        if is_condition_failure(error):
+            raise HTTPException(status_code=404, detail="Doctor not found") from error
+        raise
 
     await write_audit_log(
         admin["id"], doctor_id, "ADMIN_SUSPEND_DOCTOR",
@@ -266,7 +272,7 @@ async def reactivate_doctor(
     table = get_table(TABLE_DOCTORS, region)
 
     response = table.get_item(Key={"doctorId": doctor_id})
-    if "Item" not in response:
+    if is_erased(response.get("Item")):
         raise HTTPException(status_code=404, detail="Doctor not found")
 
     if response["Item"].get("verificationStatus") != SUSPENDED_DOCTOR_STATUS:
@@ -276,7 +282,7 @@ async def reactivate_doctor(
         table.update_item(
             Key={"doctorId": doctor_id},
             UpdateExpression="SET verificationStatus = :s, reactivatedAt = :now, reactivatedBy = :admin REMOVE suspendedAt, suspendedBy, suspendReason",
-            ConditionExpression="verificationStatus = :suspended",
+            ConditionExpression="attribute_not_exists(erasureStartedAt) AND verificationStatus = :suspended",
             ExpressionAttributeValues={
                 ":s": "APPROVED",
                 ":suspended": SUSPENDED_DOCTOR_STATUS,
@@ -285,7 +291,7 @@ async def reactivate_doctor(
             },
         )
     except ClientError as error:
-        if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if is_condition_failure(error):
             raise HTTPException(status_code=409, detail="Doctor is no longer suspended") from error
         raise
 

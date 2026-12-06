@@ -61,3 +61,55 @@ def test_approve_closure_success(mock_get_table, mock_audit, client, mock_requir
     data = response.json()
     assert data["doctorId"] == "d1"
     assert "approved" in data["message"].lower()
+
+
+# T8-62: closure decisions must not write onto an erased doctor or decide a request twice.
+import pytest
+from botocore.exceptions import ClientError
+
+_CONDITION_FAILED = ClientError(
+    {"Error": {"Code": "ConditionalCheckFailedException", "Message": "The conditional request failed"}}, "UpdateItem")
+
+
+@pytest.mark.parametrize("action", ["approve", "reject"])
+@pytest.mark.parametrize("row", [
+    {"doctorId": "d1", "closureStatus": "PENDING_CLOSURE", "verificationStatus": "DELETED"},
+    {"doctorId": "d1", "closureStatus": "PENDING_CLOSURE", "verificationStatus": "APPROVED", "erasureStartedAt": 1},
+])
+@patch("routers.closures.write_audit_log", new_callable=AsyncMock)
+@patch("routers.closures.get_table")
+def test_closure_decision_on_erased_doctor_refused(mock_get_table, mock_audit, row, action, client, mock_require_admin):
+    """An erased doctor (status DELETED or the erasure marker) gets 404: no write, no audit."""
+    mock_table = MagicMock()
+    mock_table.get_item.return_value = {"Item": row}
+    mock_get_table.return_value = mock_table
+
+    response = client.post(f"/api/v1/admin/closures/d1/{action}", json={"reason": "Reviewed the request in full."})
+    assert response.status_code == 404
+    mock_table.update_item.assert_not_called()
+    mock_audit.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["approve", "reject"])
+@patch("routers.closures.write_audit_log", new_callable=AsyncMock)
+@patch("routers.closures.get_table")
+def test_closure_decision_is_conditioned(mock_get_table, mock_audit, action, client, mock_require_admin):
+    """The write repeats the rule (not erased, still pending); a lost race answers 409 with no audit."""
+    from utils.doctor_status import NOT_ERASED_CONDITION
+
+    mock_table = MagicMock()
+    mock_table.get_item.return_value = {"Item": {"doctorId": "d1", "closureStatus": "PENDING_CLOSURE"}}
+    mock_get_table.return_value = mock_table
+
+    response = client.post(f"/api/v1/admin/closures/d1/{action}", json={"reason": "Reviewed the request in full."})
+    assert response.status_code == 200
+    kwargs = mock_table.update_item.call_args.kwargs
+    assert kwargs["ConditionExpression"] == NOT_ERASED_CONDITION + " AND closureStatus = :pending"
+    assert kwargs["ExpressionAttributeValues"][":erased"] == "DELETED"
+    assert kwargs["ExpressionAttributeValues"][":pending"] == "PENDING_CLOSURE"
+
+    mock_audit.reset_mock()
+    mock_table.update_item.side_effect = _CONDITION_FAILED
+    response = client.post(f"/api/v1/admin/closures/d1/{action}", json={"reason": "Reviewed the request in full."})
+    assert response.status_code == 409
+    mock_audit.assert_not_called()

@@ -205,7 +205,7 @@ export const verifyDoctorIdentity = catchAsync(async (req: Request, res: Respons
         Key: { doctorId: userId }
     }));
 
-    if (!userCheck.Item || userCheck.Item.verificationStatus === ERASED_STATUS) {
+    if (isErasedRow(userCheck.Item)) {
         return res.status(401).json({ error: "Security Alert: Doctor account no longer exists." });
     }
 
@@ -253,8 +253,13 @@ const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : 
             ExpressionAttributeValues: { ':a': selfieKey, ':v': true, ':s': "VERIFIED", ':g': gender, ':erasedStatus': ERASED_STATUS }
         }));
     } catch (error: any) {
-        if (isErasedOrMissing(error)) return res.status(404).json({ error: 'Doctor not found' });
-        throw error;
+        if (!isErasedOrMissing(error)) throw error;
+        // Erased while this request ran (after the erasure's own file sweep): remove the biometric files it uploaded.
+        for (const key of idImage ? [idCardKey, selfieKey] : [selfieKey]) {
+            await regionalS3.send(new DeleteObjectCommand({ Bucket: bucketName, Key: key }))
+                .catch((cleanupError: any) => safeError("Identity file cleanup after erasure failed", cleanupError));
+        }
+        return res.status(404).json({ error: 'Doctor not found' });
     }
 
     await writeAuditLog(userId, userId, "IDENTITY_VERIFIED", "Doctor AI facial biometric match successful", {
@@ -282,9 +287,13 @@ async function publicDoctorCard(doc: any, name: string, region: string) {
 const ERASED_STATUS = 'DELETED';
 /**
  * Condition for every doctor write except the erasure itself (T8-62): the row exists (no upsert of a phantom row) and
- * is not erased, so a token issued before erasure cannot write data back. Rows without a status are not erased.
+ * is not erased, so a token issued before erasure cannot write data back. "Erased" is the DELETED status OR the
+ * erasure marker (erasureStartedAt, set by the first erasure write and never removed), so a row whose status was
+ * changed afterwards still counts as erased (T8-62 review 1). Rows without a status are not erased.
  */
-const NOT_ERASED_CONDITION = 'attribute_exists(doctorId) AND (attribute_not_exists(verificationStatus) OR verificationStatus <> :erasedStatus)';
+const NOT_ERASED_CONDITION = 'attribute_exists(doctorId) AND attribute_not_exists(erasureStartedAt) AND (attribute_not_exists(verificationStatus) OR verificationStatus <> :erasedStatus)';
+/** The same rule for a row already read (early checks before uploads). */
+const isErasedRow = (row: Record<string, any> | undefined) => !row || row.verificationStatus === ERASED_STATUS || row.erasureStartedAt !== undefined;
 const isErasedOrMissing = (error: any) => error?.name === 'ConditionalCheckFailedException';
 
 /** Stored for the service itself, never returned, not even to the doctor (T8-53). */
@@ -357,7 +366,7 @@ export const getDoctor = catchAsync(async (req: Request, res: Response) => {
     const caller = (req as any).user?.sub;
     const isOwner = Boolean(caller) && caller === id;
     const doctor = result.Item;
-    if (!doctor || doctor.verificationStatus === 'DELETED' || (!isOwner && doctor.verificationStatus !== 'APPROVED')) {
+    if (!doctor || isErasedRow(doctor) || (!isOwner && doctor.verificationStatus !== 'APPROVED')) {
         return res.status(404).json({ error: 'Doctor not found' });
     }
 
@@ -533,7 +542,7 @@ export const getDoctors = catchAsync(async (req: Request, res: Response) => {
     do {
         const page = await docClient.send(new ScanCommand({
             TableName: CONFIG.DYNAMO_TABLE,
-            FilterExpression: "verificationStatus = :approved",
+            FilterExpression: "verificationStatus = :approved AND attribute_not_exists(erasureStartedAt)",
             ExpressionAttributeValues: { ":approved": "APPROVED" },
             ExclusiveStartKey,
         }));
@@ -574,12 +583,12 @@ export const getSchedule = catchAsync(async (req: Request, res: Response) => {
     const result = await docClient.send(new GetCommand({
         TableName: CONFIG.DYNAMO_TABLE,
         Key: { doctorId: id },
-        ProjectionExpression: "#sch, #tz, verificationStatus",
+        ProjectionExpression: "#sch, #tz, verificationStatus, erasureStartedAt",
         ExpressionAttributeNames: { "#sch": "schedule", "#tz": "timezone" }
     }));
 
-    // An erased doctor's working hours are not served (T8-45 review 5).
-    if (!result.Item || result.Item.verificationStatus === 'DELETED') return res.status(404).json({ error: 'Doctor not found' });
+    // An erased doctor's working hours are not served (T8-45 review 5; the erasure marker counts too, T8-62).
+    if (!result.Item || isErasedRow(result.Item)) return res.status(404).json({ error: 'Doctor not found' });
     res.status(200).json({ id: id, schedule: result.Item.schedule || {}, timezone: result.Item.timezone || 'UTC' });
 });
 
@@ -637,7 +646,7 @@ export const verifyDiploma = catchAsync(async (req: Request, res: Response) => {
         Key: { doctorId: id }
     }));
 
-    if (!userCheck.Item || userCheck.Item.verificationStatus === ERASED_STATUS) {
+    if (isErasedRow(userCheck.Item)) {
          return res.status(401).json({ error: "Security Alert: Doctor account no longer exists." });
     }
     if (!s3Key || !bucketName) return res.status(400).json({ error: "Missing file data" });
@@ -755,6 +764,9 @@ export const connectGoogleCalendar = catchAsync(async (req: Request, res: Respon
     res.json({ url });
 });
 
+/** First allowed web origin (the hub), where the calendar flow returns. */
+const settingsRedirectBase = () => (process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : ['http://localhost:8080'])[0].trim();
+
 export const googleCallback = catchAsync(async (req: Request, res: Response) => {
     const docClient = getRegionalClient(extractRegion(req) as string);
     const { code, state } = req.query;
@@ -798,16 +810,12 @@ export const googleCallback = catchAsync(async (req: Request, res: Response) => 
             }));
         } catch (error: any) {
             if (!isErasedOrMissing(error)) throw error;
-            const closedOrigins = process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : ['http://localhost:8080'];
-            return res.redirect(`${closedOrigins[0].trim()}/settings?calendar=unavailable`);
+            return res.redirect(`${settingsRedirectBase()}/settings?calendar=unavailable`);
         }
 
         await writeAuditLog(targetDoctorId, targetDoctorId, "GOOGLE_CALENDAR_CONNECTED", "Google Calendar OAuth2 token stored", { region: extractRegion(req), ipAddress: req.ip });
     }
-    const origins = process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : ['http://localhost:8080'];
-    const redirectBase = origins[0].trim();
-
-    res.redirect(`${redirectBase}/settings?calendar=connected`);
+    res.redirect(`${settingsRedirectBase()}/settings?calendar=connected`);
 });
 
 export const disconnectGoogleCalendar = catchAsync(async (req: Request, res: Response) => {
@@ -817,7 +825,15 @@ export const disconnectGoogleCalendar = catchAsync(async (req: Request, res: Res
 
     if (!authUser || authUser.sub !== id) return res.status(403).json({ error: "Unauthorized" });
 
-    await docClient.send(new UpdateCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: id }, UpdateExpression: "REMOVE googleRefreshToken" })); // ✅ FIXED
+    try {
+        await docClient.send(new UpdateCommand({
+            TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: id }, UpdateExpression: "REMOVE googleRefreshToken",
+            ConditionExpression: NOT_ERASED_CONDITION, ExpressionAttributeValues: { ":erasedStatus": ERASED_STATUS }
+        }));
+    } catch (error: any) {
+        if (isErasedOrMissing(error)) return res.status(404).json({ error: 'Doctor not found' });
+        throw error;
+    }
 
     await writeAuditLog(authUser.sub, authUser.sub, "GOOGLE_CALENDAR_DISCONNECTED", "Google Calendar token removed", { region: extractRegion(req), ipAddress: req.ip });
 
@@ -916,7 +932,7 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
             ConditionExpression: "attribute_not_exists(erasureStartedAt) OR erasureStartedAt < :stale",
             ExpressionAttributeNames: { "#v": "verificationStatus", "#res": "resource", "#n": "name", "#e": "email", "#a": "avatar" },
             ExpressionAttributeValues: {
-                ":status": "DELETED", ":safeFhir": anonymizedResource, ":del": "ANONYMIZED_GDPR", ":null": null,
+                ":status": ERASED_STATUS, ":safeFhir": anonymizedResource, ":del": "ANONYMIZED_GDPR", ":null": null,
                 ":running": ["IN_PROGRESS"], ":started": erasureStartedAt, ":stale": erasureStartedAt - requiredPositiveInteger("DOCTOR_ERASURE_STALE_MINUTES") * 60_000
             }
         }));
@@ -1436,7 +1452,7 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
             Key: { doctorId: id },
             UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, bio = :null, phone = :null, address = :null, gender = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, practitionerRole = :null, erasureIncompleteSteps = :inc",
             ExpressionAttributeNames: { "#v": "verificationStatus", "#res": "resource", "#n": "name", "#e": "email", "#a": "avatar" },
-            ExpressionAttributeValues: { ":status": "DELETED", ":safeFhir": anonymizedResource, ":del": "ANONYMIZED_GDPR", ":null": null, ":inc": incompleteSweeps }
+            ExpressionAttributeValues: { ":status": ERASED_STATUS, ":safeFhir": anonymizedResource, ":del": "ANONYMIZED_GDPR", ":null": null, ":inc": incompleteSweeps }
         }));
     } catch (finalErr) {
         safeError("Doctor erasure final record failed", finalErr);

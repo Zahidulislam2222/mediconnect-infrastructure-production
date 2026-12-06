@@ -710,7 +710,7 @@ test('doctor profile: others see only the public card of an approved doctor; the
   const doctor = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(row => row.doctorId === DOCTOR);
   Object.assign(doctor, { email: 'doctor@example.test', phone: '+15550100', address: '1 Test Street', gender: 'female',
     licenseNumber: 'LIC-1', aiExtractedText: 'diploma text', diplomaUrl: 's3://test/diploma', consentDetails: { ipAddress: '192.0.2.1' },
-    googleRefreshToken: 'phi:aes1:test:TOKEN', erasureIncompleteSteps: [], erasureStartedAt: '2026-01-01T00:00:00Z',
+    googleRefreshToken: 'phi:aes1:test:TOKEN', erasureIncompleteSteps: [],
     specialization: 'Cardiology', bio: 'Bio', consultationFee: 50,
     // The hub saves "HH:MM-HH:MM" or "OFF" per day (Settings.tsx); older rows hold objects; a null day must not break reads.
     schedule: { Monday: '09:00-17:00', Tuesday: 'OFF', Wednesday: null, Thursday: { startTime: '10:00', endTime: '12:00' }, Friday: '07:00-9:30', // ordered but not HH:MM: only the time-format check drops it
@@ -756,6 +756,18 @@ test('doctor profile: others see only the public card of an approved doctor; the
   for (const internal of ['googleRefreshToken', 'erasureStartedAt', 'erasureIncompleteSteps']) {
     assert.equal(internal in ownByQuery.body, false, `/register-doctor?id=: internal ${internal} is never returned`);
   }
+
+  // T8-62: a row carrying the erasure marker is erased whatever its status: no profile, schedule or list entry for anyone.
+  doctor.erasureStartedAt = 1765000000;
+  const scheduleRead = app([['get', '/doctors/:id/schedule', doctorController.getSchedule]]);
+  for (const caller of [DOCTOR, PATIENT]) {
+    assert.equal((await call(reads, 'GET', `/doctors/${DOCTOR}`, caller)).status, 404, `${caller}: a marked row is not served`);
+    assert.equal((await call(scheduleRead, 'GET', `/doctors/${DOCTOR}/schedule`, caller)).status, 404, `${caller}: no schedule for a marked row`);
+  }
+  const markedList = await call(reads, 'GET', '/doctors', PATIENT);
+  assert.equal(markedList.status, 200, JSON.stringify(markedList.body));
+  assert.equal(JSON.stringify(markedList.body).includes(DOCTOR), false, 'a marked row is not listed');
+  delete doctor.erasureStartedAt;
 
   doctor.verificationStatus = 'SUSPENDED';
   assert.equal((await call(reads, 'GET', `/doctors/${DOCTOR}`, PATIENT)).status, 404, 'a suspended doctor is not shown to others');
@@ -814,6 +826,7 @@ test('erased doctor: no write lands on the erased row; a missing doctor gets no 
     ['post', '/doctors/:id/request-closure', doctorController.requestDoctorClosure],
     ['post', '/doctors/:id/officer-approve', doctorController.approveDoctorByOfficer],
     ['get', '/doctors/auth/google/callback', doctorController.googleCallback],
+    ['delete', '/doctors/:id/calendar', doctorController.disconnectGoogleCalendar],
   ]);
 
   const refused = [
@@ -822,13 +835,29 @@ test('erased doctor: no write lands on the erased row; a missing doctor gets no 
     ['POST', `/doctors/${DOCTOR}/verify-identity`, { selfieImage: '/9j/selfie', gender: 'female' }, 401],
     ['POST', `/doctors/${DOCTOR}/verify-diploma`, { s3Key: 'doctor/x/diploma.pdf', bucketName: 'test-bucket' }, 401],
     ['POST', `/doctors/${DOCTOR}/request-closure`, {}, 404],
+    ['DELETE', `/doctors/${DOCTOR}/calendar`, undefined, 404],
   ];
-  for (const [method, path, body, status] of refused) {
-    const answer = await call(server, method, path, DOCTOR, body);
-    assert.equal(answer.status, status, `${method} ${path}: refused for an erased doctor (${JSON.stringify(answer.body)})`);
+  const refuseAll = async label => {
+    for (const [method, path, body, status] of refused) {
+      const answer = await call(server, method, path, DOCTOR, body);
+      assert.equal(answer.status, status, `${label} ${method} ${path}: refused for an erased doctor (${JSON.stringify(answer.body)})`);
+    }
+    const approval = await call(server, 'POST', `/doctors/${DOCTOR}/officer-approve`, STRANGER, {});
+    assert.equal(approval.status, 404, `${label}: an erased doctor cannot be approved back into the booking list`);
+  };
+  await refuseAll('DELETED:');
+  // An older erasure may have left status DELETED without the marker: reads still refuse it.
+  const legacyReads = app([['get', '/doctors/:id', doctorController.getDoctor], ['get', '/doctors/:id/schedule', doctorController.getSchedule]]);
+  for (const path of [`/doctors/${DOCTOR}`, `/doctors/${DOCTOR}/schedule`]) {
+    assert.equal((await call(legacyReads, 'GET', path, DOCTOR)).status, 404, `DELETED without the marker: GET ${path} refused`);
   }
-  const approval = await call(server, 'POST', `/doctors/${DOCTOR}/officer-approve`, STRANGER, {});
-  assert.equal(approval.status, 404, 'an erased doctor cannot be approved back into the booking list');
+  // Review 1 #2: the erasure marker alone means erased, even if the status was later changed (old bug, an admin action).
+  Object.assign(doctor, { verificationStatus: 'SUSPENDED', erasureStartedAt: 1765000000 });
+  const marked = structuredClone(doctor);
+  await refuseAll('marker only:');
+  assert.deepEqual(doctor, marked, 'the marked row is unchanged by every refused write');
+  Object.assign(doctor, { verificationStatus: 'DELETED' });
+  delete doctor.erasureStartedAt;
   const state = jwt.sign({ doctorId: DOCTOR }, process.env.GOOGLE_CLIENT_SECRET);
   const listener = server.listen(0, '127.0.0.1'); await once(listener, 'listening');
   let callback;
@@ -841,7 +870,7 @@ test('erased doctor: no write lands on the erased row; a missing doctor gets no 
 
   assert.deepEqual(doctor, erased, 'the erased row is unchanged by every refused write');
   assert.equal(outbound.filter(name => /PutObject|Rekognition|Textract|Analyze|Publish/.test(name)).length, 0, 'no upload, recognition or alert happened');
-  for (const action of ['UPDATE_DOCTOR', 'UPDATE_SCHEDULE', 'IDENTITY_VERIFIED', 'VERIFY_DIPLOMA', 'REQUEST_CLOSURE', 'OFFICER_APPROVAL', 'GOOGLE_CALENDAR_CONNECTED']) {
+  for (const action of ['UPDATE_DOCTOR', 'UPDATE_SCHEDULE', 'IDENTITY_VERIFIED', 'VERIFY_DIPLOMA', 'REQUEST_CLOSURE', 'OFFICER_APPROVAL', 'GOOGLE_CALENDAR_CONNECTED', 'GOOGLE_CALENDAR_DISCONNECTED']) {
     assert.equal(audits.some(([, , audited]) => audited === action), false, `${action} is not audited as done`);
   }
 
@@ -869,6 +898,8 @@ test('erased during identity or diploma checks: the late write is refused, nothi
     }
   };
   mock.method(services[0].aws, 'getRegionalRekognitionClient', () => ({ send: async () => ({ FaceMatches: [{ Similarity: 99 }] }) }));
+  const files = [];
+  mock.method(services[0].aws, 'getRegionalS3Client', () => ({ send: async command => { files.push([command.constructor.name, command.input.Key]); return {}; } }));
   const { TextractClient } = doctorRequire('@aws-sdk/client-textract');
   mock.method(TextractClient.prototype, 'send', async () => ({ Blocks: [{ BlockType: 'LINE', Text: 'Mehz Doctor of Medicine' }] }));
   const server = app([['post', '/doctors/:id/verify-identity', doctorController.verifyDoctorIdentity],
@@ -877,6 +908,19 @@ test('erased during identity or diploma checks: the late write is refused, nothi
   const identity = await call(server, 'POST', `/doctors/${DOCTOR}/verify-identity`, DOCTOR, { selfieImage: '/9j/selfie', gender: 'female' });
   assert.equal(identity.status, 404, `identity: the late write is refused (${JSON.stringify(identity.body)})`);
   assert.equal(doctor.avatar === 'doctor/test-doctor/selfie_verified.jpg' || doctor.gender === 'female', false, 'no selfie key or gender written');
+  // Review 1 #4: the biometric files this request uploaded are removed again (the erasure's own sweep already ran).
+  const leftOver = () => {
+    const uploaded = files.filter(([name]) => name === 'PutObjectCommand').map(([, key]) => key).sort();
+    const removed = files.filter(([name]) => name === 'DeleteObjectCommand').map(([, key]) => key).sort();
+    return { uploaded, removed };
+  };
+  assert.deepEqual(leftOver(), { uploaded: [`doctor/${DOCTOR}/selfie_verified.jpg`], removed: [`doctor/${DOCTOR}/selfie_verified.jpg`] });
+  files.length = 0;
+  Object.assign(doctor, { verificationStatus: 'APPROVED' });
+  const withCard = await call(server, 'POST', `/doctors/${DOCTOR}/verify-identity`, DOCTOR, { selfieImage: '/9j/selfie', idImage: '/9j/card', gender: 'female' });
+  assert.equal(withCard.status, 404, `identity with ID card: the late write is refused (${JSON.stringify(withCard.body)})`);
+  const cardFiles = [`doctor/${DOCTOR}/id_card.jpg`, `doctor/${DOCTOR}/selfie_verified.jpg`];
+  assert.deepEqual(leftOver(), { uploaded: cardFiles, removed: cardFiles }, 'the uploaded ID card and selfie are both removed');
 
   Object.assign(doctor, { verificationStatus: 'APPROVED' });
   const diploma = await call(server, 'POST', `/doctors/${DOCTOR}/verify-diploma`, DOCTOR, { s3Key: 'doctor/test-doctor/diploma.pdf', bucketName: 'test-bucket', expectedName: 'Mehz' });

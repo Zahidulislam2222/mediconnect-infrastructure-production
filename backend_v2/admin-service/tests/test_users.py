@@ -175,7 +175,7 @@ def test_reactivate_suspended_doctor_conditionally(mock_get_table, mock_audit, c
     response = client.post("/api/v1/admin/users/doctors/d1/reactivate", json={"reason": "Review complete"})
     assert response.status_code == 200
     kwargs = mock_table.update_item.call_args.kwargs
-    assert kwargs["ConditionExpression"] == "verificationStatus = :suspended"
+    assert kwargs["ConditionExpression"] == "attribute_not_exists(erasureStartedAt) AND verificationStatus = :suspended"
     assert kwargs["ExpressionAttributeValues"][":suspended"] == "SUSPENDED"
     assert kwargs["ExpressionAttributeValues"][":s"] == "APPROVED"
 
@@ -183,13 +183,13 @@ def test_reactivate_suspended_doctor_conditionally(mock_get_table, mock_audit, c
 @patch("routers.users.write_audit_log", new_callable=AsyncMock)
 @patch("routers.users.get_table")
 def test_reactivate_erased_doctor_refused(mock_get_table, mock_audit, client, mock_require_admin):
-    """An erased (DELETED) doctor is never set back to APPROVED: 400, no write, no audit."""
+    """An erased (DELETED) doctor is never set back to APPROVED: 404, no write, no audit."""
     mock_table = MagicMock()
     mock_table.get_item.return_value = {"Item": {"doctorId": "d1", "verificationStatus": "DELETED"}}
     mock_get_table.return_value = mock_table
 
     response = client.post("/api/v1/admin/users/doctors/d1/reactivate", json={"reason": "Mistake"})
-    assert response.status_code == 400
+    assert response.status_code == 404
     mock_table.update_item.assert_not_called()
     mock_audit.assert_not_called()
 
@@ -208,4 +208,57 @@ def test_reactivate_doctor_erased_meanwhile(mock_get_table, mock_audit, client, 
 
     response = client.post("/api/v1/admin/users/doctors/d1/reactivate", json={"reason": "Review complete"})
     assert response.status_code == 409
+    mock_audit.assert_not_called()
+
+
+@patch("routers.users.write_audit_log", new_callable=AsyncMock)
+@patch("routers.users.get_table")
+def test_erased_doctor_with_marker_but_other_status_is_refused(mock_get_table, mock_audit, client, mock_require_admin):
+    """A row with the erasure marker counts as erased whatever its status: no suspend, no reactivate (review 1 #2)."""
+    mock_table = MagicMock()
+    mock_table.get_item.return_value = {"Item": {"doctorId": "d1", "verificationStatus": "SUSPENDED", "erasureStartedAt": 1}}
+    mock_get_table.return_value = mock_table
+
+    assert client.post("/api/v1/admin/users/doctors/d1/reactivate", json={"reason": "Mistake"}).status_code == 404
+    assert client.post("/api/v1/admin/users/doctors/d1/suspend", json={"reason": "Mistake"}).status_code == 404
+    mock_table.update_item.assert_not_called()
+    mock_audit.assert_not_called()
+
+
+@patch("routers.users.write_audit_log", new_callable=AsyncMock)
+@patch("routers.users.get_table")
+def test_suspend_erased_doctor_refused(mock_get_table, mock_audit, client, mock_require_admin):
+    """Suspend then reactivate must not undo an erasure: an erased doctor cannot be suspended (review 1 #1)."""
+    mock_table = MagicMock()
+    mock_table.get_item.return_value = {"Item": {"doctorId": "d1", "verificationStatus": "DELETED"}}
+    mock_get_table.return_value = mock_table
+
+    response = client.post("/api/v1/admin/users/doctors/d1/suspend", json={"reason": "Policy violation"})
+    assert response.status_code == 404
+    mock_table.update_item.assert_not_called()
+    mock_audit.assert_not_called()
+
+
+@patch("routers.users.write_audit_log", new_callable=AsyncMock)
+@patch("routers.users.get_table")
+def test_suspend_doctor_conditionally(mock_get_table, mock_audit, client, mock_require_admin):
+    """A normal suspend is conditioned on the row existing and not being erased; erased meanwhile -> 404, no audit."""
+    from botocore.exceptions import ClientError
+    from utils.doctor_status import NOT_ERASED_CONDITION
+
+    mock_table = MagicMock()
+    mock_table.get_item.return_value = {"Item": {"doctorId": "d1", "verificationStatus": "APPROVED"}}
+    mock_get_table.return_value = mock_table
+    assert client.post("/api/v1/admin/users/doctors/d1/suspend", json={"reason": "Policy violation"}).status_code == 200
+    kwargs = mock_table.update_item.call_args.kwargs
+    assert kwargs["ConditionExpression"] == NOT_ERASED_CONDITION
+    # The shared rule itself: the row exists, has no erasure marker and is not DELETED.
+    for clause in ("attribute_exists(doctorId)", "attribute_not_exists(erasureStartedAt)", "verificationStatus <> :erased"):
+        assert clause in NOT_ERASED_CONDITION
+    assert kwargs["ExpressionAttributeValues"][":erased"] == "DELETED"
+
+    mock_audit.reset_mock()
+    mock_table.update_item.side_effect = ClientError(
+        {"Error": {"Code": "ConditionalCheckFailedException", "Message": "The conditional request failed"}}, "UpdateItem")
+    assert client.post("/api/v1/admin/users/doctors/d1/suspend", json={"reason": "Policy violation"}).status_code == 404
     mock_audit.assert_not_called()
