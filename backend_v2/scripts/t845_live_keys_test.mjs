@@ -521,7 +521,7 @@ test('POST /ehr through the real doctor-service router: validation keeps every f
     // Review 3 #2: the audit names the new record by its id and type, never by the client's file name.
     const uploadAudits = services[0].audit.writeAuditLog.mock.calls.map(entry => entry.arguments).filter(args => args[2] === 'UPLOAD_FILE');
     assert.equal(uploadAudits.length, 1, 'the saved upload is audited once');
-    assert.equal(uploadAudits[0][3], `Record: ${stored.recordId} (application/pdf)`);
+    assert.equal(uploadAudits[0][3], `Record: ${stored.recordId}`, 'no client text (file name or type) in the audit (review 4 F3)');
     const byDoctor = await post(DOCTOR, { action: 'save_record_metadata', patientId: PATIENT, fileName: 'x.pdf',
       fileType: 'application/pdf', s3Key: `${PATIENT}/x.pdf`, description: 'Imaging uploaded by the doctor' });
     assert.equal(byDoctor.status, 200, JSON.stringify(byDoctor.body));

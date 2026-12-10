@@ -95,7 +95,10 @@ test('Patient profile read: own record before verification, other records still 
   let user = { id: 'test-new-patient', region: 'US' };
   // Review 3 #1 and #3: admin ids on the row and a photo value naming another user's object never come back.
   const rows = { 'test-unverified': { patientId: 'test-unverified', name: 'enc-name', isIdentityVerified: false,
-      suspendedBy: 'admin-1', reactivatedBy: 'admin-2', avatar: 'patient/test-verified/id_card.jpg?x=test-unverified' },
+      suspendedBy: 'admin-1', reactivatedBy: 'admin-2', avatar: 'patient/test-verified/id_card.jpg?x=test-unverified',
+      // Review 4 F1: the erasure review records hold the reviewing administrator's id as well.
+      erasureApproval: { requestId: 'r1', decision: 'REFUSED', reviewedBy: 'admin-3', reviewedAt: '2026-12-01T00:00:00Z' },
+      erasureReviews: [{ requestId: 'r1', decision: 'REFUSED', reviewedBy: 'admin-4' }] },
     'test-verified': { patientId: 'test-verified', name: 'enc-name', isIdentityVerified: true } };
   let doctorApproved = false, relationship = false; const reads = []; const audits = [];
   mock.method(aws, 'getRegionalClient', () => ({ send: async command => {
@@ -123,6 +126,9 @@ test('Patient profile read: own record before verification, other records still 
     for (const [route, seen] of [['GET /patients/:id', body], ['profile read', profile]]) {
       assert.equal(seen.patientId, 'test-unverified', route);
       assert.equal('suspendedBy' in seen || 'reactivatedBy' in seen, false, `${route}: admin ids stay internal`);
+      assert.doesNotMatch(JSON.stringify(seen), /admin-\d/, `${route}: no administrator id anywhere in the answer`);
+      assert.equal(seen.erasureApproval.decision, 'REFUSED', `${route}: the patient still sees the decision`);
+      assert.equal(seen.erasureReviews.length, 1, route);
       assert.equal(seen.avatar, null, `${route}: another user's object is never signed as the photo`);
     }
     rows['test-unverified'].avatar = 'patient/test-unverified/profile_picture.png';
@@ -163,7 +169,8 @@ test('patient profile photo: own folder only; admin ids are not returned', async
   mock.method(aws, 'getRegionalClient', () => ({ send: async command => {
     writes.push(command.input);
     return { Attributes: { patientId: 'test-patient', avatar: command.input.ExpressionAttributeValues?.[':avatar'],
-      suspendedBy: 'admin-1', reactivatedBy: 'admin-2' } };
+      suspendedBy: 'admin-1', reactivatedBy: 'admin-2', erasureApproval: { decision: 'REFUSED', reviewedBy: 'admin-3' },
+      erasureReviews: [{ decision: 'REFUSED', reviewedBy: 'admin-4' }] } };
   } }));
   mock.method(audit, 'writeAuditLog', async (...args) => { audits.push(args[2]); });
   const app = express(); app.use(express.json());
@@ -192,6 +199,7 @@ test('patient profile photo: own folder only; admin ids are not returned', async
       assert.equal(saved.status, 200, JSON.stringify(saved.body));
       assert.equal(writes.at(-1).ExpressionAttributeValues[':avatar'], stored);
       assert.equal('suspendedBy' in saved.body.profile || 'reactivatedBy' in saved.body.profile, false, 'admin ids stay internal');
+      assert.doesNotMatch(JSON.stringify(saved.body), /admin-\d/, 'no administrator id anywhere in the answer (review 4 F1)');
     }
     writes.length = 0;
     const external = await put({ avatar: 'test-patient-initials', preferences: { theme: 'dark' } });

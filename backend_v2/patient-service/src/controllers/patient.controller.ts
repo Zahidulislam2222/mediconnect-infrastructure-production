@@ -258,7 +258,22 @@ function withoutAdminIds<T extends Record<string, any> | undefined>(row: T): T {
     if (!row) return row;
     const copy: Record<string, any> = { ...row };
     for (const field of ADMIN_ID_FIELDS) delete copy[field];
+    // Review 4 F1: the erasure review records carry the reviewing administrator's id (reviewErasure).
+    if (copy.erasureApproval) copy.erasureApproval = withoutReviewer(copy.erasureApproval);
+    if (Array.isArray(copy.erasureReviews)) copy.erasureReviews = copy.erasureReviews.map(withoutReviewer);
     return copy as T;
+}
+function withoutReviewer(review: unknown): unknown {
+    if (!review || typeof review !== 'object') return review;
+    const copy: Record<string, unknown> = { ...(review as Record<string, unknown>) };
+    delete copy.reviewedBy;
+    return copy;
+}
+/** The patient's own subscription row without the administrator's id an admin freeze records on it (review 4 F2). */
+function withoutSubscriptionAdminId(row: Record<string, any>): Record<string, any> {
+    const copy = { ...row };
+    delete copy.adminFrozenBy;
+    return copy;
 }
 
 export const getProfile = catchAsync(async (req: Request, res: Response) => {
@@ -1504,7 +1519,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     let subscriptions: Record<string, unknown>[] = [];
     try {
         const r = await dynamicDb.send(new GetCommand({ TableName: setting("TABLE_SUBSCRIPTIONS"), Key: { patientId: userId }, ConsistentRead: true }));
-        subscriptions = r.Item ? [portableValue(r.Item) as Record<string, unknown>] : [];
+        subscriptions = r.Item ? [portableValue(withoutSubscriptionAdminId(r.Item)) as Record<string, unknown>] : [];
     }
     catch {
         throw new Error("PRIVACY_EXPORT_INCOMPLETE");
