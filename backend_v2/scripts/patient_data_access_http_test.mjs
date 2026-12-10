@@ -127,7 +127,9 @@ test('Patient profile read: own record before verification, other records still 
       assert.equal(seen.patientId, 'test-unverified', route);
       assert.equal('suspendedBy' in seen || 'reactivatedBy' in seen, false, `${route}: admin ids stay internal`);
       assert.doesNotMatch(JSON.stringify(seen), /admin-\d/, `${route}: no administrator id anywhere in the answer`);
-      assert.equal(seen.erasureApproval.decision, 'REFUSED', `${route}: the patient still sees the decision`);
+      assert.deepEqual(seen.erasureApproval, { requestId: 'r1', decision: 'REFUSED', reviewedAt: '2026-12-01T00:00:00Z' },
+        `${route}: the patient still sees the decision, only the reviewer id is removed`);
+      assert.deepEqual(seen.erasureReviews, [{ requestId: 'r1', decision: 'REFUSED' }], route);
       assert.equal(seen.erasureReviews.length, 1, route);
       assert.equal(seen.avatar, null, `${route}: another user's object is never signed as the photo`);
     }
@@ -157,6 +159,25 @@ test('Patient profile read: own record before verification, other records still 
     assert.equal((await read('test-verified')).status, 403, 'approved doctor without a relationship');
     relationship = true;
     assert.equal((await read('test-verified')).status, 200, 'approved doctor with a relationship');
+  } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
+});
+
+// Phase 4 review 5: the list of a patient's record links (readable by the patient) does not name the staff member
+// who linked the records.
+test('record links: the linking staff id is not returned', async () => {
+  const { getPatientLinks } = require('./dist/patient-service/src/modules/clinical/mpi.controller.js');
+  mock.method(aws, 'getRegionalClient', () => ({ send: async () => ({ Items: [{ linkId: 'l1', linkType: 'duplicate', status: 'active',
+    sourcePatientId: 'test-patient', targetPatientId: 'test-patient-2', linkedBy: 'admin-9', createdAt: '2026-12-01T00:00:00Z' }] }) }));
+  const app = express(); app.use((req, _res, next) => { req.user = { id: 'test-patient', region: 'US' }; next(); });
+  app.get('/mpi/links/:patientId', getPatientLinks);
+  const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/mpi/links/test-patient`, { headers: { 'x-user-region': 'US' } });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.deepEqual(body.entry, [{ linkId: 'l1', type: 'duplicate', status: 'active', source: { reference: 'Patient/test-patient' },
+      target: { reference: 'Patient/test-patient-2' }, createdAt: '2026-12-01T00:00:00Z' }]);
+    assert.doesNotMatch(JSON.stringify(body), /admin-9/);
   } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
 });
 

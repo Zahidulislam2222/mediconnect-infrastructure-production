@@ -119,6 +119,8 @@ function seedRow(table, owner) {
   const row = { patientId: owner, senderId: owner, recipientId: 'test-clinician', participantIds: [owner, 'test-clinician'],
     sourcePatientId: owner, targetPatientId: `${owner}-linked`, subject: `Patient/${owner}` };
   if (table === LIVE_TABLES.TABLE_GRAPH) Object.assign(row, { PK: `PATIENT#${owner}`, SK: 'DOCTOR#test-clinician' });
+  // Review 5: a record link names the staff member who made it.
+  if (table === LIVE_TABLES.TABLE_MPI) Object.assign(row, { linkedBy: 'test-admin-6', linkType: 'duplicate' });
   const schema = SCHEMA[table];
   for (const attribute of [...schema.key, ...Object.values(schema.indexes)]) {
     if (row[attribute] === undefined) row[attribute] = `test-${attribute}-${owner}`;
@@ -133,7 +135,9 @@ async function scenario(run, { approved }) {
   const row = { patientId: PATIENT, name: 'Synthetic Person', isIdentityVerified: true, suspendedBy: 'test-admin-1', reactivatedBy: 'test-admin-2',
     erasureReviews: [{ requestId: 'older-request', decision: 'REFUSED', reviewedBy: 'test-admin-3' }],
     ...(approved ? { erasure: { requestId, requestedAt: new Date().toISOString(), completed: [], state: 'REVIEW_REQUIRED' },
-      erasureApproval: { requestId, decision: 'APPROVED', reviewedBy: 'test-admin-4', policyVersion: process.env.PRIVACY_POLICY_VERSION, retainedCategories: ['medical', 'financial', 'audit', 'consent'] } } : {}) };
+      erasureApproval: { requestId, decision: 'APPROVED', reviewedBy: 'test-admin-4', policyVersion: process.env.PRIVACY_POLICY_VERSION, retainedCategories: ['medical', 'financial', 'audit', 'consent'] } }
+      // Review 5 nit: the export scenario (not approved) carries a refused decision with its reviewer too.
+      : { erasureApproval: { requestId: 'refused-request', decision: 'REFUSED', reviewedBy: 'test-admin-4' } }) };
   const commands = [];
   const rejected = [];
   // Every table the service names (except UNSEEDED) holds one row of this patient and one of another patient.
@@ -225,6 +229,7 @@ test('export reads every patient table the way its live schema allows and return
     const decoded = bundle.entry.map(({ resource }) => Buffer.from(resource.data, 'base64').toString('utf8')).join('\n');
     assert.ok(decoded.includes(PATIENT), 'this patient rows exported');
     assert.ok(!decoded.includes(OTHER), 'no other patient rows exported');
+    assert.ok(decoded.includes('refused-request') && decoded.includes(`${PATIENT}-linked`), 'the refused decision and the record link are exported');
     assert.ok(decoded.includes('Synthetic Person') && decoded.includes('older-request') && decoded.includes('adminFrozenAt'),
       'the patient row, its review history and the subscription are exported');
     assert.doesNotMatch(decoded, /test-admin-\d/, 'no administrator id anywhere in the export (reviews 3 #1, 4 F1-F2)');

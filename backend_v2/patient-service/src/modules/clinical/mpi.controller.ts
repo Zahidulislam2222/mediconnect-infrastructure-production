@@ -322,7 +322,8 @@ export const getPatientLinks = async (req: Request, res: Response) => {
             status: l.status,
             source: { reference: `Patient/${l.sourcePatientId}` },
             target: { reference: `Patient/${l.targetPatientId}` },
-            linkedBy: l.linkedBy,
+            // Review 5: linkedBy is the id of the doctor or administrator who linked the records; the patient can
+            // read this list, so the id stays in the audit log (MPI_LINK_CREATED) and is not returned here.
             createdAt: l.createdAt,
         }));
 

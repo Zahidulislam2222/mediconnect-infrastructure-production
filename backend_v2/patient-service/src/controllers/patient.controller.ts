@@ -1660,7 +1660,8 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     let mpiLinks: any[] = [];
     try {
         const r = await dynamicDb.send(new ScanCommand({ TableName: patientRowsTableName(PATIENT_ROWS_TABLES.mpiLinks), FilterExpression: 'sourcePatientId = :pid OR targetPatientId = :pid', ExpressionAttributeValues: { ':pid': userId }, ConsistentRead: true }));
-        mpiLinks = r.Items || [];
+        // Review 5: a link row names the staff member (doctor or administrator) who made it; not exported.
+        mpiLinks = (r.Items || []).map((link: Record<string, any>) => { const copy = { ...link }; delete copy.linkedBy; return copy; });
     }
     catch {
         throw new Error("PRIVACY_EXPORT_INCOMPLETE");
