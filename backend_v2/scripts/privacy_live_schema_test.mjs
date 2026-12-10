@@ -229,7 +229,8 @@ test('export reads every patient table the way its live schema allows and return
     const decoded = bundle.entry.map(({ resource }) => Buffer.from(resource.data, 'base64').toString('utf8')).join('\n');
     assert.ok(decoded.includes(PATIENT), 'this patient rows exported');
     assert.ok(!decoded.includes(OTHER), 'no other patient rows exported');
-    assert.ok(decoded.includes('refused-request') && decoded.includes(`${PATIENT}-linked`), 'the refused decision and the record link are exported');
+    assert.ok(decoded.includes('refused-request') && decoded.includes(`test-mpiId-${PATIENT}`),
+      'the refused decision and the record link (its own key, review 6) are exported');
     assert.ok(decoded.includes('Synthetic Person') && decoded.includes('older-request') && decoded.includes('adminFrozenAt'),
       'the patient row, its review history and the subscription are exported');
     assert.doesNotMatch(decoded, /test-admin-\d/, 'no administrator id anywhere in the export (reviews 3 #1, 4 F1-F2)');
