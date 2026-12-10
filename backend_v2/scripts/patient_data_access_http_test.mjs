@@ -93,7 +93,9 @@ test('Patient profile read: own record before verification, other records still 
   const controller = require('./dist/patient-service/src/controllers/patient.controller.js');
   const crypto = require('./dist/shared/kms-crypto.js');
   let user = { id: 'test-new-patient', region: 'US' };
-  const rows = { 'test-unverified': { patientId: 'test-unverified', name: 'enc-name', isIdentityVerified: false },
+  // Review 3 #1 and #3: admin ids on the row and a photo value naming another user's object never come back.
+  const rows = { 'test-unverified': { patientId: 'test-unverified', name: 'enc-name', isIdentityVerified: false,
+      suspendedBy: 'admin-1', reactivatedBy: 'admin-2', avatar: 'patient/test-verified/id_card.jpg?x=test-unverified' },
     'test-verified': { patientId: 'test-verified', name: 'enc-name', isIdentityVerified: true } };
   let doctorApproved = false, relationship = false; const reads = []; const audits = [];
   mock.method(aws, 'getRegionalClient', () => ({ send: async command => {
@@ -103,9 +105,13 @@ test('Patient profile read: own record before verification, other records still 
     reads.push(Key.patientId); return { Item: rows[Key.patientId] ? { ...rows[Key.patientId] } : undefined };
   } }));
   mock.method(crypto, 'decryptPHI', async fields => Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, v && 'Synthetic Name'])));
+  // A real client with synthetic static keys: signing is local, so an own photo really yields a signed link.
+  const { S3Client } = require('@aws-sdk/client-s3');
+  mock.method(aws, 'getRegionalS3Client', () => new S3Client({ region: 'us-east-1', credentials: { accessKeyId: 'test-access-key', secretAccessKey: 'test-secret' } }));
   mock.method(audit, 'writeAuditLog', async (actor, subject, action) => { audits.push(`${actor}>${subject}:${action}`); });
   const app = express(); app.use((req, _res, next) => { req.user = user; next(); });
   app.get('/patients/:id', controller.getPatientById);
+  app.get('/profile/:id', controller.getProfile);
   const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
   const read = id => fetch(`http://127.0.0.1:${server.address().port}/patients/${id}`, { headers: { 'x-user-region': 'US' } });
   try {
@@ -113,6 +119,18 @@ test('Patient profile read: own record before verification, other records still 
     user = { id: 'test-unverified', region: 'US' };
     const own = await read('test-unverified'); assert.equal(own.status, 200);
     const body = await own.json(); assert.equal(body.isIdentityVerified, false); assert.equal(body.name, 'Synthetic Name');
+    const profile = await (await fetch(`http://127.0.0.1:${server.address().port}/profile/test-unverified`, { headers: { 'x-user-region': 'US' } })).json();
+    for (const [route, seen] of [['GET /patients/:id', body], ['profile read', profile]]) {
+      assert.equal(seen.patientId, 'test-unverified', route);
+      assert.equal('suspendedBy' in seen || 'reactivatedBy' in seen, false, `${route}: admin ids stay internal`);
+      assert.equal(seen.avatar, null, `${route}: another user's object is never signed as the photo`);
+    }
+    rows['test-unverified'].avatar = 'patient/test-unverified/profile_picture.png';
+    const ownPhoto = await (await read('test-unverified')).json();
+    assert.match(String(ownPhoto.avatar), /\/patient\/test-unverified\/profile_picture\.png\?.*X-Amz-Signature=/, 'the own photo is signed');
+    rows['test-unverified'].avatar = 'https://photos.example/a.jpg';
+    assert.equal((await (await read('test-unverified')).json()).avatar, 'https://photos.example/a.jpg', 'an older external URL is returned as stored');
+    delete rows['test-unverified'].avatar;
     assert.ok(audits.includes('test-unverified>test-unverified:READ_PATIENT_BY_ID'), 'own read is audited');
     reads.length = 0;
     assert.equal((await read('test-verified')).status, 403, 'unverified patient cannot read another patient');
@@ -166,7 +184,7 @@ test('patient profile photo: own folder only; admin ids are not returned', async
       assert.equal(refused.status, 403, `${avatar}: ${JSON.stringify(refused.body)}`);
       assert.equal(writes.length, 0, `${avatar}: nothing written`);
     }
-    assert.ok(audits.every(action => action === 'SPOOF_ATTEMPT'));
+    assert.deepEqual(audits, Array(4).fill('SPOOF_ATTEMPT'), 'each refusal is audited (review 3 #4)');
     for (const [avatar, stored] of [['patient/test-patient/profile_picture.png', 'patient/test-patient/profile_picture.png'],
       ['https://bucket.example/patient/test-patient/profile_picture.jpg?X-Amz-Signature=1', 'patient/test-patient/profile_picture.jpg']]) {
       writes.length = 0;

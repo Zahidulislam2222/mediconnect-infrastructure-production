@@ -21,7 +21,7 @@ import { GoogleAuth } from "google-auth-library";
 
 // Shared Utilities
 import { safeLog, safeError } from '../../../shared/logger';
-import { ownAvatarKey } from '../../../shared/avatar-key';
+import { ownAvatarKey, readableAvatar } from '../../../shared/avatar-key';
 import { writeAuditLog } from '../../../shared/audit';
 import { encryptPHI, decryptPHI, decryptToken } from '../../../shared/kms-crypto';
 import axios from 'axios';
@@ -72,16 +72,12 @@ export const extractRegion = (req: Request): string => requestJurisdiction(req);
  * Generates a temporary signed URL for viewing private S3 avatars.
  * 🟢 HIPAA 2026 Standard: PHI links must expire in 15 minutes (900s).
  */
-async function signAvatarUrl(avatarKey: string | null, region: string): Promise<string | null> {
-    if (!avatarKey) return null;
-
-    let finalKey = avatarKey;
-
-    if (avatarKey.startsWith('http')) {
-        const match = avatarKey.match(/(patient|doctor)\/[a-zA-Z0-9-]+\/[^?]+/);
-        if (match) finalKey = match[0]; 
-        else return avatarKey;
-    }
+async function signAvatarUrl(avatarKey: string | null, region: string, ownerId: string): Promise<string | null> {
+    // Review 3 #3: only the row owner's own single-folder object is ever signed (see readableAvatar).
+    const readable = readableAvatar('patient', ownerId, avatarKey);
+    if (readable.kind === 'none') return null;
+    if (readable.kind === 'external') return readable.url;
+    const finalKey = readable.key;
 
     try {
         const regionalS3 = getRegionalS3Client(region);
@@ -300,7 +296,7 @@ export const getProfile = catchAsync(async (req: Request, res: Response) => {
         if (decrypted.email) response.Item.email = decrypted.email;
     } catch { return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'Protected data is temporarily unavailable.' }); }
 
-    response.Item.avatar = await signAvatarUrl(response.Item.avatar, region);
+    response.Item.avatar = await signAvatarUrl(response.Item.avatar, region, targetId);
 
     await writeAuditLog(requesterId, targetId, "READ_PROFILE", "Profile accessed", {
         role: isDoctor ? "doctor" : "patient",
@@ -1382,10 +1378,11 @@ export const getPatientById = catchAsync(async (req: Request, res: Response) => 
         if (decrypted.email) response.Item.email = decrypted.email;
     } catch { return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'Protected data is temporarily unavailable.' }); }
 
-    response.Item.avatar = await signAvatarUrl(response.Item.avatar, region);
+    response.Item.avatar = await signAvatarUrl(response.Item.avatar, region, requestedId);
 
     await writeAuditLog(requesterId, requestedId, "READ_PATIENT_BY_ID", "Authorized medical record accessed", { region, role: isDoctor ? 'doctor' : 'patient' });
-    res.json(response.Item);
+    // Review 3 #1: the same row as getProfile, so the same admin ids stay internal.
+    res.json(withoutAdminIds(response.Item));
 });
 
 /**
@@ -1748,7 +1745,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
 
     // Build FHIR Bundle for data portability
-    const exportBundle = createPortabilityBundle({ patient: patientData, appointments, vitals, allergies, immunizations, carePlans, prescriptions, labOrders, referrals, consentLedger, transactions, subscriptions, reconciliations, chatHistory, chatbotSessions, chatbotUsage, auditHistory, sdohAssessments, healthRecords, eligibilityChecks, priorAuths, emergencyAccessLogs, graphData, videoSessions, bluebuttonConnections, reminders, hl7Messages, mpiLinks, ecrReports, elrReports, dicomStudies, symptomLogs, bigqueryVitals });
+    const exportBundle = createPortabilityBundle({ patient: withoutAdminIds(patientData), appointments, vitals, allergies, immunizations, carePlans, prescriptions, labOrders, referrals, consentLedger, transactions, subscriptions, reconciliations, chatHistory, chatbotSessions, chatbotUsage, auditHistory, sdohAssessments, healthRecords, eligibilityChecks, priorAuths, emergencyAccessLogs, graphData, videoSessions, bluebuttonConnections, reminders, hl7Messages, mpiLinks, ecrReports, elrReports, dicomStudies, symptomLogs, bigqueryVitals });
 await writeAuditLog(userId, userId, "GDPR_DATA_EXPORT", "Patient exported personal data", { region, ipAddress: req.ip, requirePersistence: true });
     // SOC 2 P1: Mark exported data with integrity hash
     const exportHash = createHash('sha256').update(JSON.stringify(exportBundle)).digest('hex');

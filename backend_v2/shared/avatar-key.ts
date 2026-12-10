@@ -24,3 +24,18 @@ export function ownAvatarKey(folder: 'doctor' | 'patient', ownerId: string, valu
     if (!name || name.includes('/') || name.includes('..')) return { kind: 'refused' };
     return { kind: 'own', key };
 }
+
+/**
+ * What a profile read may hand out for a stored photo value (Phase 4 review 3 #3). A row saved under the older
+ * "contains my id" rule can name another user's object, so the own-folder rule applies on the way out as well:
+ * only an object directly in the row owner's folder is signed. `external` is an older non-S3 URL, returned as stored.
+ */
+export type ReadableAvatar = { kind: 'own'; key: string } | { kind: 'external'; url: string } | { kind: 'none' };
+
+export function readableAvatar(folder: 'doctor' | 'patient', ownerId: string, stored: unknown): ReadableAvatar {
+    if (typeof stored !== 'string' || !stored) return { kind: 'none' };
+    const decision = ownAvatarKey(folder, ownerId, stored);
+    if (decision.kind === 'own') return decision;
+    if (decision.kind === 'not-a-key' && /^https?:\/\//i.test(stored)) return { kind: 'external', url: stored };
+    return { kind: 'none' };
+}

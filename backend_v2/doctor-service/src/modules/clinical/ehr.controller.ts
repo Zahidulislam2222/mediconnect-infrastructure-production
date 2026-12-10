@@ -263,7 +263,8 @@ export const handleEhrAction = async (req: Request, res: Response) => {
                     }
                 }));
 
-                await writeAuditLog(authUser.sub, patientId, "UPLOAD_FILE", `File: ${fName} saved`, { region: userRegion, ipAddress: req.ip });
+                // Review 3 #2: like the upload-link audit above, the record is named by its id; a file name can carry PHI.
+                await writeAuditLog(authUser.sub, patientId, "UPLOAD_FILE", `Record: ${recordId} (${fileType})`, { region: userRegion, ipAddress: req.ip });
                 return res.json({ success: true, recordId });
 }
 

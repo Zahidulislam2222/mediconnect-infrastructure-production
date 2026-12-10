@@ -20,7 +20,7 @@ import { SendEmailCommand } from "@aws-sdk/client-ses";
 import { AdminDeleteUserCommand } from "@aws-sdk/client-cognito-identity-provider";
 import { createHash, randomUUID } from 'crypto';
 import { safeLog, safeError } from '../../../shared/logger';
-import { ownAvatarKey } from '../../../shared/avatar-key';
+import { ownAvatarKey, readableAvatar } from '../../../shared/avatar-key';
 import { publishEvent, EventType } from '../../../shared/event-bus';
 import { TABLE_NAMES, requiredEnv, requiredPositiveInteger, setting } from '../../../shared/settings';
 
@@ -36,17 +36,12 @@ const catchAsync = (fn: any) => (req: Request, res: Response, next: NextFunction
 
 export const extractRegion = (req: Request): string => requestJurisdiction(req);
 
-async function signAvatarUrl(avatarKey: string | null, region: string): Promise<string | null> {
-    if (!avatarKey) return null;
-
-    let finalKey = avatarKey;
-
-    if (avatarKey.startsWith('http')) {
-
-        const match = avatarKey.match(/(patient|doctor)\/[a-zA-Z0-9-]+\/[^?]+/);
-        if (match) finalKey = match[0];
-        else return avatarKey;
-    }
+async function signAvatarUrl(avatarKey: string | null, region: string, ownerId: string): Promise<string | null> {
+    // Review 3 #3: only the row owner's own single-folder object is ever signed (see readableAvatar).
+    const readable = readableAvatar('doctor', ownerId, avatarKey);
+    if (readable.kind === 'none') return null;
+    if (readable.kind === 'external') return readable.url;
+    const finalKey = readable.key;
 
     try {
         const regionalS3 = getRegionalS3Client(region);
@@ -503,7 +498,7 @@ export const getDoctor = catchAsync(async (req: Request, res: Response) => {
 
     let body: Record<string, any>;
     if (isOwner) {
-        body = withoutInternalFields({ ...doctor, name, avatar: await signAvatarUrl(doctor.avatar, region) });
+        body = withoutInternalFields({ ...doctor, name, avatar: await signAvatarUrl(doctor.avatar, region, doctor.doctorId) });
         if (!body.practitionerRole && body.resource) body.practitionerRole = practitionerRoleOf(body as any);
     } else {
         const card = await publicDoctorCard(doctor, name, region);
@@ -784,7 +779,9 @@ export const verifyDiploma = catchAsync(async (req: Request, res: Response) => {
 
     const userCheck = await docClient.send(new GetCommand({
         TableName: CONFIG.DYNAMO_TABLE,
-        Key: { doctorId: id }
+        Key: { doctorId: id },
+        // Review 3 #5: the suspension check below gates a paid document analysis, so it reads current state.
+        ConsistentRead: true
     }));
 
     if (isErasedRow(userCheck.Item)) {
@@ -798,11 +795,14 @@ export const verifyDiploma = catchAsync(async (req: Request, res: Response) => {
     if (bucketName !== ownBucket || typeof s3Key !== 'string' || !isOwnDiplomaKey(id, s3Key) || typeof expectedName !== 'string' || !expectedName.trim()) {
         return res.status(400).json({ error: "Invalid diploma upload" });
     }
+    // Review 3 #5: the first name is taken after trimming (" x" used to give an empty token that matches any text).
+    const expectedFirstName = expectedName.trim().split(/\s+/)[0].toLowerCase();
     // A suspended doctor is refused before the paid document analysis runs (the write below stays fenced as well).
     if (userCheck.Item?.verificationStatus === SUSPENDED_STATUS) return res.status(409).json(SUSPENDED_ANSWER);
 
     const command = new AnalyzeDocumentCommand({
-        Document: { S3Object: { Bucket: bucketName, Name: s3Key } },
+        // The bucket is the server's own value (equal to the checked body value), never the client's string.
+        Document: { S3Object: { Bucket: ownBucket, Name: s3Key } },
         FeatureTypes:["QUERIES"],
         QueriesConfig: {
             Queries:[
@@ -817,7 +817,7 @@ export const verifyDiploma = catchAsync(async (req: Request, res: Response) => {
         const response = await regionalTextract.send(command);
 
         const fullOcrText = response.Blocks?.filter((b: any) => b.BlockType === 'LINE').map((b: any) => b.Text).join(" ") || "";
-        const nameMatched = fullOcrText.toLowerCase().includes(expectedName.toLowerCase().split(' ')[0]);
+        const nameMatched = fullOcrText.toLowerCase().includes(expectedFirstName);
 
         const medicalKeywords =["Doctor", "Medicine", "Surgeon", "Medical", "Physician", "MD", "License"];
         const hasMedicalContext = medicalKeywords.some(k => fullOcrText.includes(k));
@@ -835,7 +835,7 @@ export const verifyDiploma = catchAsync(async (req: Request, res: Response) => {
                     ":v": isLegit,
                     ":o": false,
                     ":s": status,
-                    ":u": `s3://${bucketName}/${s3Key}`,
+                    ":u": `s3://${ownBucket}/${s3Key}`,
                     ":txt": fullOcrText.substring(0, 500),
                     ":erasedStatus": ERASED_STATUS,
                     ":suspendedStatus": SUSPENDED_STATUS

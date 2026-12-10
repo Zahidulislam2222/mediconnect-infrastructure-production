@@ -292,7 +292,7 @@ function app(routes) {
   server.use(express.json());
   server.use((req, _res, next) => {
     const id = req.get('x-test-user');
-    req.user = { id, sub: id, region: 'us-east-1', isDoctor: id !== PATIENT && id !== OUTSIDER && id !== ADMIN, isAdmin: id === ADMIN };
+    req.user = { id, sub: id, region: req.get('x-test-region') || 'us-east-1', isDoctor: id !== PATIENT && id !== OUTSIDER && id !== ADMIN, isAdmin: id === ADMIN };
     next();
   });
   for (const [method, path, ...handlers] of routes) server[method](path, ...handlers);
@@ -300,11 +300,12 @@ function app(routes) {
   server.use((_err, _req, res, _next) => res.status(500).json({ error: 'Internal Server Error' }));
   return server;
 }
-async function call(server, method, path, user, body) {
+async function call(server, method, path, user, body, region) {
   const listener = server.listen(0, '127.0.0.1'); await once(listener, 'listening');
   try {
     const response = await fetch(`http://127.0.0.1:${listener.address().port}${path}`, {
-      method, headers: { 'content-type': 'application/json', 'x-test-user': user }, body: body && JSON.stringify(body),
+      method, headers: { 'content-type': 'application/json', 'x-test-user': user, ...(region ? { 'x-test-region': region } : {}) },
+      body: body && JSON.stringify(body),
     });
     return { status: response.status, body: await response.json() };
   } finally { listener.close(); }
@@ -517,6 +518,10 @@ test('POST /ehr through the real doctor-service router: validation keeps every f
     const stored = rowsOf(LIVE.TABLE_EHR).find(row => row.s3Key === `${PATIENT}/scan.pdf`);
     assert.ok(stored, 's3Key survives validation and is stored');
     assert.equal(stored.description, 'Self-uploaded');
+    // Review 3 #2: the audit names the new record by its id and type, never by the client's file name.
+    const uploadAudits = services[0].audit.writeAuditLog.mock.calls.map(entry => entry.arguments).filter(args => args[2] === 'UPLOAD_FILE');
+    assert.equal(uploadAudits.length, 1, 'the saved upload is audited once');
+    assert.equal(uploadAudits[0][3], `Record: ${stored.recordId} (application/pdf)`);
     const byDoctor = await post(DOCTOR, { action: 'save_record_metadata', patientId: PATIENT, fileName: 'x.pdf',
       fileType: 'application/pdf', s3Key: `${PATIENT}/x.pdf`, description: 'Imaging uploaded by the doctor' });
     assert.equal(byDoctor.status, 200, JSON.stringify(byDoctor.body));
@@ -767,6 +772,85 @@ test('review 2: own-folder photo only, approved closure kept, own diploma only, 
   }
   for (const field of ['closureStatus', 'statusBeforeClosure', 'closureApprovedBy', 'closureRejectedBy', 'reactivatedBy']) delete doctor[field];
   Object.assign(doctor, { verificationStatus: 'APPROVED' });
+});
+
+// Phase 4 review 3: #3 a stored photo value naming another user's object is never signed on a profile read;
+// #4 the closure write itself refuses an approval that landed after the handler's read, and the EU diploma bucket is
+// this region's bucket; #5 the diploma check reads current state and takes the name after trimming.
+test('review 3: stored photo of another user is not signed; closure write fenced; diploma bucket, name token, fresh read', async () => {
+  const doctor = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(row => row.doctorId === DOCTOR);
+  Object.assign(doctor, { verificationStatus: 'APPROVED', isIdentityVerified: true, resource: { resourceType: 'Practitioner', id: DOCTOR } });
+  const { S3Client } = doctorRequire('@aws-sdk/client-s3');
+  // A real client with synthetic static keys: signing is local, so an own photo really yields a signed link.
+  mock.method(services[0].aws, 'getRegionalS3Client', () => new S3Client({ region: 'us-east-1',
+    credentials: { accessKeyId: 'test-access-key', secretAccessKey: 'test-secret' } }));
+  const gets = [];
+  services[0].aws.getRegionalClient.mock.mockImplementation(() => ({ send: async command => {
+    if (command.constructor.name === 'GetCommand') gets.push(command.input);
+    return execute(command);
+  } }));
+  const server = app([
+    ['get', '/doctors/:id', doctorController.getDoctor],
+    ['post', '/doctors/:id/verify-diploma', doctorController.verifyDiploma],
+    ['post', '/doctors/:id/request-closure', doctorController.requestDoctorClosure],
+  ]);
+
+  for (const avatar of [`doctor/${TARGET}/id_card.jpg`, `https://bucket.example/doctor/${TARGET}/id_card.jpg?x=${DOCTOR}`,
+    `patient/${DOCTOR}/profile_picture.jpg`, `doctor/${DOCTOR}/sub/x.jpg`, 'some/other/key.jpg']) {
+    doctor.avatar = avatar;
+    const own = await call(server, 'GET', `/doctors/${DOCTOR}`, DOCTOR);
+    assert.equal(own.status, 200, JSON.stringify(own.body));
+    assert.equal(own.body.avatar, null, `${avatar}: never signed`);
+  }
+  doctor.avatar = `doctor/${DOCTOR}/profile_picture.png`;
+  const mine = await call(server, 'GET', `/doctors/${DOCTOR}`, DOCTOR);
+  assert.match(String(mine.body.avatar), new RegExp(`/doctor/${DOCTOR}/profile_picture\\.png\\?.*X-Amz-Signature=`), 'the own photo is signed');
+  doctor.avatar = 'https://photos.example/a.jpg';
+  assert.equal((await call(server, 'GET', `/doctors/${DOCTOR}`, DOCTOR)).body.avatar, 'https://photos.example/a.jpg',
+    'an older external URL is returned as stored');
+  delete doctor.avatar;
+
+  const { TextractClient } = doctorRequire('@aws-sdk/client-textract');
+  const analysed = [];
+  mock.method(TextractClient.prototype, 'send', async command => {
+    analysed.push(command.input.Document.S3Object);
+    return { Blocks: [{ BlockType: 'LINE', Text: 'Mehz Doctor of Medicine' }] };
+  });
+  const diploma = (body, region) => call(server, 'POST', `/doctors/${DOCTOR}/verify-diploma`, DOCTOR,
+    { s3Key: `doctor/${DOCTOR}/diploma.pdf`, bucketName: process.env.BUCKET_NAME, expectedName: 'Mehz', ...body }, region);
+  gets.length = 0;
+  const otherName = await diploma({ expectedName: ' Zed Example' });
+  assert.equal(otherName.status, 200, JSON.stringify(otherName.body));
+  assert.equal(otherName.body.verified, false, 'a leading space no longer makes the name match any document');
+  assert.equal(doctor.verificationStatus, 'REJECTED_AUTO');
+  assert.equal(gets.find(input => input.TableName === LIVE.DYNAMO_TABLE_DOCTORS).ConsistentRead, true,
+    'the suspension check before the paid analysis reads current state');
+  Object.assign(doctor, { verificationStatus: 'APPROVED' });
+  const named = await diploma({ expectedName: '  mehz Example ' });
+  assert.equal(named.body.verified, true, JSON.stringify(named.body));
+  assert.equal(doctor.verificationStatus, 'PENDING_OFFICER_APPROVAL');
+
+  Object.assign(doctor, { verificationStatus: 'APPROVED' });
+  analysed.length = 0;
+  const usBucketInEu = await diploma({}, 'eu-central-1');
+  assert.equal(usBucketInEu.status, 400, 'the US bucket is not this region\'s bucket for an EU request');
+  assert.equal(analysed.length, 0, 'nothing analysed for the wrong bucket');
+  const eu = await diploma({ bucketName: `${process.env.BUCKET_NAME}-eu` }, 'eu-central-1');
+  assert.equal(eu.status, 200, JSON.stringify(eu.body));
+  assert.deepEqual(analysed, [{ Bucket: `${process.env.BUCKET_NAME}-eu`, Name: `doctor/${DOCTOR}/diploma.pdf` }]);
+
+  // The admin's approval lands between this request's row read and its write: the write's own condition refuses.
+  Object.assign(doctor, { verificationStatus: 'APPROVED' });
+  delete doctor.closureStatus; delete doctor.statusBeforeClosure;
+  beforeUpdate = input => {
+    if (input.TableName === LIVE.DYNAMO_TABLE_DOCTORS && /closureStatus = :p/.test(input.UpdateExpression)) doctor.closureStatus = 'APPROVED_FOR_DELETION';
+  };
+  const raced = await call(server, 'POST', `/doctors/${DOCTOR}/request-closure`, DOCTOR, {});
+  beforeUpdate = undefined;
+  assert.equal(raced.status, 409, JSON.stringify(raced.body));
+  assert.equal(doctor.closureStatus, 'APPROVED_FOR_DELETION', 'the approval is kept');
+  assert.equal(doctor.verificationStatus, 'APPROVED', 'the refused request changed nothing');
+  assert.equal('statusBeforeClosure' in doctor, false, 'no status to restore was recorded');
 });
 
 test('doctor erasure: a failed first write stops before any sweep or account deletion (503, nothing changed)', async () => {

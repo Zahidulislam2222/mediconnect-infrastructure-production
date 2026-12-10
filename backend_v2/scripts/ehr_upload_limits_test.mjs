@@ -20,17 +20,22 @@ const { getUploadUrl } = require('./dist/doctor-service/src/modules/clinical/ehr
 function invoke(body) {
   mock.method(aws, 'getRegionalS3Client', () => new S3Client({ region: 'us-east-1', credentials: { accessKeyId: 'test-access-key', secretAccessKey: 'test-secret' } }));
   mock.method(access, 'requirePatientClinicalAccess', async () => true);
-  mock.method(audit, 'writeAuditLog', async () => undefined);
+  const audits = [];
+  mock.method(audit, 'writeAuditLog', async (...args) => { audits.push(args); });
   return new Promise((resolve, reject) => {
-    const res = { statusCode: 200, status(code) { this.statusCode = code; return this; }, json(payload) { resolve({ status: this.statusCode, body: payload }); } };
+    const res = { statusCode: 200, status(code) { this.statusCode = code; return this; }, json(payload) { resolve({ status: this.statusCode, body: payload, audits }); } };
     getUploadUrl({ body, user: { sub: 'test-patient', region: 'us-east-1' }, headers: {}, ip: '127.0.0.1', get: () => undefined }, res).catch(reject);
   }).finally(() => mock.restoreAll());
 }
 const signed = url => new URL(url).searchParams.get('X-Amz-SignedHeaders').split(';');
 
 test('an allowlisted type with its size gets a link that signs both', async () => {
-  const { status, body } = await invoke({ patientId: 'test-patient', fileName: 'lab result (1).pdf', fileType: 'application/pdf', fileSize: 1024 });
+  const { status, body, audits } = await invoke({ patientId: 'test-patient', fileName: 'lab result (1).pdf', fileType: 'application/pdf', fileSize: 1024 });
   assert.equal(status, 200, JSON.stringify(body));
+  // Reviews 2 #7 and 3 #2: the audit names the object by its random id and type; a file name can carry PHI.
+  assert.equal(audits.length, 1);
+  assert.match(audits[0][3], /^Object: [0-9a-f-]{36} \(application\/pdf\)$/);
+  assert.doesNotMatch(JSON.stringify(audits), /lab|result/);
   assert.deepEqual(signed(body.uploadUrl).sort(), ['content-length', 'content-type', 'host']);
   assert.match(body.s3Key, /^test-patient\/[0-9a-f-]{36}-lab_result__1_\.pdf$/, 'the file name is reduced to safe characters');
 });

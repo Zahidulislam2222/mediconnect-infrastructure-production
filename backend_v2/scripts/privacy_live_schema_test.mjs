@@ -130,7 +130,7 @@ const keyOf = (table, row) => JSON.stringify(SCHEMA[table].key.map(attribute => 
 async function scenario(run, { approved }) {
   process.env.PRIVACY_EXECUTION_ENABLED = approved ? 'true' : 'false';
   const requestId = '00000000-0000-4000-8000-000000000001';
-  const row = { patientId: PATIENT, name: 'Synthetic Person', isIdentityVerified: true,
+  const row = { patientId: PATIENT, name: 'Synthetic Person', isIdentityVerified: true, suspendedBy: 'test-admin-1', reactivatedBy: 'test-admin-2',
     ...(approved ? { erasure: { requestId, requestedAt: new Date().toISOString(), completed: [], state: 'REVIEW_REQUIRED' },
       erasureApproval: { requestId, decision: 'APPROVED', policyVersion: process.env.PRIVACY_POLICY_VERSION, retainedCategories: ['medical', 'financial', 'audit', 'consent'] } } : {}) };
   const commands = [];
@@ -220,6 +220,7 @@ test('export reads every patient table the way its live schema allows and return
     const decoded = bundle.entry.map(({ resource }) => Buffer.from(resource.data, 'base64').toString('utf8')).join('\n');
     assert.ok(decoded.includes(PATIENT), 'this patient rows exported');
     assert.ok(!decoded.includes(OTHER), 'no other patient rows exported');
+    assert.ok(decoded.includes('Synthetic Person') && !/test-admin-[12]/.test(decoded), 'the patient entry carries no admin ids (review 3 #1)');
   }, { approved: false });
 });
 
