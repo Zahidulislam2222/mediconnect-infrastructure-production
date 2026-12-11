@@ -153,6 +153,22 @@ test('PHI records: non-empty fields get phi:aes1, round-trip, and are recognised
   }
 });
 
+test('PHI records: decryptPHI removes exactly one layer, so stored ciphertext is never an oracle (review 2026-12-11)', async () => {
+  scenario();
+  const victim = (await crypto.encryptPHI({ name: 'Victim Secret Name' }, 'US')).name;
+  const token = `phi:${await crypto.encryptToken('synthetic-refresh-token', 'US')}`;
+  // A user who stores someone else's ciphertext as their own name gets that ciphertext back, never its plain text.
+  for (const planted of [victim, token]) {
+    const stored = (await crypto.encryptPHI({ name: planted }, 'US')).name;
+    const read = (await crypto.decryptPHI({ name: stored }, 'US')).name;
+    assert.equal(read, planted);
+    assert.doesNotMatch(read, /Victim Secret Name|synthetic-refresh-token/);
+  }
+  // A first layer that only looks like ciphertext is returned as text, not turned into a failure.
+  const lookalike = (await crypto.encryptPHI({ name: 'phi:aes1:x:y' }, 'US')).name;
+  assert.deepEqual(await crypto.decryptPHI({ name: lookalike }, 'US'), { name: 'phi:aes1:x:y' });
+});
+
 test('Startup settings: crypto parameters must be Parameter Store paths; signing ones only when asked', () => {
   scenario();
   assert.deepEqual(Object.keys(settings.getCryptoStartupSettings()), ['PHI_DATA_KEY_PARAMETER']);

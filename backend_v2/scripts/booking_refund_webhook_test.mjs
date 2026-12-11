@@ -77,7 +77,7 @@ function apply(item, expression, names = {}, values = {}) {
 const cancelled = codes => Object.assign(new Error('Transaction cancelled'), {
   name: 'TransactionCanceledException', CancellationReasons: codes.map(Code => ({ Code })) });
 
-function harness({ appointment = {}, refundRow = {}, withoutRefundRow = false, failTransactions = 0, withoutPatientEmail = false, failDecrypt = false, chargeBill = {}, ledgerReadBarrier = 0 } = {}) {
+function harness({ appointment = {}, refundRow = {}, withoutRefundRow = false, failTransactions = 0, withoutPatientEmail = false, failDecrypt = false, chargeBill = {}, ledgerReadBarrier = 0, denyEventCompletion = 0, denyClaim = 0, denyRelease = 0 } = {}) {
   const rows = new Map();
   const key = (table, item) => `${table}|${KEYS[table].map(k => item[k]).join('|')}`;
   const put = (table, item) => rows.set(key(table, item), structuredClone(item));
@@ -123,18 +123,24 @@ function harness({ appointment = {}, refundRow = {}, withoutRefundRow = false, f
       return { Item: item && structuredClone(item) };
     }
     if (kind === 'PutCommand') {
+      if (input.TableName === EVENTS && denyClaim > 0) { denyClaim--; throw Object.assign(new Error('test not authorized for test-patient'), { name: 'AccessDeniedException' }); }
       if (!holds(get(input.TableName, input.Item), input.ConditionExpression, input.ExpressionAttributeNames, input.ExpressionAttributeValues))
         throw Object.assign(new Error('conditional'), { name: 'ConditionalCheckFailedException' });
       put(input.TableName, input.Item); return {};
     }
     if (kind === 'UpdateCommand' && (input.TableName === EVENTS || input.TableName === BILLS)) {
       assertPlaceholdersUsed(input);
+      // Live 2026-12-11: the runtime role could insert and delete receipts but not update them.
+      if (input.TableName === EVENTS && denyEventCompletion > 0) { denyEventCompletion--; throw Object.assign(new Error('test not authorized for test-patient'), { name: 'AccessDeniedException' }); }
       const item = get(input.TableName, input.Key);
       if (!item || !holds(item, input.ConditionExpression, input.ExpressionAttributeNames, input.ExpressionAttributeValues))
         throw Object.assign(new Error('conditional'), { name: 'ConditionalCheckFailedException' });
       apply(item, input.UpdateExpression, input.ExpressionAttributeNames, input.ExpressionAttributeValues); return {};
     }
-    if (kind === 'DeleteCommand') { rows.delete(key(input.TableName, input.Key)); return {}; }
+    if (kind === 'DeleteCommand') {
+      if (input.TableName === EVENTS && denyRelease > 0) { denyRelease--; throw Object.assign(new Error('test throttled for test-patient'), { name: 'ProvisionedThroughputExceededException' }); }
+      rows.delete(key(input.TableName, input.Key)); return {};
+    }
     if (kind === 'TransactWriteCommand') {
       if (transactionFailures > 0) { transactionFailures--; throw cancelled(input.TransactItems.map(() => 'ThrottlingError')); }
       const staged = input.TransactItems.map(entry => {
@@ -289,6 +295,38 @@ test('charge.refunded database failure is retried without sending an unrecorded 
     assert.equal(h.notices.length, 0);
     assert.equal((await h.deliver('charge.refunded', charge, 'evt_test_charge_retry')).status, 200);
     assert.equal(h.notices.length, 1);
+  } finally { mock.restoreAll(); }
+});
+
+test('a denied receipt completion is retried and logs only the error name and event type (live 2026-12-11)', async () => {
+  try {
+    const h = harness({ denyEventCompletion: 1 });
+    const charge = { id: 'ch_test', amount_refunded: 5000, metadata: { appointmentId: 'test-apt', patientId: 'test-patient', region: 'EU' } };
+    assert.equal((await h.deliver('charge.refunded', charge, 'evt_test_denied')).status, 503);
+    const logged = h.effects.errors.mock.calls.find(call => /Durable processing failed/.test(String(call.arguments[0])));
+    assert.ok(logged, 'failure logged');
+    assert.deepEqual(logged.arguments[1], { errorName: 'AccessDeniedException', eventType: 'charge.refunded' });
+    assert.doesNotMatch(JSON.stringify(logged.arguments), /test-patient|test-apt|ch_test|not authorized/);
+    const noticesAfterFirst = h.notices.length;
+    assert.equal(noticesAfterFirst, 1, 'the work ran once before the denied completion');
+    assert.equal((await h.deliver('charge.refunded', charge, 'evt_test_denied')).status, 200, 'redelivery completes');
+    assert.equal(h.notices.length, noticesAfterFirst, 'the redelivery sends no second patient notice');
+  } finally { mock.restoreAll(); }
+});
+
+test('a denied claim or a failed release is retried and logs only the error name and event type', async () => {
+  try {
+    const charge = { id: 'ch_test', amount_refunded: 5000, metadata: { appointmentId: 'test-apt', patientId: 'test-patient', region: 'EU' } };
+    const logged = (h, text) => h.effects.errors.mock.calls.find(call => String(call.arguments[0]).includes(text));
+    const denied = harness({ denyClaim: 1 });
+    assert.equal((await denied.deliver('charge.refunded', charge, 'evt_test_claim_denied')).status, 503);
+    assert.deepEqual(logged(denied, 'Claim store unavailable')?.arguments[1], { errorName: 'AccessDeniedException', eventType: 'charge.refunded' });
+    assert.equal(denied.notices.length, 0, 'no work without a claim');
+    mock.restoreAll();
+    const stuck = harness({ denyEventCompletion: 1, denyRelease: 1 });
+    assert.equal((await stuck.deliver('charge.refunded', charge, 'evt_test_release_failed')).status, 503);
+    assert.deepEqual(logged(stuck, 'Claim release failed')?.arguments[1], { errorName: 'ProvisionedThroughputExceededException', eventType: 'charge.refunded' });
+    for (const h of [denied, stuck]) assert.doesNotMatch(JSON.stringify(h.effects.errors.mock.calls.map(call => call.arguments)), /test-patient|not authorized|throttled/);
   } finally { mock.restoreAll(); }
 });
 

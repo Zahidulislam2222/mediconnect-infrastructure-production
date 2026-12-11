@@ -97,8 +97,8 @@ export const handleStripeWebhook = async (req: Request, res: Response) => {
     let claim: EventClaim;
     try {
         claim = await claimEvent(regionalDb, event.id, event.type, region);
-    } catch {
-        safeError('[WEBHOOK] Claim store unavailable; delivery must retry');
+    } catch (err: unknown) {
+        safeError('[WEBHOOK] Claim store unavailable; delivery must retry', { errorName: (err as Error)?.name || 'unknown', eventType: event.type });
         return res.status(503).json({ received: false });
     }
     if (claim.state === 'completed') return res.json({ received: true, deduplicated: true });
@@ -148,10 +148,12 @@ export const handleStripeWebhook = async (req: Request, res: Response) => {
 
         await completeEvent(regionalDb, event.id, claim.token);
         return res.json({ received: true });
-    } catch {
+    } catch (err: unknown) {
         await releaseEvent(regionalDb, event.id, claim.token)
-            .catch(() => safeError('[WEBHOOK] Claim release failed; lease recovery required'));
-        safeError('[WEBHOOK] Durable processing failed; delivery must retry');
+            .catch((releaseError: unknown) => safeError('[WEBHOOK] Claim release failed; lease recovery required',
+                { errorName: (releaseError as Error)?.name || 'unknown', eventType: event.type }));
+        // Error name only (for example AccessDeniedException): messages can carry identifiers.
+        safeError('[WEBHOOK] Durable processing failed; delivery must retry', { errorName: (err as Error)?.name || 'unknown', eventType: event.type });
         return res.status(503).json({ received: false });
     }
 };

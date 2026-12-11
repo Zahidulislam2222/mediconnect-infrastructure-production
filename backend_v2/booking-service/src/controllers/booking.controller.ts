@@ -21,7 +21,10 @@ import { CANCELLATION_COPY, RECEIPT_STATUS, REFUND_NOTICES, type RefundStatus } 
 import {
     CLEANUP_CANCELLABLE, DOCTOR_CANCELLABLE, FHIR_CANCELLED, MANUAL_REFUND_LEDGER_STATUS, PATIENT_CANCELLABLE, REFUNDED_STATUS, refundBillId
 } from '../cancellation-policy';
-import { patientContactEmail } from '../patient-contact';
+import { patientContactEmail, notifyPatient } from '../patient-contact';
+import { doctorTitle } from '../doctor-title';
+import { ageInYears } from '../patient-age';
+import { BOOKING_COPY } from '../content/booking';
 import {
     PlanId,
     SubscriptionStatus,
@@ -71,7 +74,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
     let stripeInstance: Stripe | null = null;
     let paymentIntentId: string | null = null;
 
-    const { patientName, doctorId, doctorName, timeSlot, paymentToken, priority = "Low", reason = "General Checkup" } = req.body;
+    const { doctorId, doctorName, timeSlot, paymentToken, priority = "Low", reason = "General Checkup" } = req.body;
 
     const authReq = req as AuthRequest;
     const patientId = authReq.user?.sub || authReq.user?.id;
@@ -108,23 +111,31 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
     }
 
     // Encryption availability is checked before reserving a slot or contacting the payment provider.
+    // Profile rows store name and date of birth encrypted: read them as plain values, then encrypt once for this booking.
+    let actualPatientName: string;
+    let actualDoctorName: string;
     let encryptedPatientName: string;
     let encryptedDoctorName: string;
     try {
-        const names = await encryptPHI({ patientName: patientRes.Item.name, doctorName: doctorRes.Item.name }, region);
+        const stored = await decryptPHI({ patientName: patientRes.Item.name || "", doctorName: doctorRes.Item.name || "" }, region);
+        // Names come from the profiles only; a name sent by the client is never stored or shown to the other party.
+        actualPatientName = stored.patientName || "Unknown Patient";
+        actualDoctorName = stored.doctorName || "Medical Provider";
+        const names = await encryptPHI({ patientName: actualPatientName, doctorName: actualDoctorName }, region);
         encryptedPatientName = names.patientName;
         encryptedDoctorName = names.doctorName;
     } catch {
         return res.status(503).json({ code: 'PHI_ENCRYPTION_UNAVAILABLE', error: 'Protected booking data could not be saved.' });
     }
 
-    // Safely extract data
-    const actualPatientName = patientRes.Item.name || patientName || "Unknown Patient";
-    const actualDoctorName = doctorRes.Item.name || doctorName || "Medical Provider";
     const patientAvatar = patientRes.Item.avatar || null;
-    if (patientRes.Item.dob) {
-        const dob = new Date(patientRes.Item.dob);
-        patientAge = Math.abs(new Date(Date.now() - dob.getTime()).getUTCFullYear() - 1970).toString();
+    // The age is a convenience for the doctor's queue: an unreadable or invalid date of birth never blocks a booking.
+    try {
+        const { dob } = await decryptPHI({ dob: patientRes.Item.dob || "" }, region);
+        const age = ageInYears(dob);
+        if (age !== undefined) patientAge = String(age);
+    } catch {
+        logger.warn("[BOOKING] Patient age unavailable: date of birth could not be read");
     }
     let fee = Number(doctorRes.Item.consultationFee);
     if (isNaN(fee) || fee < 0) fee = 50; // Fallback to safe default
@@ -252,8 +263,9 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
         end: appointmentEnd,
         created: timestamp,
         participant: [
-            { actor: { reference: `Patient/${patientId}`, display: actualPatientName }, status: "accepted" },
-            { actor: { reference: `Practitioner/${doctorId}`, display: actualDoctorName }, status: "accepted" }
+            // Stored encrypted; the list handlers decrypt the display on read.
+            { actor: { reference: `Patient/${patientId}`, display: encryptedPatientName }, status: "accepted" },
+            { actor: { reference: `Practitioner/${doctorId}`, display: encryptedDoctorName }, status: "accepted" }
         ],
         serviceType: [{ coding: [{ system: "http://terminology.hl7.org/CodeSystem/service-type", code: "general", display: "General Practice" }] }],
         minutesDuration: 30,
@@ -290,9 +302,6 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
             return res.status(402).json({ error: "Payment capture failed. Your card was not charged.", details: captureError.message });
         }
     }
-
-    fhirResource.participant[0].actor.display = encryptedPatientName;
-    fhirResource.participant[1].actor.display = encryptedDoctorName;
 
     try {
         await docClient.send(new TransactWriteCommand({
@@ -414,7 +423,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
             }, region).catch(e => logger.error("[BOOKING] Auto-PDF generation failed", { error: e.message }));
 
             // 🟢 FIX: Get the ID and update DynamoDB
-            const googleEventId = await syncToGoogleCalendar(doctorId, normalizedTime, actualPatientName, reason, region);
+            const googleEventId = await syncToGoogleCalendar(doctorId, normalizedTime, region);
 
             if (googleEventId) {
                 await docClient.send(new UpdateCommand({
@@ -429,14 +438,13 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
         }
 
         // Fire-and-forget booking confirmation notification
-        sendNotification({
-            region,
-            recipientEmail: patientRes.Item?.email,
-            subject: 'Booking Confirmed',
-            message: `Your appointment with Dr. ${actualDoctorName} on ${new Date(normalizedTime).toLocaleString()} has been confirmed.`,
+        // Fire-and-forget; the profile email is stored encrypted, so it is read through the patient contact helper.
+        void notifyPatient(docClient, patientId, region, 'Booking confirmation', {
+            subject: BOOKING_COPY.confirmationSubject,
+            message: BOOKING_COPY.confirmation(doctorTitle(actualDoctorName), new Date(normalizedTime).toLocaleString()),
             type: 'BOOKING_CONFIRMATION',
             metadata: { appointmentId, doctorId, timeSlot: normalizedTime }
-        }).catch(() => {});
+        });
 
         res.status(200).json({
             message: "Appointment Secured", id: appointmentId,
@@ -1309,8 +1317,9 @@ export const getReceipt = catchAsync(async (req: Request, res: Response) => {
     }
 });
 
+
 // 🟢 NEW HELPER: Sync to Google Calendar (DynamoDB Migrated)
-async function syncToGoogleCalendar(doctorId: string, timeSlot: string, patientName: string, reason: string, region: string): Promise<string | null> {
+async function syncToGoogleCalendar(doctorId: string, timeSlot: string, region: string): Promise<string | null> {
     try {
         const docClient = getRegionalClient(region);
 
@@ -1345,8 +1354,8 @@ async function syncToGoogleCalendar(doctorId: string, timeSlot: string, patientN
         const response = await calendar.events.insert({ // Capture the response
             calendarId: 'primary',
             requestBody: {
-                summary: `Consultation: ${patientName}`,
-                description: `Reason: ${reason}\n\nManaged by MediConnect`,
+                summary: BOOKING_COPY.calendarTitle,
+                description: BOOKING_COPY.calendarDescription,
                 start: { dateTime: startTime.toISOString() },
                 end: { dateTime: endTime.toISOString() },
                 reminders: { useDefault: false, overrides: [{ method: 'popup', minutes: 10 }] }

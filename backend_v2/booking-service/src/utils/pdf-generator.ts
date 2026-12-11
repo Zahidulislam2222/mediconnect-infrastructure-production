@@ -2,6 +2,7 @@ import PDFDocument from "pdfkit";
 import { PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { setting } from '../../../shared/settings';
+import { doctorTitle } from '../doctor-title';
 import { getRegionalS3Client } from "../../../shared/aws-config";// 🟢 ADDED REGIONAL FACTORY
 
 interface ReceiptData {
@@ -89,8 +90,8 @@ export class BookingPDFGenerator {
             const description = isRefund
                 ? `Refund for Appointment #${data.appointmentId.substring(0, 8)}`
                 : isCancellation
-                    ? `Cancelled Appointment #${data.appointmentId.substring(0, 8)} - Dr. ${data.doctorName}`
-                    : `General Consultation - Dr. ${data.doctorName}`;
+                    ? `Cancelled Appointment #${data.appointmentId.substring(0, 8)} - ${doctorTitle(data.doctorName)}`
+                    : `General Consultation - ${doctorTitle(data.doctorName)}`;
 
             doc.fillColor("#000000").fontSize(10).text(description, 50, rowY);
 

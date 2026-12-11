@@ -107,7 +107,7 @@ const appointment = (overrides = {}) => ({
 
 function harness({ region = 'US', appointments = [appointment()], refund = 'succeeded', stripeKey = true, failFinalize = 0,
   bills = [], beforeFinalize = null, providerRefunds = [], commitThenFail = 0, afterStatusQuery = null, failDecrypt = false,
-  subscription = null, doctorSpecialty = undefined } = {}) {
+  subscription = null, doctorSpecialty = undefined, failDobDecrypt = false } = {}) {
   const rows = new Map();
   const key = (table, item) => `${table}|${KEYS[table].map(k => item[k]).join('|')}`;
   const put = (table, item) => rows.set(key(table, item), structuredClone(item));
@@ -134,7 +134,7 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
   mock.method(audit, 'writeAuditLog', async () => {});
   const decryptRegions = [];
   const loggedErrors = mock.method(logging.logger, 'error', () => {});
-  mock.method(kms, 'decryptPHI', async (fields, keyRegion) => { decryptRegions.push(keyRegion); if (failDecrypt && 'email' in fields) throw new Error('KMS unavailable'); return Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, String(v).replace(/^phi:kms:/, 'plain-')])); });
+  mock.method(kms, 'decryptPHI', async (fields, keyRegion) => { decryptRegions.push(keyRegion); if (failDecrypt && 'email' in fields) throw new Error('KMS unavailable'); if (failDobDecrypt && 'dob' in fields) throw new Error('KMS unavailable'); return Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, k === 'dob' ? String(v).replace(/^phi:kms:/, '') : String(v).replace(/^phi:kms:/, 'plain-')])); }); // a date stays parseable
   mock.method(kms, 'encryptPHI', async fields => Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, `phi:kms:${v}`])));
   const notices = [], receipts = [];
   mock.method(notifications, 'sendNotification', async notice => { notices.push(notice); });
@@ -229,7 +229,7 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
   const user = (sub, extra = {}) => ({ sub, region, email: `${sub}@example.test`, ...extra });
   return {
     stripe, notices, receipts, regions, decryptRegions, loggedErrors, sub, revenue,
-    bookedAppointments: () => table(APPOINTMENTS), lockFor: timeSlot => table(LOCKS).filter(l => l.lockId.endsWith(`#${timeSlot}`)),
+    bookedAppointments: () => table(APPOINTMENTS), graphRows: () => table(process.env.TABLE_GRAPH), lockFor: timeSlot => table(LOCKS).filter(l => l.lockId.endsWith(`#${timeSlot}`)),
     put: (tableName, item) => put(tableName, item),
     apt: (id = 'test-apt') => get(APPOINTMENTS, { appointmentId: id }),
     refundRows: () => table(BILLS).filter(b => b.type === 'REFUND'),
@@ -243,7 +243,7 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
     receipt: (appointmentId = 'test-apt') => invoke(controller.getReceipt, { params: { appointmentId }, user: user('test-patient') }),
     doctorUpdate: body => invoke(controller.updateAppointment, { body: { appointmentId: 'test-apt', ...body }, user: user('test-doctor', { isDoctor: true }) }),
     patientCheckIn: () => invoke(controller.updateAppointment, { body: { appointmentId: 'test-apt', patientArrived: true }, user: user('test-patient') }),
-    book: () => invoke(controller.createBooking, { body: { doctorId: 'test-doctor', timeSlot: slot(96 * HOUR), paymentToken: 'pm_test' }, user: user('test-patient') }),
+    book: (extra = {}) => invoke(controller.createBooking, { body: { doctorId: 'test-doctor', timeSlot: slot(96 * HOUR), paymentToken: 'pm_test', ...extra }, user: user('test-patient') }),
   };
 }
 const claimsRefund = text => /\brefunded\b|refund has been (issued|initiated)/i.test(text ?? '');
@@ -490,6 +490,125 @@ test('a free GP visit is spent exactly once by a successful booking, without a c
     assert.deepEqual(h.stripe.captured, []);
     const [booked] = h.bookedAppointments();
     assert.equal(booked.isFreeGpVisit, true); assert.equal(booked.paymentStatus, 'subscription_free');
+  } finally { mock.restoreAll(); }
+});
+
+test('a booking reads the encrypted profile name and date of birth once and stores each name encrypted once (live 2026-12-11)', async () => {
+  try {
+    const h = harness({ appointments: [] });
+    h.put(PATIENTS, { patientId: 'test-patient', name: 'phi:kms:Test Patient', dob: 'phi:kms:1990-06-15', isIdentityVerified: true, email: 'phi:kms:patient@example.test' });
+    h.put(DOCTORS, { doctorId: 'test-doctor', name: 'phi:kms:Test Doctor', verificationStatus: 'APPROVED', consultationFee: 50 });
+    const result = await h.book();
+    assert.equal(result.status, 200);
+    const [booked] = h.bookedAppointments();
+    assert.equal(booked.patientName, 'phi:kms:plain-Test Patient');
+    assert.equal(booked.doctorName, 'phi:kms:plain-Test Doctor');
+    assert.deepEqual(booked.resource.participant.map(p => p.actor.display), ['phi:kms:plain-Test Patient', 'phi:kms:plain-Test Doctor'], 'stored display stays encrypted');
+    const { ageInYears } = require('./dist/booking-service/src/patient-age.js');
+    assert.equal(booked.patientAge, String(ageInYears('1990-06-15')), 'age from the plain date of birth');
+    assert.ok(Number(booked.patientAge) >= 36, 'a real age');
+    const graphNames = h.graphRows().flatMap(row => [row.patientName, row.doctorName]).filter(Boolean);
+    assert.ok(graphNames.length >= 2, 'care relationship rows carry the names');
+    for (const name of graphNames) assert.match(name, /^phi:kms:plain-/, 'graph names encrypted once');
+    assert.doesNotMatch(JSON.stringify([booked, h.graphRows()]), /phi:kms:phi:kms:|"Test Patient"|"plain-Test Patient"/);
+    assert.equal(h.receipts[0].patientName, 'plain-Test Patient', 'the receipt names the person, not the ciphertext');
+    await new Promise(done => setTimeout(done, 25)); // the confirmation is fire-and-forget
+    // By booking id: an earlier test's late fire-and-forget notice can land in this list.
+    const confirmation = h.notices.find(notice => notice.type === 'BOOKING_CONFIRMATION' && notice.metadata?.appointmentId === booked.appointmentId);
+    assert.equal(confirmation?.recipientEmail, 'plain-patient@example.test', 'sent to the decrypted profile email');
+    assert.match(confirmation.message, /with Dr\. plain-Test Doctor on /);
+    assert.doesNotMatch(JSON.stringify(confirmation), /phi:kms:/);
+  } finally { mock.restoreAll(); }
+});
+
+test('a date of birth that is unreadable or not a date never blocks a booking and never stores NaN (review 2026-12-11)', async () => {
+  for (const [dob, options] of [['phi:kms:not-a-date', {}], ['phi:kms:1990-06-15', { failDobDecrypt: true }], [undefined, {}]]) {
+    try {
+      const h = harness({ appointments: [], ...options });
+      h.put(PATIENTS, { patientId: 'test-patient', name: 'phi:kms:Test Patient', ...(dob ? { dob } : {}), isIdentityVerified: true, email: 'phi:kms:patient@example.test' });
+      const result = await h.book();
+      assert.equal(result.status, 200, String(dob));
+      assert.equal(h.bookedAppointments()[0].patientAge, 'N/A', String(dob));
+    } finally { mock.restoreAll(); }
+  }
+});
+
+test('the doctor calendar event carries a neutral title, never the patient name (review 2026-12-11)', async () => {
+  try {
+    const h = harness({ appointments: [] });
+    h.put(DOCTORS, { doctorId: 'test-doctor', name: 'phi:kms:Test Doctor', verificationStatus: 'APPROVED', consultationFee: 50, googleRefreshToken: 'aes1:test' });
+    mock.method(kms, 'decryptToken', async () => 'test-refresh-token');
+    const events = [];
+    mock.method(require('googleapis').google, 'calendar', () => ({ events: { insert: async request => { events.push(request); return { data: { id: 'test-event' } }; } } }));
+    const result = await h.book({ reason: 'Synthetic reason for the visit' });
+    assert.equal(result.status, 200);
+    assert.equal(events.length, 1, 'calendar event created');
+    assert.equal(events[0].requestBody.summary, 'MediConnect consultation');
+    assert.equal(events[0].requestBody.description, 'Managed by MediConnect');
+    assert.doesNotMatch(JSON.stringify(events[0]), /Test Patient|phi:kms:|Synthetic reason|Reason/);
+    assert.equal(h.bookedAppointments()[0].googleEventId, 'test-event');
+  } finally { mock.restoreAll(); }
+});
+
+test('the confirmation names a doctor whose stored name already carries the title only once', async () => {
+  try {
+    const h = harness({ appointments: [] });
+    h.put(DOCTORS, { doctorId: 'test-doctor', name: 'Dr. Mehz', verificationStatus: 'APPROVED', consultationFee: 50 }); // a legacy plain name
+    assert.equal((await h.book()).status, 200);
+    const { appointmentId } = h.bookedAppointments()[0];
+    await new Promise(done => setTimeout(done, 25));
+    const confirmation = h.notices.find(notice => notice.metadata?.appointmentId === appointmentId);
+    assert.match(confirmation.message, /with Dr\. Mehz on /);
+    assert.doesNotMatch(confirmation.message, /Dr\. Dr\./);
+  } finally { mock.restoreAll(); }
+});
+
+test('a doctor title is written once whether or not the stored name carries it', () => {
+  const { doctorTitle } = require('./dist/booking-service/src/doctor-title.js');
+  for (const [stored, shown] of [['Dr. Mehz', 'Dr. Mehz'], ['dr mehz', 'Dr. mehz'], ['Mehz', 'Dr. Mehz'], ['Dr.Mehz', 'Dr. Mehz'],
+    ['  Dr.  Mehz ', 'Dr. Mehz'], ['Doctor Mehz', 'Dr. Mehz'], ['Drake', 'Dr. Drake'], ['', 'your doctor'], [undefined, 'your doctor']]) {
+    assert.equal(doctorTitle(stored), shown, String(stored));
+  }
+});
+
+test('age is whole calendar years; a missing, invalid, future or impossible date of birth gives no age', () => {
+  const { ageInYears } = require('./dist/booking-service/src/patient-age.js');
+  const on = day => new Date(`${day}T12:00:00Z`);
+  assert.equal(ageInYears('2000-01-01', on('2025-12-31')), 25);
+  assert.equal(ageInYears('2000-06-15', on('2025-06-14')), 24, 'the day before the birthday');
+  assert.equal(ageInYears('2000-06-15', on('2025-06-15')), 25, 'on the birthday');
+  assert.equal(ageInYears('2024-02-29', on('2025-02-28')), 0);
+  assert.equal(ageInYears('2025-06-15', on('2025-06-15')), 0);
+  assert.equal(ageInYears('2000-06-15T00:00:00.000Z', on('2025-06-15')), 25, 'an ISO timestamp');
+  for (const bad of ['2090-01-01', 'not-a-date', '', undefined, null, 42, '1800-01-01', 'phi:aes1:abc:def', '12', '0', '1990', '6/15/1990', '2001-02-30', '2000-13-01']) {
+    assert.equal(ageInYears(bad, on('2025-06-15')), undefined, String(bad));
+  }
+});
+
+test('a name sent by the client is never stored or shown; a profile without a name gets the neutral label', async () => {
+  try {
+    const h = harness({ appointments: [] });
+    h.put(PATIENTS, { patientId: 'test-patient', isIdentityVerified: true, email: 'phi:kms:patient@example.test' });
+    h.put(DOCTORS, { doctorId: 'test-doctor', verificationStatus: 'APPROVED', consultationFee: 50 });
+    const result = await h.book({ patientName: 'Injected Patient', doctorName: 'Injected Doctor' });
+    assert.equal(result.status, 200);
+    const [booked] = h.bookedAppointments();
+    assert.equal(booked.patientName, 'phi:kms:Unknown Patient');
+    assert.equal(booked.doctorName, 'phi:kms:Medical Provider');
+    assert.doesNotMatch(JSON.stringify([booked.patientName, booked.doctorName, booked.resource, h.graphRows(), h.receipts]), /Injected/);
+  } finally { mock.restoreAll(); }
+});
+
+test('a booking for a profile without an email succeeds and logs the missed confirmation', async () => {
+  try {
+    const h = harness({ appointments: [] });
+    h.put(PATIENTS, { patientId: 'test-patient', name: 'phi:kms:Test Patient', isIdentityVerified: true });
+    const result = await h.book();
+    assert.equal(result.status, 200);
+    const { appointmentId } = h.bookedAppointments()[0];
+    await new Promise(done => setTimeout(done, 25));
+    assert.equal(h.notices.filter(notice => notice.metadata?.appointmentId === appointmentId).length, 0);
+    assert.ok(h.loggedErrors.mock.calls.some(call => /Booking confirmation: patient not notified/.test(String(call.arguments[0]))), 'missed notice logged');
   } finally { mock.restoreAll(); }
 });
 

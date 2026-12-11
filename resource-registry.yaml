@@ -340,6 +340,7 @@ dynamodb:
     app_files: [backend_v2/booking-service/src/controllers/webhook.controller.ts, backend_v2/booking-service/src/webhook-event.ts, backend_v2/k8s/booking-service.yaml, .github/workflows/deploy.yml]
     env_var: TABLE_WEBHOOK_EVENTS
     status: ACTIVE_REGIONAL
+    runtime_access: "booking-role inline phase2-booking-regional-table-access: GetItem/PutItem/UpdateItem/DeleteItem/ConditionCheckItem (T3-7; Terraform widened 2026-12-11, live policy update pending owner approval)"
     live_verification: "Owner-authorized creation completed in both regions; all120 native table-contract checks passed; follow-up targeted plan zero changes"
 
   - name: mediconnect-subscriptions
