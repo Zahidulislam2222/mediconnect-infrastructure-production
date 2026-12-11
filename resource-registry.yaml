@@ -119,6 +119,7 @@ dynamodb:
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
     app_files: [backend_v2/booking-service, backend_v2/doctor-service, backend_v2/k8s/booking-service.yaml, backend_v2/k8s/doctor-service.yaml, .github/workflows/deploy.yml]
     env_var: TABLE_TRANSACTIONS
+    runtime_access: "doctor-role inline t310-doctor-runtime-table-access: Query on indexes PatientIndex (refill and cancel billing look-up) and DoctorIndex (doctor erasure sweep) (environments/prod/service-runtime-access.tf; applied live 2026-12-11, owner-approved)"
     status: OK
 
   - name: mediconnect-video-sessions
@@ -215,12 +216,14 @@ dynamodb:
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
     app_files: [backend_v2/doctor-service, backend_v2/patient-service/src/modules/clinical/cda.controller.ts, legacy_lambdas/mediconnect-prescription-service, backend_v2/k8s/doctor-service.yaml, .github/workflows/deploy.yml]
     env_var: TABLE_PRESCRIPTIONS
+    runtime_access: "doctor-role inline t310-doctor-runtime-table-access: Query on indexes PatientIndex and DoctorIndex (prescription lists T3-10, issue-time reconciliation, doctor erasure sweep) (environments/prod/service-runtime-access.tf; applied live 2026-12-11, owner-approved)"
     status: OK
 
   - name: mediconnect-graph-data
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
     app_files: [backend_v2/patient-service, legacy_lambdas/mediconnect-graph-service, backend_v2/doctor-service, backend_v2/k8s/doctor-service.yaml, .github/workflows/deploy.yml]
     env_var: TABLE_GRAPH
+    runtime_access: "doctor-role inline t310-doctor-runtime-table-access: BatchWriteItem (doctor erasure sweep of the doctor's own rows) (environments/prod/service-runtime-access.tf; applied live 2026-12-11, owner-approved)"
     status: OK
 
   - name: mediconnect-sdoh-assessments
@@ -288,8 +291,9 @@ dynamodb:
 
   - name: mediconnect-chat-connections
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
-    app_files: [backend_v2/communication-service (WebSocket connections)]
+    app_files: [backend_v2/communication-service (WebSocket connections), backend_v2/patient-service (erasure ticket clean-up), backend_v2/ws-authorizer (connection tickets)]
     env_var: TABLE_CHAT_CONNECTIONS
+    runtime_access: "comm-role inline t726-comm-chat-connection-index: Query on index UserIdIndex (chat delivery, T7-26) (environments/prod/service-runtime-access.tf; applied live 2026-12-11, owner-approved). Patient erasure ticket clean-up is NOT granted (T8-87)"
     hardcoded: false
     status: OK
 
@@ -340,7 +344,7 @@ dynamodb:
     app_files: [backend_v2/booking-service/src/controllers/webhook.controller.ts, backend_v2/booking-service/src/webhook-event.ts, backend_v2/k8s/booking-service.yaml, .github/workflows/deploy.yml]
     env_var: TABLE_WEBHOOK_EVENTS
     status: ACTIVE_REGIONAL
-    runtime_access: "booking-role inline phase2-booking-regional-table-access: GetItem/PutItem/UpdateItem/DeleteItem/ConditionCheckItem (T3-7; Terraform widened 2026-12-11, live policy update pending owner approval)"
+    runtime_access: "booking-role inline phase2-booking-regional-table-access: GetItem/PutItem/UpdateItem/DeleteItem/ConditionCheckItem (T3-7; Terraform and live policy widened 2026-12-11, owner-approved)"
     live_verification: "Owner-authorized creation completed in both regions; all120 native table-contract checks passed; follow-up targeted plan zero changes"
 
   - name: mediconnect-subscriptions
