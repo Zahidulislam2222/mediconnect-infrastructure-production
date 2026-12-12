@@ -144,3 +144,10 @@ def test_k5_admin_endpoint_accepts_admin_token_and_forbids_other_groups(mock_get
     patient = client.get("/api/v1/admin/analytics/overview",
                          headers={"Authorization": f"Bearer {patient_credential}", **region})
     expect(patient.status_code == 403, f"patient got {patient.status_code}")
+
+
+def test_t892_request_for_a_region_this_deployment_does_not_serve_is_refused_with_401(monkeypatch):
+    monkeypatch.delenv("COGNITO_USER_POOL_ID_EU", raising=False)
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(auth.verify_cognito_token(signed(), "eu-central-1"))
+    expect(refused.value.status_code == 401, f"expected 401, got {refused.value.status_code}")

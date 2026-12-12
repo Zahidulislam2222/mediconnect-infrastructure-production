@@ -229,7 +229,7 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
   const user = (sub, extra = {}) => ({ sub, region, email: `${sub}@example.test`, ...extra });
   return {
     stripe, notices, receipts, regions, decryptRegions, loggedErrors, sub, revenue,
-    bookedAppointments: () => table(APPOINTMENTS), graphRows: () => table(process.env.TABLE_GRAPH), lockFor: timeSlot => table(LOCKS).filter(l => l.lockId.endsWith(`#${timeSlot}`)),
+    bookedAppointments: () => table(APPOINTMENTS), billRows: () => table(BILLS), graphRows: () => table(process.env.TABLE_GRAPH), lockFor: timeSlot => table(LOCKS).filter(l => l.lockId.endsWith(`#${timeSlot}`)),
     put: (tableName, item) => put(tableName, item),
     apt: (id = 'test-apt') => get(APPOINTMENTS, { appointmentId: id }),
     refundRows: () => table(BILLS).filter(b => b.type === 'REFUND'),
@@ -596,6 +596,9 @@ test('a name sent by the client is never stored or shown; a profile without a na
     assert.equal(booked.patientName, 'phi:kms:Unknown Patient');
     assert.equal(booked.doctorName, 'phi:kms:Medical Provider');
     assert.doesNotMatch(JSON.stringify([booked.patientName, booked.doctorName, booked.resource, h.graphRows(), h.receipts]), /Injected/);
+    // T8-81: the bill names the stored doctor, never the client-supplied name.
+    const fee = h.billRows().find(bill => bill.type === 'BOOKING_FEE');
+    assert.equal(fee.description, 'Consultation with Medical Provider');
   } finally { mock.restoreAll(); }
 });
 

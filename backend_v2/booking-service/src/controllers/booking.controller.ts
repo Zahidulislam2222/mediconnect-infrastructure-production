@@ -74,7 +74,8 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
     let stripeInstance: Stripe | null = null;
     let paymentIntentId: string | null = null;
 
-    const { doctorId, doctorName, timeSlot, paymentToken, priority = "Low", reason = "General Checkup" } = req.body;
+    // doctorName in the body is ignored: names come from the stored profiles only (T8-81).
+    const { doctorId, timeSlot, paymentToken, priority = "Low", reason = "General Checkup" } = req.body;
 
     const authReq = req as AuthRequest;
     const patientId = authReq.user?.sub || authReq.user?.id;
@@ -330,7 +331,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
                         patientId, doctorId, type: "BOOKING_FEE",
                         amount: amountToCharge / 100, currency: "USD",
                         status: "PAID", createdAt: timestamp,
-                        description: `Consultation with ${doctorName}`, paymentIntentId
+                        description: `Consultation with ${actualDoctorName}`, paymentIntentId
                     }
                 }
             },

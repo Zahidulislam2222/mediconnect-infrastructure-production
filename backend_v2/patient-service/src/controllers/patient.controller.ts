@@ -687,7 +687,7 @@ await workflow.stage('appointments', async () => {
             await dynamicDb.send(new UpdateCommand({
                 TableName: setting("TABLE_APPOINTMENTS"),
                 Key: { appointmentId: apt.appointmentId },
-                UpdateExpression: "SET #s = :s, refundId = :r, patientName = :anon, patientAvatar = :null, #res = :resource, lastUpdated = :now",
+                UpdateExpression: "SET #s = :s, refundId = :r, patientName = :anon, patientAvatar = :null, patientAge = :null, #res = :resource, lastUpdated = :now",
                 ExpressionAttributeNames: { "#s": "status", "#res": "resource" },
                 ExpressionAttributeValues: {
                     ":s": "CANCELLED", ":r": refundId, ":anon": ERASED_MARKER, ":null": null, ":resource": fhirResource, ":now": new Date().toISOString()
@@ -700,7 +700,7 @@ await workflow.stage('appointments', async () => {
             await dynamicDb.send(new UpdateCommand({
                 TableName: setting("TABLE_APPOINTMENTS"),
                 Key: { appointmentId: apt.appointmentId },
-                UpdateExpression: "SET patientName = :anon, patientAvatar = :null, #res = :resource, lastUpdated = :now",
+                UpdateExpression: "SET patientName = :anon, patientAvatar = :null, patientAge = :null, #res = :resource, lastUpdated = :now",
                 ExpressionAttributeNames: { "#res": "resource" },
                 ExpressionAttributeValues: {
                     ":anon": ERASED_MARKER, ":null": null, ":resource": fhirResource, ":now": new Date().toISOString()

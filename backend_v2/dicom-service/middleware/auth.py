@@ -116,7 +116,11 @@ async def verify_cognito_token(token: str, user_region: str) -> Dict[str, Any]:
 
     user_pool_id = config["USER_POOL_ID"]
     if not user_pool_id:
-        raise HTTPException(status_code=500, detail=f"AUTH_CRITICAL: Missing Cognito Config for {region_key}")
+        # Each regional deployment serves only its own region's users; a request naming the other region is
+        # refused like the Node services do, instead of failing with 500 (T8-92). Serving it would mean
+        # reading the other region's data from here.
+        logger.warning(f"Refused request for region {region_key}: no user pool configured here")
+        raise HTTPException(status_code=401, detail="Unauthorized: Region not served")
 
     # Allowed client IDs (patient + doctor apps, matching Node.js filter(Boolean))
     allowed_clients = [c for c in [config["CLIENT_PATIENT"], config["CLIENT_DOCTOR"]] if c]

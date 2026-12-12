@@ -147,3 +147,10 @@ def test_k5_protected_route_passes_authentication_with_a_valid_token(mock_owners
     expect(mock_ownership.await_args.args[0] == "user-123", "ownership was not checked for the token's user")
     refused = client.get(path, headers={"Authorization": f"Bearer {signed(changes={'aud': 'test-client-unknown'})}", **region})
     expect(refused.status_code == 401, f"an unknown audience got {refused.status_code}")
+
+
+def test_t892_request_for_a_region_this_deployment_does_not_serve_is_refused_with_401(monkeypatch):
+    monkeypatch.delenv("COGNITO_USER_POOL_ID_EU", raising=False)
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(auth.verify_cognito_token(signed(), "eu-central-1"))
+    expect(refused.value.status_code == 401, f"expected 401, got {refused.value.status_code}")

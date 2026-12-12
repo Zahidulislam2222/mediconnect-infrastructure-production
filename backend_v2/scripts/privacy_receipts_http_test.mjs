@@ -36,11 +36,12 @@ async function approvedErasure({ failS3Key, appointments = APPOINTMENTS } = {}) 
   const row = { patientId: 'test-patient', name: 'Synthetic Person', isIdentityVerified: true,
     erasure: { requestId, requestedAt: new Date().toISOString(), completed: [], state: 'REVIEW_REQUIRED' },
     erasureApproval: { requestId, decision: 'APPROVED', policyVersion: process.env.PRIVACY_POLICY_VERSION, retainedCategories: ['medical', 'financial', 'audit', 'consent'] } };
-  const deleted = []; const listedBuckets = new Set();
+  const deleted = []; const listedBuckets = new Set(); const appointmentUpdates = [];
   mock.method(aws, 'getRegionalClient', () => ({ send: async command => {
     if (command.constructor.name === 'GetCommand') return { Item: structuredClone(row) };
     if (command.input.ExpressionAttributeValues?.[':progress']) row.erasure = structuredClone(command.input.ExpressionAttributeValues[':progress']);
     const table = command.input.TableName;
+    if (command.constructor.name === 'UpdateCommand' && table === process.env.TABLE_APPOINTMENTS) appointmentUpdates.push(command.input);
     if (command.constructor.name === 'QueryCommand' && table === process.env.TABLE_APPOINTMENTS) return { Items: structuredClone(appointments) };
     if (command.constructor.name === 'ScanCommand' && table === process.env.TABLE_TRANSACTIONS) return { Items: structuredClone(TRANSACTIONS) };
     return { Items: [] };
@@ -76,7 +77,7 @@ async function approvedErasure({ failS3Key, appointments = APPOINTMENTS } = {}) 
   const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
   try {
     const response = await fetch(`http://127.0.0.1:${server.address().port}/me`, { method: 'DELETE' });
-    return { status: response.status, body: await response.json(), deleted, listedBuckets, row, logs };
+    return { status: response.status, body: await response.json(), deleted, listedBuckets, row, logs, appointmentUpdates };
   } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
 }
 
@@ -123,4 +124,14 @@ test('an erasure without TEST_MODE appointments asks for no receipt reconciliati
   const result = await approvedErasure({ appointments: APPOINTMENTS.filter(apt => apt.paymentId !== 'TEST_MODE') });
   assert.equal(result.status, 200);
   assert.ok(result.logs.every(line => !line.includes('TEST_MODE')), result.logs.join(' | '));
+});
+
+test('erasure clears the stored patient age on every appointment row (T8-81)', async () => {
+  const result = await approvedErasure();
+  assert.equal(result.status, 200);
+  assert.equal(result.appointmentUpdates.length, APPOINTMENTS.length);
+  for (const update of result.appointmentUpdates) {
+    assert.match(update.UpdateExpression, /patientAge = :null/);
+    assert.equal(update.ExpressionAttributeValues[':null'], null);
+  }
 });
