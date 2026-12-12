@@ -15,6 +15,24 @@ with patch("boto3.resource") as mock_resource, \
 from fastapi.testclient import TestClient
 
 
+@pytest.fixture(autouse=True)
+def no_live_aws(monkeypatch, tmp_path):
+    """Tests must never reach real AWS: remove every credential source, so an unmocked call fails loudly.
+
+    Added 2026-12-12 after a new test sent live DynamoDB/SQS requests through the machine's default profile (T8-91).
+    """
+    for name in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+                 "AWS_SESSION_TOKEN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                 "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-credentials"))
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no-config"))
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    # Older botocore credential sources: AWS_CREDENTIAL_FILE and boto2 config files (~/.boto, /etc/boto.cfg).
+    monkeypatch.delenv("AWS_CREDENTIAL_FILE", raising=False)
+    monkeypatch.setenv("BOTO_CONFIG", str(tmp_path / "no-boto"))
+
+
 @pytest.fixture
 def client():
     """FastAPI test client."""
