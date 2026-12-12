@@ -573,6 +573,27 @@ export const deleteProfile = catchAsync(async (req: Request, res: Response) => {
             ExpressionAttributeValues: { ':progress': JSON.parse(JSON.stringify(value)), ':owner': owner, ':lease': Date.now() + config.leaseSeconds * 1000 } }));
     };
     const workflow = new ErasureWorkflow(progress, persist);
+// T8-87: the subject's own WebSocket connection rows, found by index and deleted one by one, each only if it still
+// belongs to the subject. Run in the chat stage and again after the identity stage, because a sign-in ticket issued
+// shortly before the erasure (or a still-valid access token) can open a connection meanwhile. Sign-in tickets
+// (ticket#<hash>) are not looked up: the key is the hash of a secret the server never keeps. A ticket is valid for
+// at most WS_TICKET_LIFETIME_SECONDS (<= 300 s, checked when used); its stored row (subjectId, role, jurisdiction)
+// is removed by the table TTL on ticketExpiresAt, which DynamoDB applies within days of expiry, and only while TTL
+// is enabled on the table (release precondition). No Scan or BatchWrite on this table.
+const eraseConnectionRows = async () => {
+    const connections = await dynamicDb.send(new QueryCommand({ TableName: TABLE_NAMES.chatConnections,
+        IndexName: 'UserIdIndex', KeyConditionExpression: 'userId = :uid', ExpressionAttributeValues: { ':uid': userId } }));
+    for (const connection of connections.Items || []) {
+        if (typeof connection.connectionId !== 'string' || connection.connectionId.startsWith('ticket#')) continue;
+        try {
+            await dynamicDb.send(new DeleteCommand({ TableName: TABLE_NAMES.chatConnections, Key: { connectionId: connection.connectionId },
+                ConditionExpression: 'userId = :uid', ExpressionAttributeValues: { ':uid': userId } }));
+        } catch (error: any) {
+            // Already gone, or the key now holds another user's row: nothing of the subject's is left there.
+            if (error?.name !== 'ConditionalCheckFailedException') throw error;
+        }
+    }
+};
     try {
 await workflow.stage('appointments', async () => {
 
@@ -713,13 +734,7 @@ await workflow.stage('chat', async () => {
         }
         chatLastKey = chatScan.LastEvaluatedKey;
     } while (chatLastKey);
-    const tickets = await dynamicDb.send(new ScanCommand({ TableName: TABLE_NAMES.chatConnections,
-        FilterExpression: 'subjectId = :uid AND #kind = :kind', ExpressionAttributeNames: { '#kind': 'kind' },
-        ExpressionAttributeValues: { ':uid': userId, ':kind': 'CONNECTION_TICKET' } }));
-    for (let start = 0; start < (tickets.Items || []).length; start += 25) {
-        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [TABLE_NAMES.chatConnections]: tickets.Items.slice(start, start + 25)
-            .map((item: any) => ({ DeleteRequest: { Key: { connectionId: item.connectionId } } })) } }));
-    }
+    await eraseConnectionRows();
     // Granular GDPR audit for chat history erasure
     {
         await writeAuditLog(userId, userId, "GDPR_CHAT_ERASURE", "Chat history deleted under GDPR Art. 17 right to erasure", { region });
@@ -1155,10 +1170,17 @@ await workflow.stage('transactions', async () => {
 });
 await workflow.stage('analytics-dlq', async () => {
 
-    const regionalS3 = getRegionalS3Client(region);
+    // The analytics dead-letter store per region: DLQ_BUCKET (US) and DLQ_BUCKET_EU, both required. The value 'none'
+    // states that the region has no such store; it is recorded in the audit trail. A missing setting fails the stage.
+    // The legacy stream-to-BigQuery function (deleted Feb 2026) wrote failed prescription rows to failed-inserts/ in
+    // the US data-lake bucket; nothing writes an EU one (found 2026-12-12, T8-87; the former '<name>-eu' never existed).
     const isEU = region.toUpperCase() === 'EU';
-    const dlqBucket = setting("DLQ_BUCKET");
-    const dlqBucketName = isEU ? `${dlqBucket}-eu` : dlqBucket;
+    const dlqBucketName = setting(isEU ? 'DLQ_BUCKET_EU' : 'DLQ_BUCKET');
+    if (dlqBucketName === 'none') {
+        await writeAuditLog(userId, userId, 'GDPR_DLQ_NOT_PRESENT', 'No analytics dead-letter store configured for this region', { region });
+        return;
+    }
+    const regionalS3 = getRegionalS3Client(region);
     const hashedPatientId = createHash('sha256')
         .update(userId + requiredEnv('HIPAA_SALT')).digest('hex');
     await eraseSubjectDlqVersions(regionalS3, dlqBucketName, 'failed/', [userId, hashedPatientId], config);
@@ -1190,6 +1212,7 @@ await workflow.stage('ehr-objects', async () => {
                 if (error.name !== 'UserNotFoundException') throw error;
             }
         });
+        await workflow.stage('connections-after-identity', eraseConnectionRows);
         await workflow.stage('profile', async () => {
             await rawDb.send(new UpdateCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { patientId: userId },
                 UpdateExpression: 'SET #s = :status, #n = :name, email = :null, avatar = :null, phone = :null, address = :null, dob = :null, #resource = :empty, preferences = :empty, fcmToken = :null, isIdentityVerified = :false',

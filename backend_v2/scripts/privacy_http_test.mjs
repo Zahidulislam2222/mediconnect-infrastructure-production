@@ -17,13 +17,14 @@ const audit = require('./dist/shared/audit.js');
 const { GoogleAuth } = require('google-auth-library');
 const { deleteProfile, reviewErasure, exportPatientData } = require('./dist/patient-service/src/controllers/patient.controller.js');
 
-async function scenario(run, { approved = false, analyticsAvailable = false, identity = { id: 'test-patient', region: 'EU' }, subscription = null, subscriptionFails = false, auditFails = false, tableRows = {} } = {}) {
+async function scenario(run, { approved = false, analyticsAvailable = false, identity = { id: 'test-patient', region: 'EU' }, subscription = null, subscriptionFails = false, auditFails = false, tableRows = {}, deleteFails = null } = {}) {
   process.env.PRIVACY_EXECUTION_ENABLED = approved ? 'true' : 'false';
   const requestId = '00000000-0000-4000-8000-000000000001';
   let row = { patientId: 'test-patient', name: 'Synthetic Person', isIdentityVerified: true,
     ...(approved ? { erasure: { requestId, requestedAt: new Date().toISOString(), completed: [], state: 'REVIEW_REQUIRED' },
       erasureApproval: { requestId, decision: 'APPROVED', policyVersion: process.env.PRIVACY_POLICY_VERSION, retainedCategories: ['medical', 'financial', 'audit', 'consent'] } } : {}) };
   const commands = [];
+  const s3Commands = [];
   mock.method(aws, 'getRegionalClient', region => {
     assert.equal(region, 'EU');
     return { send: async command => {
@@ -33,6 +34,10 @@ async function scenario(run, { approved = false, analyticsAvailable = false, ide
         return { Item: subscription ? structuredClone(subscription) : undefined };
       }
       if (command.constructor.name === 'GetCommand') return { Item: structuredClone(row) };
+      if (command.constructor.name === 'DeleteCommand' && deleteFails) {
+        const error = deleteFails(command);
+        if (error) throw error;
+      }
       if (['QueryCommand', 'ScanCommand'].includes(command.constructor.name) && tableRows[command.input.TableName]) {
         return { Items: structuredClone(tableRows[command.input.TableName]) };
       }
@@ -58,6 +63,7 @@ async function scenario(run, { approved = false, analyticsAvailable = false, ide
   mock.method(aws, 'getRegionalS3Client', region => {
     assert.equal(analyticsAvailable, true); assert.equal(region, 'EU');
     return { send: async command => {
+      s3Commands.push(command);
       assert.equal(command.constructor.name, 'ListObjectVersionsCommand');
       return { Versions: [], DeleteMarkers: [] };
     } };
@@ -77,7 +83,7 @@ async function scenario(run, { approved = false, analyticsAvailable = false, ide
   app.post('/privacy/erasure/:patientId/review', reviewErasure);
   app.use((error, _req, res, _next) => res.status(500).json({ error: 'test controlled error' }));
   const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
-  try { await run({ base: `http://127.0.0.1:${server.address().port}`, commands, row: () => row, cognito, ses, auditLog, auditOrder }); }
+  try { await run({ base: `http://127.0.0.1:${server.address().port}`, commands, s3Commands, row: () => row, cognito, ses, auditLog, auditOrder }); }
   finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
 }
 
@@ -99,8 +105,8 @@ test('HTTP approved erasure completes every stage before identity removal; repea
     const response = await fetch(`${h.base}/me`, { method: 'DELETE' });
     assert.equal(response.status, 200); assert.equal((await response.json()).status, 'ERASED_WITH_RETENTION');
     assert.equal(h.row().erasure.state, 'COMPLETED');
-    assert.equal(h.row().erasure.completed.length, 36); // T4-3 added the 'chatbot' stage
-    assert.deepEqual(h.row().erasure.completed.slice(-3), ['completion-audit', 'identity', 'profile']);
+    assert.equal(h.row().erasure.completed.length, 37); // T4-3 added 'chatbot'; T8-87 'connections-after-identity'
+    assert.deepEqual(h.row().erasure.completed.slice(-4), ['completion-audit', 'identity', 'connections-after-identity', 'profile']);
     assert.equal(h.cognito.mock.callCount(), 1); assert.equal(h.ses.mock.callCount(), 0);
     const retry = await fetch(`${h.base}/me`, { method: 'DELETE' }); assert.equal(retry.status, 200);
     assert.equal(h.cognito.mock.callCount(), 1);
@@ -237,4 +243,113 @@ test('HTTP export includes assistant sessions and usage and an audit history tha
     const auditScan = h.commands.find(command => command.input.TableName === process.env.TABLE_AUDIT);
     assert.equal(auditScan.input.ExpressionAttributeValues[':pid'], 'test-patient', 'the audit read is filtered to the subject');
   }, { analyticsAvailable: true, tableRows });
+});
+
+// T8-87: the erasure removes the subject's own WebSocket connection rows by index, one conditional delete per row, in
+// the chat stage and again after the identity stage; it never Scans or BatchWrites the connections table (the patient
+// role may not, and sign-in tickets are left to TTL).
+const connectionRows = () => [
+  { connectionId: 'test-conn-1', userId: 'test-patient', ttl: 1 },
+  { connectionId: 'test-conn-2', userId: 'test-patient', ttl: 1 },
+  // Real tickets carry subjectId, never userId, so the index never returns one; this checks the defensive skip.
+  { connectionId: 'ticket#test-hash', userId: 'test-patient', kind: 'CONNECTION_TICKET' },
+];
+function withSettings(t, values) {
+  const saved = Object.fromEntries(Object.keys(values).map(name => [name, process.env[name]]));
+  for (const [name, value] of Object.entries(values)) {
+    if (value === undefined) delete process.env[name]; else process.env[name] = value;
+  }
+  t.after(() => { for (const [name, value] of Object.entries(saved)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; } });
+}
+const CONNECTIONS = 'test-chat-connections';
+const onConnections = h => h.commands.filter(command => command.input.TableName === CONNECTIONS || command.input.RequestItems?.[CONNECTIONS]);
+const conditionFailed = () => Object.assign(new Error('test condition failed'), { name: 'ConditionalCheckFailedException' });
+
+test('HTTP erasure deletes only the subject connection rows, by index query and conditional delete, twice', async (t) => {
+  withSettings(t, { TABLE_CHAT_CONNECTIONS: CONNECTIONS });
+  await scenario(async h => {
+    const response = await fetch(`${h.base}/me`, { method: 'DELETE' });
+    assert.equal(response.status, 200);
+    assert.equal(h.row().erasure.completed.length, 37);
+    const calls = onConnections(h);
+    assert.deepEqual(calls.map(command => command.constructor.name), ['QueryCommand', 'DeleteCommand', 'DeleteCommand', 'QueryCommand', 'DeleteCommand', 'DeleteCommand'],
+      'chat stage and the pass after identity: one index query, one delete per connection row; no Scan, BatchWrite or ticket delete');
+    for (const query of calls.filter(command => command.constructor.name === 'QueryCommand')) {
+      assert.equal(query.input.IndexName, 'UserIdIndex');
+      assert.equal(query.input.KeyConditionExpression, 'userId = :uid');
+      assert.equal(query.input.ExpressionAttributeValues[':uid'], 'test-patient');
+    }
+    const deletes = calls.filter(command => command.constructor.name === 'DeleteCommand');
+    assert.deepEqual(deletes.map(command => command.input.Key.connectionId), ['test-conn-1', 'test-conn-2', 'test-conn-1', 'test-conn-2']);
+    for (const command of deletes) {
+      assert.equal(command.input.ConditionExpression, 'userId = :uid');
+      assert.equal(command.input.ExpressionAttributeValues[':uid'], 'test-patient');
+    }
+    const identityAt = h.cognito.mock.calls.length;
+    assert.equal(identityAt, 1);
+    assert.ok(h.auditLog.mock.calls.some(call => call.arguments[2] === 'GDPR_CHAT_ERASURE'), 'the chat erasure audit is still written');
+  }, { approved: true, analyticsAvailable: true, tableRows: { [CONNECTIONS]: connectionRows() } });
+});
+
+test('HTTP erasure treats a connection row deleted meanwhile as done and still deletes the next one', async (t) => {
+  withSettings(t, { TABLE_CHAT_CONNECTIONS: CONNECTIONS });
+  await scenario(async h => {
+    const response = await fetch(`${h.base}/me`, { method: 'DELETE' });
+    assert.equal(response.status, 200);
+    assert.equal(h.row().erasure.state, 'COMPLETED');
+    const deleted = onConnections(h).filter(command => command.constructor.name === 'DeleteCommand').map(command => command.input.Key.connectionId);
+    assert.deepEqual(deleted.slice(0, 2), ['test-conn-1', 'test-conn-2'], 'the failed condition on the first row does not stop the second');
+  }, { approved: true, analyticsAvailable: true, tableRows: { [CONNECTIONS]: connectionRows() },
+    deleteFails: command => command.input.Key?.connectionId === 'test-conn-1' ? conditionFailed() : null });
+});
+
+test('HTTP erasure stops at the chat stage when a connection delete is refused, and runs no later stage', async (t) => {
+  withSettings(t, { TABLE_CHAT_CONNECTIONS: CONNECTIONS });
+  await scenario(async h => {
+    const response = await fetch(`${h.base}/me`, { method: 'DELETE' });
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).status, 'RETRY_REQUIRED');
+    assert.equal(h.row().erasure.failedStage, 'chat');
+    assert.deepEqual(h.row().erasure.completed, ['appointments', 'analytics']);
+    assert.equal(h.cognito.mock.callCount(), 0);
+  }, { approved: true, analyticsAvailable: true, tableRows: { [CONNECTIONS]: connectionRows() },
+    deleteFails: command => command.input.TableName === CONNECTIONS
+      ? Object.assign(new Error('test access denied'), { name: 'AccessDeniedException' }) : null });
+});
+
+// T8-87 follow-through: the analytics dead-letter store is named per region (DLQ_BUCKET, DLQ_BUCKET_EU). 'none' says
+// the region has none (recorded in the audit trail); a missing setting fails the stage instead of skipping it.
+const dlqListings = h => h.s3Commands.filter(command => /^failed(-inserts)?\//.test(command.input.Prefix ?? ''));
+
+test("HTTP erasure records 'none' for a region without an analytics dead-letter store and lists nothing there", async (t) => {
+  withSettings(t, { DLQ_BUCKET: 'test-dlq-us', DLQ_BUCKET_EU: 'none' });
+  await scenario(async h => {
+    const response = await fetch(`${h.base}/me`, { method: 'DELETE' });
+    assert.equal(response.status, 200);
+    assert.ok(h.row().erasure.completed.includes('analytics-dlq'));
+    assert.deepEqual(dlqListings(h), [], 'no dead-letter listing');
+    assert.equal(h.s3Commands.some(command => String(command.input.Bucket).startsWith('test-dlq')), false, 'no call to any dead-letter bucket');
+    assert.ok(h.s3Commands.length > 0, 'the other storage stages still ran');
+    assert.ok(h.auditLog.mock.calls.some(call => call.arguments[2] === 'GDPR_DLQ_NOT_PRESENT'), 'the skip is in the audit trail');
+  }, { approved: true, analyticsAvailable: true });
+});
+
+test('HTTP erasure searches the configured regional dead-letter bucket by its own name', async (t) => {
+  withSettings(t, { DLQ_BUCKET: 'test-dlq-us', DLQ_BUCKET_EU: 'test-dlq-eu-store' });
+  await scenario(async h => {
+    const response = await fetch(`${h.base}/me`, { method: 'DELETE' });
+    assert.equal(response.status, 200);
+    assert.deepEqual(dlqListings(h).map(command => [command.input.Bucket, command.input.Prefix]),
+      [['test-dlq-eu-store', 'failed/'], ['test-dlq-eu-store', 'failed-inserts/']], 'EU subject: the EU setting, no derived name');
+  }, { approved: true, analyticsAvailable: true });
+});
+
+test('HTTP erasure fails the dead-letter stage when the regional setting is missing', async (t) => {
+  withSettings(t, { DLQ_BUCKET_EU: undefined });
+  await scenario(async h => {
+    const response = await fetch(`${h.base}/me`, { method: 'DELETE' });
+    assert.equal(response.status, 503);
+    assert.equal(h.row().erasure.failedStage, 'analytics-dlq');
+    assert.equal(h.cognito.mock.callCount(), 0);
+  }, { approved: true, analyticsAvailable: true });
 });

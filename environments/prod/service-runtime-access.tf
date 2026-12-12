@@ -1,8 +1,11 @@
 # Application access; applied live 2026-12-11 with the owner's approval (put-role-policy, same documents).
 # Index and batch calls the doctor and communication services make that their roles did not allow (found live and by
 # the code-versus-role audit of 2026-12-11: T3-10, T7-26, T8-86). One new inline policy per role; the existing inline
-# policies are not changed. Not granted here on purpose: doctor-payouts (its handler is not routed) and the patient
-# role's chat-connections ticket clean-up (needs a narrower code path first, T8-87).
+# policies are not changed. Not granted here on purpose: doctor-payouts (its handler is not routed, T3-11).
+# T8-87 (prepared 2026-12-12): patient erasure removes the subject's own WebSocket connection rows (index query + one
+# conditional delete per row); the patient role gets no Scan or BatchWriteItem there and may never write or delete a
+# sign-in ticket (ticket#*), which the table TTL on ticketExpiresAt removes. The same policy adds the two stores the
+# erasure also searches and the role lacked: EU recordings and the US analytics dead-letter prefixes.
 locals {
   service_runtime_table_arn_prefixes = [
     for region in [data.aws_region.booking_runtime_us.name, data.aws_region.booking_runtime_eu.name] :
@@ -40,6 +43,52 @@ locals {
         },
       ]
     }
+    "mediconnect-patient-role" = {
+      policy = "t887-patient-erasure-access"
+      grants = [
+        {
+          # Erasure finds the subject's own WebSocket connection rows.
+          actions   = ["dynamodb:Query"]
+          resources = ["mediconnect-chat-connections/index/UserIdIndex"]
+        },
+        {
+          # Erasure deletes those rows one by one (the code also requires userId = subject).
+          actions   = ["dynamodb:DeleteItem"]
+          resources = ["mediconnect-chat-connections"]
+          condition = { "ForAllValues:StringNotLike" = { "dynamodb:LeadingKeys" = ["ticket#*"] } }
+        },
+        {
+          # Never a sign-in ticket, whatever another policy allows (defence in depth).
+          effect    = "Deny"
+          actions   = ["dynamodb:DeleteItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:BatchWriteItem"]
+          resources = ["mediconnect-chat-connections"]
+          condition = { "ForAnyValue:StringLike" = { "dynamodb:LeadingKeys" = ["ticket#*"] } }
+        },
+        {
+          # EU consultation recordings: list and delete every version under recordings/<appointment>/.
+          actions   = ["s3:ListBucketVersions"]
+          arns      = [module.s3_eu.bucket_arns["mediconnect-consultation-recordings-eu"]]
+          condition = { "StringLike" = { "s3:prefix" = ["recordings/*"] } }
+        },
+        {
+          actions = ["s3:DeleteObjectVersion"]
+          arns    = ["${module.s3_eu.bucket_arns["mediconnect-consultation-recordings-eu"]}/recordings/*"]
+        },
+        {
+          # US analytics dead-letter store: failed rows the legacy stream-to-BigQuery function wrote (DLQ_BUCKET).
+          actions   = ["s3:ListBucketVersions"]
+          arns      = [module.s3_us.bucket_arns["mediconnect-datalake-950110266426"]]
+          condition = { "StringLike" = { "s3:prefix" = ["failed/*", "failed-inserts/*"] } }
+        },
+        {
+          actions = ["s3:GetObjectVersion", "s3:DeleteObjectVersion"]
+          arns = [
+            "${module.s3_us.bucket_arns["mediconnect-datalake-950110266426"]}/failed/*",
+            "${module.s3_us.bucket_arns["mediconnect-datalake-950110266426"]}/failed-inserts/*",
+          ]
+        },
+      ]
+    }
   }
 }
 
@@ -49,12 +98,24 @@ resource "aws_iam_role_policy" "service_runtime_tables" {
   role     = each.key
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [for grant in each.value.grants : {
-      Effect = "Allow"
+    Statement = [for grant in each.value.grants : merge({
+      Effect = try(grant.effect, "Allow")
       Action = grant.actions
-      Resource = flatten([
-        for prefix in local.service_runtime_table_arn_prefixes : [for resource in grant.resources : "${prefix}/${resource}"]
-      ])
-    }]
+      Resource = concat(flatten([
+        for prefix in local.service_runtime_table_arn_prefixes : [for resource in try(grant.resources, []) : "${prefix}/${resource}"]
+      ]), try(grant.arns, []))
+    }, try({ Condition = grant.condition }, {}))]
   })
+
+  lifecycle {
+    precondition {
+      # try() above would silently drop a misspelt key (an unconditional DeleteItem would allow ticket deletes).
+      condition = alltrue([for grant in each.value.grants :
+        length(setsubtract(keys(grant), ["actions", "resources", "arns", "condition", "effect"])) == 0
+        && length(concat(try(grant.resources, []), try(grant.arns, []))) > 0
+        && contains(["Allow", "Deny"], try(grant.effect, "Allow"))
+      ])
+      error_message = "Each grant may use only actions, resources, arns, condition and effect, and needs at least one resource."
+    }
+  }
 }

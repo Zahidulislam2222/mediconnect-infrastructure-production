@@ -86,7 +86,7 @@ const allVersions = key => [`${bucket()}|${key}|v1`, `${bucket()}|${key}|m1`];
 test('approved erasure deletes every version of ledger, payment and appointment receipts in the EU receipt bucket', async () => {
   const result = await approvedErasure();
   assert.equal(result.status, 200);
-  assert.equal(result.row.erasure.completed.length, 36); // T4-3 added the 'chatbot' stage
+  assert.equal(result.row.erasure.completed.length, 37); // T4-3 added 'chatbot'; T8-87 'connections-after-identity'
   for (const key of ['receipts/test-bill-1.pdf', 'receipts/pi_test_paid.pdf', 'receipts/test-apt-paid.pdf',
     'receipts/test-apt-unpaid.pdf', 'receipts/test-apt-legacy.pdf']) {
     for (const version of allVersions(key)) assert.ok(result.deleted.includes(version), `missing deletion ${version}`);
