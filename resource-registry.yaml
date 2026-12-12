@@ -293,7 +293,7 @@ dynamodb:
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
     app_files: [backend_v2/communication-service (WebSocket connections), backend_v2/patient-service (erasure: own connection rows), backend_v2/ws-authorizer (connection tickets)]
     env_var: TABLE_CHAT_CONNECTIONS
-    runtime_access: "comm-role inline t726-comm-chat-connection-index: Query on index UserIdIndex (chat delivery, T7-26) (environments/prod/service-runtime-access.tf; applied live 2026-12-11, owner-approved). patient-role inline t887-patient-erasure-access: Query on index UserIdIndex + DeleteItem with LeadingKeys not ticket#*, explicit Deny of ticket# writes/deletes (erasure of the subject's own connection rows, T8-87; prepared 2026-12-12, NOT live until owner approval). Live TTL is DISABLED in both regions although Terraform declares ticketExpiresAt (drift; tickets rely on it)"
+    runtime_access: "comm-role inline t726-comm-chat-connection-index: Query on index UserIdIndex (chat delivery, T7-26) (environments/prod/service-runtime-access.tf; applied live 2026-12-11, owner-approved). patient-role inline t887-patient-erasure-access: Query on index UserIdIndex + DeleteItem with LeadingKeys not ticket#*, explicit Deny of ticket# writes/deletes (erasure of the subject's own connection rows, T8-87; applied live 2026-12-12, owner-approved). TTL on ticketExpiresAt enabled live in both regions 2026-12-12 (drift with Terraform closed)"
     hardcoded: false
     status: OK
 
@@ -456,7 +456,7 @@ s3:
   - name: mediconnect-consultation-recordings-eu
     tf_file: environments/prod/s3_eu.tf
     app_files: [backend_v2/communication-service, backend_v2/patient-service (erasure of recordings/<appointment>/)]
-    runtime_access: "patient-role inline t887-patient-erasure-access: s3:ListBucketVersions (s3:prefix recordings/*) + s3:DeleteObjectVersion on recordings/* (T8-87; prepared 2026-12-12, NOT live until owner approval)"
+    runtime_access: "patient-role inline t887-patient-erasure-access: s3:ListBucketVersions (s3:prefix recordings/*) + s3:DeleteObjectVersion on recordings/* (T8-87; applied live 2026-12-12, owner-approved)"
     status: OK
 
   - name: mediconnect-consultation-files
@@ -493,7 +493,7 @@ s3:
   - name: mediconnect-datalake-950110266426
     tf_file: environments/prod/s3_us.tf
     app_files: [legacy_lambdas/mediconnect-stream-to-bigquery (deleted live by 2026-02; wrote failed rows to failed-inserts/), backend_v2/patient-service (erasure searches failed/ and failed-inserts/; env DLQ_BUCKET)]
-    runtime_access: "patient-role inline t887-patient-erasure-access: s3:ListBucketVersions (s3:prefix failed/*, failed-inserts/*) + s3:GetObjectVersion/DeleteObjectVersion on those prefixes (T8-87; prepared 2026-12-12, NOT live until owner approval). A disabled event-source mapping (prescriptions stream) still points at the deleted function"
+    runtime_access: "patient-role inline t887-patient-erasure-access: s3:ListBucketVersions (s3:prefix failed/*, failed-inserts/*) + s3:GetObjectVersion/DeleteObjectVersion on those prefixes (T8-87; applied live 2026-12-12, owner-approved). A disabled event-source mapping (prescriptions stream) still points at the deleted function"
     status: OK
 
   - name: mediconnect-audit-logs-950110266426

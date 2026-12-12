@@ -2,7 +2,7 @@
 # Index and batch calls the doctor and communication services make that their roles did not allow (found live and by
 # the code-versus-role audit of 2026-12-11: T3-10, T7-26, T8-86). One new inline policy per role; the existing inline
 # policies are not changed. Not granted here on purpose: doctor-payouts (its handler is not routed, T3-11).
-# T8-87 (prepared 2026-12-12): patient erasure removes the subject's own WebSocket connection rows (index query + one
+# T8-87 (applied live 2026-12-12 with the owner's approval, put-role-policy, same document): patient erasure removes the subject's own WebSocket connection rows (index query + one
 # conditional delete per row); the patient role gets no Scan or BatchWriteItem there and may never write or delete a
 # sign-in ticket (ticket#*), which the table TTL on ticketExpiresAt removes. The same policy adds the two stores the
 # erasure also searches and the role lacked: EU recordings and the US analytics dead-letter prefixes.
