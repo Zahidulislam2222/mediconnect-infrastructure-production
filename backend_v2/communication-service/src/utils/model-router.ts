@@ -52,8 +52,9 @@ export class ModelRouter {
     private circuitBreaker: AICircuitBreaker;
     private config: TaskModelConfig | null = null;
 
-    constructor() {
-        this.circuitBreaker = new AICircuitBreaker();
+    /** Evaluations pass a breaker around createBuildEvalProvider(), so their spend stays on the build ledger. */
+    constructor(circuitBreaker: AICircuitBreaker = new AICircuitBreaker()) {
+        this.circuitBreaker = circuitBreaker;
     }
 
     /** Model settings load on first use: with no model configured the service still starts and every AI call fails
@@ -71,17 +72,18 @@ export class ModelRouter {
         taskType: TaskType,
         prompt: string,
         region: string,
+        system?: string,
     ): Promise<ModelRouterResponse> {
         const startTime = Date.now();
         const modelConfig = this.taskConfig()[taskType];
 
         if (!modelConfig) {
             safeError(`ModelRouter: Unknown task type "${taskType}", falling back to generation`);
-            return this.route('generation', prompt, region);
+            return this.route('generation', prompt, region, system);
         }
 
         const logs: string[] = [];
-        const response = await this.circuitBreaker.generateWithConfig(prompt, logs, region, modelConfig);
+        const response = await this.circuitBreaker.generateWithConfig(prompt, logs, region, modelConfig, system);
         const latencyMs = Date.now() - startTime;
 
         if (logs.length > 0) {

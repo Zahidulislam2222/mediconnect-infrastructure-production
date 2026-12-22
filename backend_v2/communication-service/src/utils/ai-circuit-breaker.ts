@@ -30,9 +30,9 @@ export class AICircuitBreaker {
         return { ...response, text: scrubPII(response.text) };
     }
 
-    /** Text generation with per-task model settings (used by the model router). */
-    public async generateWithConfig(prompt: string, logs: string[], region: string, config: ModelConfig): Promise<AIResponse> {
-        const response = await this.provider.generate(scrubPII(prompt), region, config, logs);
+    /** Text generation with per-task model settings (used by the model router). `system` is the service's own fixed text. */
+    public async generateWithConfig(prompt: string, logs: string[], region: string, config: ModelConfig, system?: string): Promise<AIResponse> {
+        const response = await this.provider.generate(scrubPII(prompt), region, config, logs, system);
         return { ...response, text: scrubPII(response.text) };
     }
 }

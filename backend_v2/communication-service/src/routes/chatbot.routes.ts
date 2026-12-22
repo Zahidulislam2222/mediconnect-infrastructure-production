@@ -1,19 +1,22 @@
 /**
  * Chatbot Routes
- * Public: /chatbot/message (with optional auth — public gets 5/day, auth gets more)
- * Authenticated: /chatbot/history, /chatbot/usage
+ * Every route needs a sign-in; without one the answer is 401. There is no public tier (T8-57): all visitors would share
+ * one usage row, so one person could use up everyone's daily messages. Before opening a public tier, key visitors by a
+ * verified session or hashed address first.
  */
 
 import { Router } from 'express';
+import { authMiddleware } from '../middleware/auth.middleware';
 import { sendMessage, getHistory, getUsage } from '../controllers/chatbot.controller';
 
 const router = Router();
 
-// Main chatbot endpoint — works for both public and authenticated users
-// Auth is optional — controller checks user tier for rate limits
+// Stated here so the rule does not depend on which router index.ts mounts first.
+router.use(authMiddleware);
+
+// Main chatbot endpoint
 router.post('/message', sendMessage);
 
-// These require authentication
 router.get('/history/:sessionId', getHistory);
 router.get('/usage', getUsage);
 

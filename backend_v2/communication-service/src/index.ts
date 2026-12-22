@@ -103,7 +103,7 @@ app.use("/", communicationRoutes);
 app.use("/ai", authMiddleware, aiLimiter);
 app.use("/ai", aiRoutes);
 
-// Chatbot: public access (rate limited per tier) + authenticated users get more messages
+// Chatbot: signed-in users only (401 otherwise), limited per user and tier
 app.use("/chatbot", chatbotRoutes);
 
 // --- 4. 100% COMPLIANT VAULT SYNC ---

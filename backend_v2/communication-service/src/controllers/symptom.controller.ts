@@ -12,6 +12,7 @@ import { loadAnalyticsRow } from '../../../shared/analytics-sink';
 import { createHash, randomUUID } from "crypto";
 import { requiredEnv } from '../../../shared/settings';
 import { AIUnavailableError, parseClinicalAssessment } from '../utils/clinical-assessment';
+import { detectEmergency, emergencyGuidance } from '../utils/emergency';
 
 const aiService = new AICircuitBreaker();
 
@@ -26,6 +27,18 @@ export const checkSymptoms = async (req: Request, res: Response) => {
     const userRegion = extractRegion(req);
 
     try {
+        // C1: an emergency gets the fixed guidance at once, before any language service or model. The answer has the
+        // normal shape, so every client shows it; no report is produced.
+        const emergency = detectEmergency(text);
+        if (emergency) {
+            writeAuditLog(user.sub, "AI_SYSTEM", "SYMPTOM_CHECK", "Emergency guidance shown", { region: userRegion, ipAddress: req.ip })
+                .catch((e: any) => safeError("[SYMPTOM] Audit write failed", { error: e?.message }));
+            return res.json({
+                success: true, status: 'available', intent: 'emergency',
+                analysis: { risk: 'Critical', reason: emergencyGuidance(userRegion.toUpperCase() === 'EU' ? 'EU' : 'US', emergency) },
+            });
+        }
+
         // 1. HIPAA: Scrub PII before any processing
         const cleanText = scrubPII(text);
 

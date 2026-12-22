@@ -294,9 +294,9 @@ export function markAiReservation(): void {
  * Upper bound of the input tokens of one request. Text counts its UTF-8 bytes (a byte-level tokenizer never makes more
  * tokens than bytes), each image a configured worst case, any other block its JSON size, plus a framing allowance.
  */
-export function estimateInputTokens(content: MessageContent, runtime: Pick<ProviderRuntime, 'imageInputTokens' | 'inputOverheadTokens'>): number {
+export function estimateInputTokens(content: MessageContent, runtime: Pick<ProviderRuntime, 'imageInputTokens' | 'inputOverheadTokens'>, system = ''): number {
     const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : content;
-    let tokens = runtime.inputOverheadTokens;
+    let tokens = runtime.inputOverheadTokens + Buffer.byteLength(system, 'utf8');
     for (const block of blocks as Array<{ type: string; text?: string }>) {
         if (block.type === 'text') tokens += Buffer.byteLength(block.text ?? '', 'utf8');
         else if (block.type === 'image') tokens += runtime.imageInputTokens;
@@ -345,7 +345,8 @@ export class AIProvider {
 
     constructor(private readonly deps: ProviderDependencies = defaultProviderDependencies, private readonly purpose: LedgerPurpose = 'service') {}
 
-    public async generate(content: MessageContent, region: string, config: ModelConfig, logs: string[] = []): Promise<AIResponse> {
+    /** `system` carries the service's own rules, apart from any user or retrieved text; it is part of the reserved cost. */
+    public async generate(content: MessageContent, region: string, config: ModelConfig, logs: string[] = [], system?: string): Promise<AIResponse> {
         let runtime: ProviderRuntime;
         try {
             runtime = loadProviderRuntime(this.purpose);
@@ -353,7 +354,7 @@ export class AIProvider {
             safeError('AI provider settings are missing or invalid', error);
             throw new AIUnavailableError();
         }
-        const estimatedInput = estimateInputTokens(content, runtime);
+        const estimatedInput = estimateInputTokens(content, runtime, system);
         if (estimatedInput > runtime.maxInputTokens) {
             safeLog(`AI request refused before any call: estimated input ${estimatedInput} tokens over AI_MAX_INPUT_TOKENS`);
             throw new AIUnavailableError();
@@ -393,6 +394,7 @@ export class AIProvider {
                     model: attempt.model,
                     max_tokens: config.maxTokens,
                     output_config: { effort: config.effort },
+                    ...(system ? { system } : {}),
                     messages: [{ role: 'user' as const, content }],
                     ...(attempt.provider.routing ?? {}),
                 } as Anthropic.MessageCreateParamsNonStreaming;
