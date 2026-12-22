@@ -283,6 +283,31 @@ test('payment captured while the prescription was being cancelled is recorded fo
   } finally { mock.restoreAll(); }
 });
 
+// T3-12: a refill the prescriber declined is back on its dispensed fill and its refill bill is CANCELLED. A payment that
+// still arrives for that bill (a checkout opened before the decline) is recorded and flagged for refund review; it never
+// reopens the fill, never moves stock and is never treated as an old debt (the bill is newer than the hand-over).
+test('a late payment for a declined refill is recorded for refund review and never reopens the fill', async () => {
+  for (const [label, bill] of [
+    ['dated refill bill', { status: 'CANCELLED', cancelReason: 'REFILL_DENIED', createdAt: '2026-02-01T00:00:00Z' }],
+    ['undated refill bill', { status: 'CANCELLED', cancelReason: 'REFILL_DENIED' }],
+  ]) {
+    try {
+      const h = harness({
+        rx: { status: 'DISPENSED', paymentStatus: 'UNPAID', dispensedAt: '2026-01-05T00:00:00Z', refillsRemaining: 1,
+          refillDeniedAt: '2026-02-02T00:00:00Z', refillDeniedBy: 'test-doctor' },
+        bill,
+      });
+      const before = structuredClone(h.rx());
+      assert.equal((await h.deliver()).status, 200, label);
+      assert.equal(h.bill().status, 'PAID', `${label}: captured money is still recorded`);
+      assert.equal(h.bill().paymentIntentId, 'pi_test', label);
+      assert.equal(h.bill().reviewReason, 'PRESCRIPTION_NOT_PAYABLE', `${label}: flagged for refund review`);
+      assert.deepEqual(h.rx(), before, `${label}: the declined refill is not reopened`);
+      assert.equal(h.stock(), 5, `${label}: nothing is dispensed`);
+    } finally { mock.restoreAll(); }
+  }
+});
+
 test('a ledger reference to a missing prescription is flagged, never created', async () => {
   try {
     const h = harness({ withoutRx: true });

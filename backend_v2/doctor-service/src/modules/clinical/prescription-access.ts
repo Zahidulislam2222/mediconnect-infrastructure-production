@@ -47,6 +47,14 @@ export async function canListPrescriptions(
     return relationship.Item?.relationship === 'isTreatedBy';
 }
 
+/** True when a transaction was refused because another write on the same rows was in progress; nothing was written. */
+export function isWriteConflict(error: unknown): boolean {
+    const { name, CancellationReasons } = (error ?? {}) as { name?: string; CancellationReasons?: { Code?: string }[] };
+    return name === 'TransactionCanceledException' && Array.isArray(CancellationReasons)
+        && CancellationReasons.some(reason => reason?.Code === 'TransactionConflict')
+        && CancellationReasons.every(reason => ['None', 'ConditionalCheckFailed', 'TransactionConflict'].includes(reason?.Code ?? 'None'));
+}
+
 /**
  * True only when a write lost because the record changed. A transaction cancelled for a transient reason
  * (TransactionConflict, throttling, validation) is not a conflict and must not be reported as "already processed".

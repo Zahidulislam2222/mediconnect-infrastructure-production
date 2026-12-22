@@ -1,6 +1,7 @@
 import { requestJurisdiction } from '../../../shared/region-context';
 import { createPortabilityBundle } from '../../../shared/fhir-portability';
 import { obtainErasureRefund } from '../../../shared/privacy-refund';
+import { endErasedPatientSubscriptions } from '../../../shared/privacy-subscription';
 import { completeErasureQuery, completeAnalyticsExport } from '../../../shared/privacy-analytics';
 import { z } from 'zod';
 import { completePrivacyClient, eraseS3Versions, eraseSubjectDlqVersions, ErasureWorkflow, ErasureProgress } from '../../../shared/privacy-operations';
@@ -23,12 +24,13 @@ import { GoogleAuth } from "google-auth-library";
 import { safeLog, safeError } from '../../../shared/logger';
 import { ownAvatarKey, readableAvatar } from '../../../shared/avatar-key';
 import { writeAuditLog } from '../../../shared/audit';
-import { encryptPHI, decryptPHI, decryptToken } from '../../../shared/kms-crypto';
+import { encryptPHI, decryptPHI, decryptToken, isPhiCiphertext } from '../../../shared/kms-crypto';
 import axios from 'axios';
 import { publishEvent, EventType } from '../../../shared/event-bus';
 import { TABLE_NAMES, requiredEnv, requiredResourceName, setting, getPrivacySettings, getPrivacyAnalyticsSettings } from '../../../shared/settings';
 import { PATIENT_ROWS_TABLES, allItems, patientRowsCommand, patientRowsTableName, rowPrimaryKey } from '../../../shared/patient-data-tables';
 import { ERASED_MARKER } from '../../../shared/erasure';
+import { ageInYears } from '../../../shared/patient-age';
 
 // Shared Clients
 import { getRegionalClient, getRegionalS3Client, getRegionalRekognitionClient, getRegionalSNSClient } from '../../../shared/aws-config';
@@ -64,6 +66,43 @@ function portableValue(value: unknown): unknown {
         return Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, portableValue(inner)]));
     }
     return value;
+}
+
+/**
+ * The fields the services store encrypted, per exported record type (T8-80). Only these are decrypted: free text such as
+ * an appointment's reason or a prescription's instructions is user-controlled, so decrypting whatever looks like
+ * ciphertext there would let someone read another person's value by pasting its ciphertext (review 2026-12-22 #1).
+ * A path walks into arrays.
+ */
+const ENCRYPTED_EXPORT_FIELDS = {
+    patientResource: ['name.text', 'name.family', 'name.given', 'telecom.value', 'birthDate'],
+    appointment: ['patientName', 'doctorName', 'resource.participant.actor.display'],
+    prescription: ['patientName', 'doctorName'],
+    chatMessage: ['text', 'resource.payload.contentString'],
+} as const;
+
+/**
+ * Decrypts the named fields of an exported record, one layer each, and leaves everything else as stored. Throws when a
+ * value cannot be decrypted, so the export fails instead of handing the person ciphertext.
+ */
+async function decryptFields<T>(record: T, paths: readonly string[], region: string): Promise<T> {
+    // The operator needs the row to repair it: its own id, never the value.
+    const rowId = (row: any) => row?.appointmentId ?? row?.prescriptionId ?? (row?.conversationId && `${row.conversationId}/${row.timestamp}`) ?? 'patient';
+    if (Array.isArray(record)) {
+        return await Promise.all(record.map(async row => {
+            try { return await decryptFields(row, paths, region); }
+            catch (error) { safeError('[GDPR] Export stopped at a record that cannot be decrypted', { record: rowId(row) }); throw error; }
+        })) as T;
+    }
+    const walk = async (value: unknown, path: string[]): Promise<unknown> => {
+        if (Array.isArray(value)) return Promise.all(value.map(item => walk(item, path)));
+        if (path.length === 0) return isPhiCiphertext(value) ? (await decryptPHI({ value: value as string }, region)).value : value;
+        if (!value || typeof value !== 'object' || value.constructor !== Object || !(path[0] in value)) return value;
+        return { ...value, [path[0]]: await walk((value as Record<string, unknown>)[path[0]], path.slice(1)) };
+    };
+    let result: unknown = record;
+    for (const path of paths) result = await walk(result, path.split('.'));
+    return result as T;
 }
 
 export const extractRegion = (req: Request): string => requestJurisdiction(req);
@@ -408,6 +447,7 @@ export const updateProfile = catchAsync(async (req: Request, res: Response) => {
     const now = new Date().toISOString();
     parts.push("#updatedAt = :now", "#res.#meta.#lu = :now");
     names["#updatedAt"] = "updatedAt";
+    names["#res"] = "resource"; // Always used above: a photo- or preferences-only update set no other FHIR field.
     names["#meta"] = "meta";
     names["#lu"] = "lastUpdated";
     values[":now"] = now;
@@ -560,9 +600,10 @@ export const deleteProfile = catchAsync(async (req: Request, res: Response) => {
     try {
         await rawDb.send(new UpdateCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { patientId: userId },
             UpdateExpression: 'SET erasure = :progress, erasureOwner = :owner, erasureLeaseUntil = :lease REMOVE #ttl',
-            ConditionExpression: '(attribute_not_exists(erasureLeaseUntil) OR erasureLeaseUntil < :now) AND erasure.requestId = :request AND erasureApproval.requestId = :request AND erasureApproval.decision = :approved AND erasureApproval.policyVersion = :policy AND (attribute_not_exists(legalHold) OR legalHold = :false)',
-            ExpressionAttributeNames: { '#ttl': 'ttl' },
-            ExpressionAttributeValues: { ':progress': { ...progress, state: 'IN_PROGRESS' }, ':owner': owner, ':lease': now + config.leaseSeconds * 1000, ':now': now, ':approved': 'APPROVED', ':policy': config.policyVersion, ':false': false, ':request': requestId } }));
+            ConditionExpression: '(attribute_not_exists(erasureLeaseUntil) OR erasureLeaseUntil < :now) AND erasure.requestId = :request AND erasureApproval.requestId = :request AND erasureApproval.decision = :approved AND erasureApproval.policyVersion = :policy AND (attribute_not_exists(legalHold) OR legalHold = :false) AND erasure.#state <> :completed',
+            // :completed: another worker may have finished between the read above and this claim.
+            ExpressionAttributeNames: { '#ttl': 'ttl', '#state': 'state' },
+            ExpressionAttributeValues: { ':progress': { ...progress, state: 'IN_PROGRESS' }, ':owner': owner, ':lease': now + config.leaseSeconds * 1000, ':now': now, ':approved': 'APPROVED', ':policy': config.policyVersion, ':false': false, ':request': requestId, ':completed': 'COMPLETED' } }));
     } catch (error: any) {
         if (error.name === 'ConditionalCheckFailedException') return res.status(409).json({ status: 'IN_PROGRESS', requestId });
         throw error;
@@ -594,7 +635,21 @@ const eraseConnectionRows = async () => {
         }
     }
 };
+    let completed = false;
     try {
+// First, so that a provider failure stops the erasure before anything is removed. Bookings and subscriptions use one
+// provider account (one webhook serves both).
+await workflow.stage('subscription', async () => {
+    const stored = (await rawDb.send(new GetCommand({ TableName: setting('TABLE_SUBSCRIPTIONS'), Key: { patientId: userId }, ConsistentRead: true }))).Item;
+    const stripeKey = await getSSMParameter("/mediconnect/stripe/keys", region, true);
+    if (!stripeKey) {
+        // Without a provider key no subscription could have been started; a stored one must not be skipped.
+        if (stored?.stripeSubscriptionId || stored?.stripeCustomerId) throw new Error('PRIVACY_SUBSCRIPTION_PROVIDER_REQUIRED');
+        return;
+    }
+    const ended = await endErasedPatientSubscriptions(new Stripe(stripeKey), userId, stored?.stripeCustomerId, config.maxPages);
+    if (ended > 0) await writeAuditLog(userId, userId, 'ERASURE_SUBSCRIPTION_ENDED', `Subscriptions ended at the provider: ${ended}`, { region });
+});
 await workflow.stage('appointments', async () => {
 
     const stripeKey = await getSSMParameter("/mediconnect/stripe/keys", region, true);
@@ -1220,14 +1275,18 @@ await workflow.stage('ehr-objects', async () => {
                 ExpressionAttributeValues: { ':status': 'ERASED_WITH_RETENTION', ':name': 'REMOVED', ':null': null, ':empty': {}, ':false': false, ':owner': owner } }));
         });
         await persist({ ...workflow.progress, state: 'COMPLETED' });
-        return res.json({ status: 'ERASED_WITH_RETENTION', requestId });
+        completed = true;
     } catch {
-        return res.status(503).json({ status: 'RETRY_REQUIRED', requestId, code: 'ERASURE_INCOMPLETE' });
+        // The failed stage is recorded by the workflow; the answer below asks for a retry.
     } finally {
+        // Released before the answer: an instance can be paused once it has answered, and a claim left behind would
+        // refuse the retry until the lease ends.
         await rawDb.send(new UpdateCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { patientId: userId },
             UpdateExpression: 'REMOVE erasureOwner, erasureLeaseUntil', ConditionExpression: 'erasureOwner = :owner',
             ExpressionAttributeValues: { ':owner': owner } })).catch(() => {});
     }
+    if (!completed) return res.status(503).json({ status: 'RETRY_REQUIRED', requestId, code: 'ERASURE_INCOMPLETE' });
+    return res.json({ status: 'ERASED_WITH_RETENTION', requestId });
 });
 
 const erasureReviewSchema = z.object({
@@ -1302,35 +1361,42 @@ export const getDemographics = catchAsync(async (req: Request, res: Response) =>
         }
     }
 
-    const command = new ScanCommand({
+    const items = await allItems(dynamicDb, startKey => new ScanCommand({
         TableName: CONFIG.DYNAMO_TABLE,
         ProjectionExpression: 'dob, #r',
-        ExpressionAttributeNames: { '#r': 'role' }
-    });
-
-    const response = await dynamicDb.send(command);
-    const items = response.Items ||[];
+        ExpressionAttributeNames: { '#r': 'role' },
+        ExclusiveStartKey: startKey,
+    }));
 
     const ageGroups: Record<string, number> = { '18-30': 0, '31-50': 0, '51-70': 0, '70+': 0 };
     let patientCount = 0;
-    const currentYear = new Date().getFullYear();
+    let unreadable = 0;
 
+    // Dates of birth are KMS-encrypted at rest (T8-80): parsing the stored value gave NaN for every encrypted row.
+    // A row whose value cannot be decrypted or is not a valid date is left out of the counts and reported as unreadable.
     for (const item of items) {
-        if (item.role === 'patient' && item.dob) {
-            patientCount++;
-            try {
-                const birthYear = parseInt(item.dob.split('-')[0]);
-                const age = currentYear - birthYear;
-                if (age <= 30) ageGroups['18-30']++;
-                else if (age <= 50) ageGroups['31-50']++;
-                else if (age <= 70) ageGroups['51-70']++;
-                else ageGroups['70+']++;
-            } catch { continue; }
+        if (item.role !== 'patient' || typeof item.dob !== 'string' || !item.dob) continue;
+        let age: number | undefined;
+        try {
+            age = ageInYears((await decryptPHI({ dob: item.dob }, region)).dob);
+        } catch {
+            unreadable++;
+            continue;
         }
+        if (age === undefined) { unreadable++; continue; }
+        patientCount++;
+        if (age <= 30) ageGroups['18-30']++;
+        else if (age <= 50) ageGroups['31-50']++;
+        else if (age <= 70) ageGroups['51-70']++;
+        else ageGroups['70+']++;
+    }
+    // Every encrypted value failing means the data key is unavailable: an empty chart would be a false answer.
+    if (unreadable > 0 && patientCount === 0) {
+        return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'Demographics are temporarily unavailable.' });
     }
 
     const demographicData = Object.entries(ageGroups).map(([k, v]) => ({ name: k, value: v }));
-    res.json({ demographicData, totalPatients: patientCount });
+    res.json({ demographicData, totalPatients: patientCount, unreadablePatients: unreadable });
 });
 
 /**
@@ -1783,8 +1849,19 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
         throw new Error('PRIVACY_EXPORT_INCOMPLETE');
     }
 
+    // T8-80: appointment and prescription names and the stored FHIR resource are ciphertext at rest.
+    let exportedAppointments: any[], exportedPrescriptions: any[];
+    try {
+        patientData.resource = await decryptFields(patientData.resource, ENCRYPTED_EXPORT_FIELDS.patientResource, region);
+        exportedAppointments = await decryptFields(appointments, ENCRYPTED_EXPORT_FIELDS.appointment, region);
+        exportedPrescriptions = await decryptFields(prescriptions, ENCRYPTED_EXPORT_FIELDS.prescription, region);
+        chatHistory = await decryptFields(chatHistory, ENCRYPTED_EXPORT_FIELDS.chatMessage, region);
+    }
+    catch {
+        throw new Error("PRIVACY_EXPORT_INCOMPLETE");
+    }
     // Build FHIR Bundle for data portability
-    const exportBundle = createPortabilityBundle({ patient: withoutAdminIds(patientData), appointments, vitals, allergies, immunizations, carePlans, prescriptions, labOrders, referrals, consentLedger, transactions, subscriptions, reconciliations, chatHistory, chatbotSessions, chatbotUsage, auditHistory, sdohAssessments, healthRecords, eligibilityChecks, priorAuths, emergencyAccessLogs, graphData, videoSessions, bluebuttonConnections, reminders, hl7Messages, mpiLinks, ecrReports, elrReports, dicomStudies, symptomLogs, bigqueryVitals });
+    const exportBundle = createPortabilityBundle({ patient: withoutAdminIds(patientData), appointments: exportedAppointments, vitals, allergies, immunizations, carePlans, prescriptions: exportedPrescriptions, labOrders, referrals, consentLedger, transactions, subscriptions, reconciliations, chatHistory, chatbotSessions, chatbotUsage, auditHistory, sdohAssessments, healthRecords, eligibilityChecks, priorAuths, emergencyAccessLogs, graphData, videoSessions, bluebuttonConnections, reminders, hl7Messages, mpiLinks, ecrReports, elrReports, dicomStudies, symptomLogs, bigqueryVitals });
 await writeAuditLog(userId, userId, "GDPR_DATA_EXPORT", "Patient exported personal data", { region, ipAddress: req.ip, requirePersistence: true });
     // SOC 2 P1: Mark exported data with integrity hash
     const exportHash = createHash('sha256').update(JSON.stringify(exportBundle)).digest('hex');

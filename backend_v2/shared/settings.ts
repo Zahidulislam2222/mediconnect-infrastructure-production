@@ -25,7 +25,9 @@ export type TableEnvironmentVariable =
     | "TABLE_DICOM_STUDIES"
     | "TABLE_HL7_MESSAGES"
     | "TABLE_EHR"
-    | "TABLE_INVENTORY";
+    | "TABLE_INVENTORY"
+    | "TABLE_SUBSCRIPTIONS"
+    | "TABLE_DOCTOR_PAYOUTS";
 
 export function requiredEnv(name: string): string {
     const parsed = z.string().trim().min(1).safeParse(process.env[name]);
@@ -156,19 +158,56 @@ export function getStripeSettings() {
 }
 
 export function getSubscriptionProviderSettings() {
-    return z.object({ parameterPath: z.string().startsWith('/'), plusPricePath: z.string().startsWith('/'),
-        premiumPricePath: z.string().startsWith('/') }).parse({
+    return z.object({ parameterPath, plusPricePath: parameterPath, premiumPricePath: parameterPath }).parse({
         parameterPath: setting('SUBSCRIPTION_STRIPE_PARAMETER_PATH'),
         plusPricePath: setting('SUBSCRIPTION_PLUS_PRICE_PARAMETER_PATH'),
         premiumPricePath: setting('SUBSCRIPTION_PREMIUM_PRICE_PARAMETER_PATH'),
     });
 }
 
-export const BOOKING_STARTUP_ENV_NAMES = ['TABLE_PATIENTS', 'TABLE_TRANSACTIONS',
+/**
+ * The Stripe Customer Portal for subscriptions (T3-9). The account's default portal configuration is shared with other
+ * apps, so the portal is offered only with an explicit MediConnect configuration (its id is read from this Parameter
+ * Store path); without one the portal is unavailable instead of falling back to the default. The return URL is the
+ * website's subscription page.
+ */
+export function getSubscriptionPortalSettings(): { configurationPath: string | undefined; returnUrl: string } {
+    const configured = optionalSetting('SUBSCRIPTION_PORTAL_CONFIGURATION_PARAMETER_PATH');
+    return {
+        configurationPath: configured === undefined ? undefined : parameterPath.parse(configured),
+        returnUrl: `${exactOrigin.parse(setting('FRONTEND_URL'))}/subscription`,
+    };
+}
+
+/**
+ * Subscriptions run against Stripe TEST mode only (owner, 2026-12-12). A live secret key is refused unless this is
+ * explicitly set to true; unset means false.
+ */
+export function getStripeLiveModeAllowed(): boolean {
+    return z.enum(['true', 'false']).default('false').parse(optionalSetting('STRIPE_LIVE_MODE_ALLOWED')) === 'true';
+}
+
+/** Per-account limits per minute (T8-85), counted after sign-in, so accounts behind one address (a clinic, a hospital
+ * network) are limited independently: transactional booking requests in general, new bookings (each one authorises a
+ * card) and payment attempts. The limits stack; the strictest wins. */
+export function getBookingRateLimitSettings() {
+    const limit = z.coerce.number().int().positive().max(10000);
+    return z.object({ perMinute: limit, createPerMinute: limit, paymentPerMinute: limit }).parse({
+        perMinute: setting('BOOKING_RATE_LIMIT_PER_MINUTE'),
+        createPerMinute: setting('BOOKING_CREATE_RATE_LIMIT_PER_MINUTE'),
+        paymentPerMinute: setting('BOOKING_PAYMENT_RATE_LIMIT_PER_MINUTE'),
+    });
+}
+
+export const BOOKING_STARTUP_ENV_NAMES = ['TABLE_PATIENTS', 'TABLE_TRANSACTIONS', 'TABLE_SUBSCRIPTIONS',
         'CANCELLATION_CLAIM_TTL_SECONDS', 'CANCELLATION_REFUND_MAX_PAGES', 'TABLE_WEBHOOK_EVENTS',
         'WEBHOOK_CLAIM_TTL_SECONDS', 'WEBHOOK_EVENT_RETENTION_SECONDS', 'BILLING_STRIPE_PARAMETER_PATH',
         'WEBHOOK_STRIPE_PARAMETER_PATH', 'STRIPE_API_VERSION', 'STRIPE_API_HOST',
-        'STRIPE_REQUEST_TIMEOUT_MS', 'STRIPE_MAX_NETWORK_RETRIES'] as const;
+        'STRIPE_REQUEST_TIMEOUT_MS', 'STRIPE_MAX_NETWORK_RETRIES', 'BOOKING_RATE_LIMIT_PER_MINUTE',
+        'BOOKING_CREATE_RATE_LIMIT_PER_MINUTE', 'BOOKING_PAYMENT_RATE_LIMIT_PER_MINUTE',
+        'SUBSCRIPTION_STRIPE_PARAMETER_PATH', 'SUBSCRIPTION_PLUS_PRICE_PARAMETER_PATH',
+        'SUBSCRIPTION_PREMIUM_PRICE_PARAMETER_PATH', 'SUBSCRIPTION_PORTAL_CONFIGURATION_PARAMETER_PATH',
+        'FRONTEND_URL'] as const;
 
 /** Validate booking resources and cancellation bounds after secret bootstrap, before listening. */
 export function getBookingStartupSettings() {
@@ -181,11 +220,21 @@ export function getBookingStartupSettings() {
     return {
         patientsTable: requiredResourceName('TABLE_PATIENTS'),
         transactionsTable: requiredResourceName('TABLE_TRANSACTIONS'),
+        // Without it every booking would silently charge the full price (the discount lookup never blocks a booking).
+        subscriptionsTable: requiredResourceName('TABLE_SUBSCRIPTIONS'),
         ...getCancellationSettings(),
         ...getCancellationRefundSettings(),
         webhookTable: requiredResourceName('TABLE_WEBHOOK_EVENTS'),
         webhook: getWebhookSettings(),
         stripe: getStripeSettings(),
+        rateLimit: getBookingRateLimitSettings(),
+        subscriptions: {
+            ...getSubscriptionProviderSettings(),
+            // Required at startup; a request-time absence still makes the portal unavailable, never the default.
+            portalConfigurationPath: parameterPath.parse(setting('SUBSCRIPTION_PORTAL_CONFIGURATION_PARAMETER_PATH')),
+            portalReturnUrl: getSubscriptionPortalSettings().returnUrl,
+            liveModeAllowed: getStripeLiveModeAllowed(),
+        },
     };
 }
 
@@ -290,6 +339,42 @@ export function getEhrUploadSettings(): { maxBytes: number; contentTypes: Readon
         throw new Error('Invalid content type list configuration: EHR_UPLOAD_CONTENT_TYPES');
     }
     return { maxBytes: requiredPositiveInteger('EHR_UPLOAD_MAX_BYTES'), contentTypes };
+}
+
+export interface AssistantSettings {
+    enabled: boolean;
+    /** Messages and tokens per UTC day by plan; "public" (the strictest) and "free" always exist. */
+    limits: Record<string, { messages: number; tokens: number }>;
+    messageMaxLength: number;
+    historyMessages: number;
+    knowledgeMaxEntries: number;
+    retrievalTimeoutMs: number;
+    cacheTtlSeconds: number;
+    sessionTtlDays: number;
+    usageTtlDays: number;
+}
+
+/** AI assistant switch, limits and timeouts, read on use. Any missing or invalid value throws (the assistant fails closed). */
+export function getAssistantSettings(): AssistantSettings {
+    const enabled = requiredEnv('ASSISTANT_ENABLED');
+    if (enabled !== 'true' && enabled !== 'false') throw new Error('Invalid configuration: ASSISTANT_ENABLED');
+    const limits: AssistantSettings['limits'] = {};
+    for (const entry of requiredEnv('ASSISTANT_PLAN_LIMITS').split(';')) {
+        const match = /^\s*([a-z]+):([1-9]\d{0,5}):([1-9]\d{0,8})\s*$/.exec(entry);
+        if (!match || limits[match[1]]) throw new Error('Invalid configuration: ASSISTANT_PLAN_LIMITS');
+        limits[match[1]] = { messages: Number(match[2]), tokens: Number(match[3]) };
+    }
+    if (!limits.public || !limits.free) throw new Error('Invalid configuration: ASSISTANT_PLAN_LIMITS');
+    return {
+        enabled: enabled === 'true', limits,
+        messageMaxLength: requiredPositiveInteger('ASSISTANT_MESSAGE_MAX_LENGTH'),
+        historyMessages: requiredPositiveInteger('ASSISTANT_HISTORY_MESSAGES'),
+        knowledgeMaxEntries: requiredPositiveInteger('ASSISTANT_KNOWLEDGE_MAX_ENTRIES'),
+        retrievalTimeoutMs: requiredPositiveInteger('ASSISTANT_RETRIEVAL_TIMEOUT_MS'),
+        cacheTtlSeconds: requiredPositiveInteger('ASSISTANT_CACHE_TTL_SECONDS'),
+        sessionTtlDays: requiredPositiveInteger('ASSISTANT_SESSION_TTL_DAYS'),
+        usageTtlDays: requiredPositiveInteger('ASSISTANT_USAGE_TTL_DAYS'),
+    };
 }
 
 export function requiredUnitInterval(name: string): number {

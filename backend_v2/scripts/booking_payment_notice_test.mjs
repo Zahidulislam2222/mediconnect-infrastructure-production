@@ -113,7 +113,10 @@ const EVENTS_UNDER_TEST = [
     status: 'requires_payment_method', last_payment_error: { message: 'Your card was declined.' }, metadata }],
   ['payment_intent.succeeded', 'PAYMENT_SUCCESS', { id: 'pi_test', object: 'payment_intent', amount: 5000, currency: 'usd',
     status: 'succeeded', metadata }],
-  ['invoice.payment_failed', 'PAYMENT_FAILED', { id: 'in_test', object: 'invoice', subscription: 'sub_test', attempt_count: 1, period_start: 1769904000,
+  ['invoice.payment_failed', 'PAYMENT_FAILED', { id: 'in_test', object: 'invoice', subscription: 'sub_test', attempt_count: 1,
+    // A declined renewal: the invoice names the previous period, its subscription line the unpaid one.
+    billing_reason: 'subscription_cycle', period_start: 1767225600, period_end: 1769904000, lines: { object: 'list', has_more: false, data: [{ id: 'il_test',
+      object: 'line_item', type: 'subscription', proration: false, subscription: 'sub_test', price: { id: 'price_testpremium' }, period: { start: 1769904000, end: 1772323200 } }] },
     metadata: { patientId: 'test-patient', region: 'EU' } }],
 ];
 

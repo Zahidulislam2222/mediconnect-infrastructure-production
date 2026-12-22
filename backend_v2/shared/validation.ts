@@ -96,6 +96,7 @@ export const CancelBookingBody = z.object({
 
 export const UpdateAppointmentBody = z.object({
     appointmentId: z.string().uuid('Invalid appointment ID format'),
+    // The controller accepts only true, only from the patient and only near the start; false is refused there with a reason.
     patientArrived: z.boolean().optional(),
     status: z.enum([
         'CONFIRMED', 'IN_PROGRESS', 'COMPLETED',
@@ -259,6 +260,8 @@ export const ChatWsEventBody = z.object({
     recipientId: z.string().min(1, 'Recipient ID is required'),
     content: z.string().max(10000).optional(),
     appointmentId: z.string().optional(),
+    // T8-56: chosen by the client per message (a UUID) and repeated on a resend, so the message is stored once. Optional.
+    messageId: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/, 'Invalid message ID format').optional(),
 });
 
 export const VideoSessionBody = z.object({

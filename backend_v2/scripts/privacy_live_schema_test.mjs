@@ -27,6 +27,7 @@ const { GoogleAuth } = require('google-auth-library');
 const { S3Client } = require('@aws-sdk/client-s3');
 const { deleteProfile, exportPatientData } = require('./dist/patient-service/src/controllers/patient.controller.js');
 const { PATIENT_ROWS_TABLES } = require('./dist/shared/patient-data-tables.js');
+const kms = require('./dist/shared/kms-crypto.js');
 
 const PATIENT = 'test-patient';
 const dynamoError = (name, message) => Object.assign(new Error(message), { name });
@@ -235,6 +236,47 @@ test('export reads every patient table the way its live schema allows and return
       'the patient row, its review history and the subscription are exported');
     assert.doesNotMatch(decoded, /test-admin-\d/, 'no administrator id anywhere in the export (reviews 3 #1, 4 F1-F2)');
   }, { approved: false });
+});
+
+// T8-80 (h): appointment and prescription names and the stored FHIR resource are ciphertext at rest; the export used
+// to hand them back encrypted. Values in the stored ciphertext format are decrypted; one that cannot be decrypted fails
+// the export (503 path) instead of being exported.
+test('export decrypts appointment and prescription names and the stored FHIR resource', async () => {
+  const cipher = value => `phi:aes1:testkey:${Buffer.from(value).toString('base64')}`;
+  const plain = value => Buffer.from(value.slice('phi:aes1:testkey:'.length), 'base64').toString('utf8');
+  const planted = cipher('Victim Secret');
+  for (const failing of [false, true]) {
+    await scenario(async h => {
+      mock.method(kms, 'decryptPHI', async fields => {
+        if (failing && Object.values(fields).some(v => String(v).includes(Buffer.from('Dr Ana').toString('base64')))) throw new Error('test: undecryptable');
+        return Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, typeof v === 'string' && v.startsWith('phi:aes1:testkey:') ? plain(v) : v]));
+      });
+      Object.assign(h.row(), { resource: { resourceType: 'Patient', name: [{ text: cipher('Synthetic Person'), family: cipher('Synthetic Person'), given: [cipher('Synthetic Person')] }],
+        birthDate: cipher('1990-06-15'), telecom: [{ system: 'phone', value: cipher('+15550100') }] } });
+      h.store.set(LIVE_TABLES.TABLE_APPOINTMENTS, [{ appointmentId: 'test-apt', patientId: PATIENT, patientName: cipher('Synthetic Person'), doctorName: cipher('Dr Ana'),
+        reason: planted, resource: { participant: [{ actor: { reference: `Patient/${PATIENT}`, display: cipher('Nested Name') } }] } }]);
+      h.store.get(LIVE_TABLES.TABLE_CHAT_HISTORY).push({ ...seedRow(LIVE_TABLES.TABLE_CHAT_HISTORY, PATIENT), timestamp: '2026-12-01T00:00:00Z',
+        text: cipher('Chat message text'), resource: { payload: [{ contentString: cipher('Chat message text') }] } });
+      h.store.get(LIVE_TABLES.TABLE_PRESCRIPTIONS).push({ ...seedRow(LIVE_TABLES.TABLE_PRESCRIPTIONS, PATIENT), prescriptionId: 'test-rx-enc',
+        patientName: cipher('Synthetic Person'), doctorName: cipher('Dr Rx'), instructions: 'phi:aes1:a:b' });
+      const response = await fetch(`${h.base}/me/export`);
+      if (failing) {
+        assert.notEqual(response.status, 200, 'an undecryptable value fails the export');
+        assert.doesNotMatch(await response.text(), /phi:aes1/, 'no ciphertext in the error');
+        return;
+      }
+      assert.equal(response.status, 200);
+      const bundle = await response.json();
+      const decoded = bundle.entry.map(({ resource }) => Buffer.from(resource.data, 'base64').toString('utf8')).join('\n');
+      // Free text is exported exactly as typed: ciphertext pasted there is never decrypted for the person who pasted it
+      // (someone else's value would be disclosed), and a lookalike cannot break the export.
+      assert.ok(decoded.includes(planted) && decoded.includes('phi:aes1:a:b'), 'free text is unchanged');
+      assert.ok(!decoded.includes('Victim Secret'), 'pasted ciphertext is not decrypted');
+      assert.doesNotMatch(decoded.replaceAll(planted, '').replaceAll('phi:aes1:a:b', ''), /phi:aes1/, 'no other ciphertext in the export');
+      for (const value of ['Dr Ana', 'Dr Rx', 'Nested Name', 'Chat message text', '1990-06-15', '+15550100']) assert.ok(decoded.includes(value), value);
+      assert.ok(decoded.includes('downloadUrl'), 'prescription download links are kept');
+    }, { approved: false });
+  }
 });
 
 test('approved erasure writes every table with valid live keys and never touches another patient', async () => {

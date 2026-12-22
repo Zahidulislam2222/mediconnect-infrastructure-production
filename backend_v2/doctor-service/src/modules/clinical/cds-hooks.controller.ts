@@ -12,6 +12,8 @@ import { writeAuditLog } from '../../../../shared/audit';
 import { safeError } from '../../../../shared/logger';
 import { setting } from '../../../../shared/settings';
 import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
+import { decryptPHI } from '../../../../shared/kms-crypto';
+import { ageInYears } from '../../../../shared/patient-age';
 
 // In doctor-service DYNAMO_TABLE is the doctors table; the patient record lives in the patients table (T8-45).
 // TABLE_PATIENTS is the same setting the shared patient-access check reads.
@@ -105,6 +107,16 @@ function makeCard(partial: Partial<CDSCard> & { summary: string; indicator: CDSC
     };
 }
 
+/** A check that could not run is shown to the clinician; silence would read as "nothing found". */
+function unavailableCard(check: string, error: unknown): CDSCard {
+    safeError('CDS check failed', { check, error: (error as { name?: string })?.name ?? 'UnknownError' });
+    return makeCard({
+        summary: `Could not check ${check}`,
+        detail: 'The records could not be read, so this check did not run. Review them in the chart before you decide.',
+        indicator: 'warning',
+    });
+}
+
 // ─── Hook: patient-view ────────────────────────────────────────────────────
 
 async function handlePatientView(context: any, region: string): Promise<CDSCard[]> {
@@ -140,9 +152,10 @@ async function handlePatientView(context: any, region: string): Promise<CDSCard[
                 }));
             }
 
-            // Check age for preventive screenings
-            if (patient.dob) {
-                const age = Math.floor((Date.now() - new Date(patient.dob).getTime()) / (365.25 * 24 * 60 * 60 * 1000));
+            // Check age for preventive screenings. The stored date of birth is KMS-encrypted (T8-80): an undecryptable or
+            // invalid value gives no age, so no age-based card is shown rather than one computed from ciphertext.
+            const age = patient.dob ? ageInYears((await decryptPHI({ dob: String(patient.dob) }, region)).dob) : undefined;
+            if (age !== undefined) {
                 const screenings: string[] = [];
 
                 if (age >= 50) screenings.push('Colorectal cancer screening (USPSTF Grade A)');
@@ -167,8 +180,8 @@ async function handlePatientView(context: any, region: string): Promise<CDSCard[
                 }
             }
         }
-    } catch {
-        // Non-critical, continue
+    } catch (error) {
+        cards.push(unavailableCard('the patient profile', error));
     }
 
     // Check for active allergies
@@ -187,8 +200,8 @@ async function handlePatientView(context: any, region: string): Promise<CDSCard[
                 indicator: 'critical',
             }));
         }
-    } catch {
-        // Non-critical
+    } catch (error) {
+        cards.push(unavailableCard('allergies', error));
     }
 
     return cards;
@@ -269,8 +282,8 @@ async function handleMedicationPrescribe(context: any, region: string): Promise<
                 }
             }
         }
-    } catch {
-        // Non-critical
+    } catch (error) {
+        cards.push(unavailableCard('drug allergies', error));
     }
 
     // If no cards, return all-clear

@@ -6,7 +6,8 @@ import { readFile } from 'node:fs/promises';
 
 for (const line of (await readFile(new URL('../.env.example', import.meta.url), 'utf8')).split(/\r?\n/)) {
   const match = line.match(/^([A-Z][A-Z0-9_]*)=(.*)$/);
-  if (match) process.env[match[1]] = match[2] || `test-${match[1].toLowerCase()}`;
+  if (match) process.env[match[1]] = /^(TABLE_|DYNAMO_TABLE)/.test(match[1])
+    ? `test-${match[1].toLowerCase().replaceAll('_', '-')}` : match[2] || `test-${match[1].toLowerCase()}`;
 }
 process.env.AWS_EC2_METADATA_DISABLED = 'true';
 process.env.AWS_WS_GATEWAY_ENDPOINT_EU = 'https://gateway.example.invalid';
@@ -47,7 +48,9 @@ test('HTTP chat ignores forged gateway identity and lifecycle, sends validated c
     assert.equal(JSON.stringify(commands).includes('test-victim'), false);
     linked = true;
     assert.equal((await post(payload)).status, 200);
-    const writes = commands.filter(command => command.constructor.name === 'PutCommand');
+    // One transaction; without a client message id it holds only the message (T8-56).
+    const writes = commands.filter(command => command.constructor.name === 'TransactWriteCommand')
+      .flatMap(command => command.input.TransactItems.map(entry => ({ input: entry.Put })));
     assert.equal(writes.length, 1);
     assert.equal(writes[0].input.TableName, process.env.TABLE_CHAT_HISTORY);
     assert.equal(writes[0].input.Item.senderId, user.sub);

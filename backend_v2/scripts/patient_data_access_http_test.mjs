@@ -219,6 +219,7 @@ test('patient profile photo: own folder only; admin ids are not returned', async
       const saved = await put({ avatar });
       assert.equal(saved.status, 200, JSON.stringify(saved.body));
       assert.equal(writes.at(-1).ExpressionAttributeValues[':avatar'], stored);
+      for (const name of writes.at(-1).UpdateExpression.match(/#\w+/g)) assert.ok(writes.at(-1).ExpressionAttributeNames[name], `${name} is defined (DynamoDB refuses the update otherwise)`);
       assert.equal('suspendedBy' in saved.body.profile || 'reactivatedBy' in saved.body.profile, false, 'admin ids stay internal');
       assert.doesNotMatch(JSON.stringify(saved.body), /admin-\d/, 'no administrator id anywhere in the answer (review 4 F1)');
     }

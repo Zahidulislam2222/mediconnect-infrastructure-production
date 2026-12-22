@@ -34,7 +34,12 @@ const getVerifier = async (region: string) => {
     return verifiers[region];
 };
 
+/** Set only by this middleware once the token verified, so a route mounted behind an app-level authMiddleware (which
+ * runs first so rate limits key on the account, T8-85) does not verify the same token twice. */
+const VERIFIED = Symbol('booking-auth-verified');
+
 export const authMiddleware = async (req: Request, res: Response, next: NextFunction) => {
+    if ((req as any)[VERIFIED] === true && (req as any).user?.id) return next();
     try {
         const authHeader = req.headers.authorization;
         if (!authHeader?.startsWith('Bearer ')) {
@@ -63,6 +68,7 @@ export const authMiddleware = async (req: Request, res: Response, next: NextFunc
             isDoctor,
             isPatient: !isDoctor
         };
+        (req as any)[VERIFIED] = true;
 
         next();
     } catch (err: any) {

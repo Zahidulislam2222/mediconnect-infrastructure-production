@@ -351,7 +351,7 @@ dynamodb:
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
     app_files: [backend_v2/shared/subscription.ts, backend_v2/booking-service, backend_v2/admin-service/routers/subscriptions.py]
     env_var: TABLE_SUBSCRIPTIONS
-    runtime_access: "admin-role inline phase4-admin-subscriptions: Scan/GetItem/UpdateItem (T4-5, Phase 4 release 2026-12-06)"
+    runtime_access: "admin-role inline phase4-admin-subscriptions: Scan/GetItem/UpdateItem (T4-5, Phase 4 release 2026-12-06); booking role needs GetItem (status, create, upgrade, portal, booking, cancellation return), UpdateItem (cancel flag, free-visit spend/return in TransactWriteItems), PutItem (webhook) - live policy not re-verified 2026-12-12"
     status: ACTIVE_REGIONAL
     live_verification: "Owner-authorized creation completed in both regions; all120 native table-contract checks passed; follow-up targeted plan zero changes"
 
@@ -790,6 +790,12 @@ ssm:
     configuration: "BILLING_STRIPE_PARAMETER_PATH references the preserved parameter path; no resource created or imported. Billing currency/scale are centrally validated; runtime activation and payment-provider reconciliation remain unverified."
     tf_file: environments/prod/ssm_us.tf + ssm_eu.tf
     app_files: [backend_v2/booking-service/src/index.ts, backend_v2/booking-service/src/controllers/billing.controller.ts, backend_v2/shared/settings.ts]
+    status: OK
+
+  - path: /mediconnect/prod/stripe/*
+    configuration: "T3-9 subscriptions (2026-12-12): SUBSCRIPTION_STRIPE_PARAMETER_PATH (secret_key; refused unless sk_test_ while STRIPE_LIVE_MODE_ALLOWED is not true), SUBSCRIPTION_PLUS_PRICE_PARAMETER_PATH / SUBSCRIPTION_PREMIUM_PRICE_PARAMETER_PATH (one price id, or several separated by commas: the first is sold to new subscribers, all are recognised by the webhook as price -> plan), SUBSCRIPTION_PORTAL_CONFIGURATION_PARAMETER_PATH (portal_configuration_id; MediConnect-only Customer Portal configuration, never the shared default). Booking startup settings; deploy vars BOOKING_<NAME>_US/EU. Price and portal parameter values not yet verified live."
+    tf_file: environments/prod/ssm_us.tf + ssm_eu.tf
+    app_files: [backend_v2/booking-service/src/controllers/subscription.controller.ts, backend_v2/booking-service/src/subscription-prices.ts, backend_v2/booking-service/src/controllers/webhook.controller.ts, backend_v2/shared/settings.ts]
     status: OK
 
   - path: /mediconnect/prod/kms/*

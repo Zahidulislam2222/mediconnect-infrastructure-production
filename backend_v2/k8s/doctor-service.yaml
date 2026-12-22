@@ -75,6 +75,8 @@ spec:
               value: "__TABLE_INVENTORY__"
             - name: TABLE_PRESCRIPTIONS
               value: "__TABLE_PRESCRIPTIONS__"
+            - name: TABLE_PATIENTS
+              value: "__TABLE_PATIENTS__"
             - name: TABLE_TRANSACTIONS
               value: "__TABLE_TRANSACTIONS__"
             - name: TABLE_GRAPH

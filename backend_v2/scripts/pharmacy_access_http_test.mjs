@@ -484,11 +484,149 @@ for (const region of ['US', 'EU']) {
       assert.equal((await call('doc-1', 'PUT', '/prescriptions/rx-1/cancel')).status, 200);
       assert.equal(billRow('refill-rx-1-2').status, 'CANCELLED', 'deterministic refill bill found despite index lag');
 
+      // ── Deny refill (T3-12 option A1): approved prescriber only, PENDING only, refill bill unpaid with no payment
+      // started; one transaction returns the prescription to its dispensed fill and cancels the bill. The refill the
+      // request used is not restored (owner default 2026-12-12), so the next refill gets a new bill id. ──
+      const PATIENTS = process.env.TABLE_PATIENTS;
+      const pendingRefill = (rxChanges = {}, billChanges = {}) => {
+        seed({ status: 'PENDING', paymentStatus: 'UNPAID', refillsRemaining: 1, dispensedAt: '2026-01-05T00:00:00Z', ...rxChanges });
+        bill('refill-rx-1-2', { amount: 10, createdAt: '2026-02-01T00:00:00Z', ...billChanges });
+        store.put(PATIENTS, { patientId: 'pat-1', email: 'patient@example.test' }, ['patientId']);
+      };
+      const deny = (actor, body = { prescriptionId: 'rx-1' }) => call(actor, 'POST', '/pharmacy/deny-refill', body);
+      const notices = () => notifications.sendNotification.mock.calls.map(c => c.arguments[0]);
+      // The notice is sent after the response. With an expected total, wait for it (a slow store must not fail the test).
+      const settle = async expectedNotices => {
+        for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
+        for (let i = 0; i < 300 && expectedNotices !== undefined && notices().length < expectedNotices; i++) await new Promise(resolve => setTimeout(resolve, 10));
+      };
+      const denyRefused = async (actor, expected, label, body) => {
+        const before = structuredClone(rx1()), billBefore = structuredClone(billRow('refill-rx-1-2'));
+        const response = await deny(actor, body);
+        assert.equal(response.status, expected, label);
+        assert.deepEqual(rx1(), before, `${label}: prescription unchanged`);
+        assert.deepEqual(billRow('refill-rx-1-2'), billBefore, `${label}: bill unchanged`);
+        return response;
+      };
+      // Who may decline: patients are refused by the clinical write blockade, other or lapsed clinicians by the handler.
+      pendingRefill();
+      await denyRefused('pat-1', 403, 'deny: the patient cannot decline');
+      await denyRefused('doc-2', 403, 'deny: another clinician cannot decline');
+      await denyRefused('doc-3', 403, 'deny: a treating clinician who did not prescribe cannot decline');
+      store.put(process.env.DYNAMO_TABLE, { doctorId: 'doc-1', verificationStatus: 'REVOKED' }, ['doctorId']);
+      await denyRefused('doc-1', 403, 'deny: a revoked prescriber cannot decline');
+      store.put(process.env.DYNAMO_TABLE, { doctorId: 'doc-1', verificationStatus: 'APPROVED', isIdentityVerified: true }, ['doctorId']);
+      await denyRefused('doc-1', 400, 'deny: the body is validated', {});
+      await denyRefused('doc-1', 400, 'deny: an empty id is refused', { prescriptionId: '  ' });
+      assert.equal((await deny('doc-1', { prescriptionId: 'missing' })).status, 404);
+      // Only a PENDING, uncancelled refill.
+      for (const status of ['ISSUED', 'READY_FOR_PICKUP', 'DISPENSED', 'PICKED_UP', 'REFILL_REQUESTED', 'CANCELLED']) {
+        pendingRefill({ status });
+        await denyRefused('doc-1', 409, `deny: a ${status} prescription has no refill to decline`);
+      }
+      pendingRefill({ cancelledAt: '2026-02-02T00:00:00Z' });
+      await denyRefused('doc-1', 409, 'deny: a cancelled prescription');
+      // Only while no payment has started for the refill bill, and only for the bill this refill created.
+      for (const [label, changes] of [
+        ['payment attempt reserved', { paymentAttemptId: 'test-attempt' }],
+        ['payment intent recorded', { paymentAttemptId: 'test-attempt', paymentIntentId: 'pi_test' }],
+        ['intent without attempt (legacy)', { paymentIntentId: 'pi_test' }],
+        ['bill already paid', { status: 'PAID', paymentIntentId: 'pi_test' }],
+        ['bill under refund review', { reviewReason: 'PRESCRIPTION_NOT_PAYABLE' }],
+        ['bill already cancelled', { status: 'CANCELLED' }],
+        ['bill refunded', { status: 'REFUNDED' }],
+        ['bill of another patient', { patientId: 'pat-2' }],
+        ['bill of another prescription', { referenceId: 'rx-2' }],
+      ]) {
+        pendingRefill({}, changes);
+        await denyRefused('doc-1', 409, `deny: ${label}`);
+      }
+      pendingRefill(); store.tables.delete(`${BILLS}|${JSON.stringify({ billId: 'refill-rx-1-2' })}`);
+      assert.equal((await deny('doc-1')).status, 409, 'deny: no refill bill to cancel goes to review');
+      assert.equal(rx1().status, 'PENDING');
+      pendingRefill({ refillsRemaining: undefined });
+      await denyRefused('doc-1', 409, 'deny: a refill without a count cannot name its bill');
+
+      pendingRefill(); store.transientFailures = 1;
+      await denyRefused('doc-1', 409, 'deny: another write in progress asks for a retry, not a server error');
+      store.transientFailures = 0;
+
+      // The prescriber declines: one transaction, the used refill is not restored, the patient is told.
+      pendingRefill({}, { hiddenFromIndex: true });
+      audits.length = 0;
+      const callsBefore = notices().length;
+      const denied = await deny('doc-1');
+      assert.equal(denied.status, 200, 'deny: the prescriber declines a refill awaiting payment');
+      const deniedBody = await denied.json();
+      assert.equal(deniedBody.status, 'DISPENSED'); assert.equal(deniedBody.prescriptionId, 'rx-1');
+      assert.equal(rx1().status, 'DISPENSED', 'back to the dispensed fill it came from');
+      assert.equal(rx1().refillDeniedBy, 'doc-1'); assert.equal(typeof rx1().refillDeniedAt, 'string');
+      assert.equal(rx1().refillsRemaining, 1, 'the used refill is not restored (documented decision)');
+      assert.equal(rx1().dispensedAt, '2026-01-05T00:00:00Z', 'the hand-over evidence is kept');
+      assert.equal(rx1().cancelledAt, undefined);
+      assert.equal(billRow('refill-rx-1-2').status, 'CANCELLED', 'the unpaid refill bill can no longer be paid');
+      assert.equal(billRow('refill-rx-1-2').cancelReason, 'REFILL_DENIED');
+      assert.deepEqual(audits, ['DENY_REFILL']);
+      await settle(callsBefore + 1);
+      const notice = notices().slice(callsBefore);
+      assert.equal(notice.length, 1, 'the patient is told once');
+      assert.equal(notice[0].recipientEmail, 'patient@example.test');
+      assert.doesNotMatch(notice[0].message, /phi:|undefined/);
+      // Replay and double submit: the first decline wins, nothing changes again.
+      await denyRefused('doc-1', 409, 'deny: replay');
+      assert.deepEqual(audits, ['DENY_REFILL']);
+      // A later refill gets a new bill id (the count moved on), so the cancelled bill is never reused.
+      const nextRefill = await call('pat-1', 'POST', '/pharmacy/request-refill', { prescriptionId: 'rx-1' });
+      assert.equal(nextRefill.status, 200, 'the patient may request again after a decline');
+      assert.equal(billRow('refill-rx-1-1').status, 'PENDING');
+      assert.equal(billRow('refill-rx-1-2').status, 'CANCELLED');
+      assert.equal(rx1().refillsRemaining, 0);
+
+      pendingRefill();
+      const racingDenies = await Promise.all([1, 2].map(() => deny('doc-1')));
+      assert.deepEqual(racingDenies.map(r => r.status).sort(), [200, 409], 'deny: concurrent declines are atomic');
+      assert.equal(billRow('refill-rx-1-2').status, 'CANCELLED');
+
+      // Competing writes between the read and the transaction fail the decline and leave the competing state.
+      for (const [label, change, expectRx] of [
+        ['payment attempt reserved meanwhile', () => { billRow('refill-rx-1-2').paymentAttemptId = 'test-attempt'; }, 'PENDING'],
+        ['payment captured meanwhile', () => { Object.assign(billRow('refill-rx-1-2'), { status: 'PAID', paymentIntentId: 'pi_test' }); }, 'PENDING'],
+        ['cancelled meanwhile', () => { Object.assign(rx1(), { cancelledAt: '2026-03-01T00:00:00Z' }); }, 'PENDING'],
+        ['paid and made collectable meanwhile', () => { Object.assign(rx1(), { status: 'READY_FOR_PICKUP', paymentStatus: 'PAID' }); }, 'READY_FOR_PICKUP'],
+        ['patient erased meanwhile', () => { Object.assign(rx1(), { patientName: 'ANONYMIZED_GDPR' }); }, 'PENDING'],
+      ]) {
+        pendingRefill();
+        audits.length = 0;
+        store.beforeTransact = change;
+        const raced = await deny('doc-1');
+        store.beforeTransact = null;
+        assert.equal(raced.status, 409, `deny: ${label}`);
+        assert.match((await raced.json()).error, /changed while the refill was being declined/, label);
+        assert.equal(rx1().status, expectRx, `${label}: prescription keeps the competing state`);
+        assert.equal(rx1().refillDeniedAt, undefined, `${label}: not marked declined`);
+        assert.notEqual(billRow('refill-rx-1-2').status, 'CANCELLED', `${label}: bill not cancelled`);
+        assert.deepEqual(audits, [], `${label}: nothing audited`);
+      }
+
+      // The decline never depends on email: an unavailable mail service or an undecryptable address still answers 200.
+      pendingRefill();
+      notifications.sendNotification.mock.mockImplementation(async () => { throw new Error('test: email unavailable'); });
+      assert.equal((await deny('doc-1')).status, 200, 'deny: email failure does not fail the decline');
+      notifications.sendNotification.mock.mockImplementation(async () => {});
+      await settle();
+      pendingRefill();
+      store.put(PATIENTS, { patientId: 'pat-1', email: 'phi:not-decryptable' }, ['patientId']);
+      const sentBefore = notices().length;
+      assert.equal((await deny('doc-1')).status, 200, 'deny: an unreadable address does not fail the decline');
+      await settle();
+      assert.ok(notices().slice(sentBefore).every(n => !String(n.recipientEmail).startsWith('phi:')), 'never mails ciphertext');
+
       // ── The generic patient clinical-write blockade stays intact everywhere else ──
       seed();
       for (const [method, path, body] of [
         ['POST', '/prescription', { doctorId: 'pat-1', patientId: 'pat-1', medication: 'test-med' }],
         ['PUT', '/prescriptions/rx-1/cancel'],
+        ['POST', '/pharmacy/deny-refill', { prescriptionId: 'rx-1' }],
         ['POST', '/lab/orders', { patientId: 'pat-1' }],
         ['POST', '/referrals', { patientId: 'pat-1' }],
       ]) assert.equal((await call('pat-1', method, path, body)).status, 403, `${method} ${path}`);

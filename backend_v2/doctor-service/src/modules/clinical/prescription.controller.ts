@@ -10,14 +10,14 @@ import { safeLog, safeError } from '../../../../shared/logger';
 import { writeAuditLog } from '../../../../shared/audit';
 import { validateUSCore } from '../../../../shared/us-core-profiles';
 import { sendNotification } from '../../../../shared/notifications';
-import { encryptPHI, decryptPHI } from '../../../../shared/kms-crypto';
+import { encryptPHI, decryptPHI, isPhiCiphertext } from '../../../../shared/kms-crypto';
 import { publishEvent, EventType } from '../../../../shared/event-bus';
 import { TABLE_NAMES, setting, requiredResourceName } from '../../../../shared/settings';
 import { PAYABLE_BILL_STATUSES } from '../../../../shared/billing-status';
-import { ERASED_MARKER } from '../../../../shared/erasure';
+import { ERASED_MARKER, patientErasureConfirmed } from '../../../../shared/erasure';
 import { DISPENSED_STATUSES, DISPENSE_EVIDENCE, lastHandover, observedPrescriptionCondition } from '../../../../shared/prescription-handover';
 import { findPrescriptionBills, type LedgerRow as Row } from '../../../../shared/prescription-ledger';
-import { canListPrescriptions, isApprovedClinician, isApprovedPrescriber, isConditionalFailure, isPrescriptionPatient } from './prescription-access';
+import { canListPrescriptions, isApprovedClinician, isApprovedPrescriber, isConditionalFailure, isPrescriptionPatient, isWriteConflict } from './prescription-access';
 
 const router = Router();
 const pdfGen = new PDFGenerator();
@@ -72,6 +72,58 @@ const checkInteractionSeverity = async (medication: string, region: string) => {
     return "NONE";
 };
 
+/**
+ * Emails the patient about a new prescription. The stored email and the stored doctor name are KMS-encrypted (T8-80),
+ * so both are decrypted here; the request's doctorName is never trusted for the notice. A value that cannot be
+ * decrypted skips the email (or the name) instead of sending ciphertext. Never throws.
+ */
+export async function notifyPrescriptionIssued(docClient: ReturnType<typeof getRegionalClient>, region: string,
+    rx: { patientId: string; doctorId: string; prescriptionId: string; medication: string }): Promise<void> {
+    try {
+        const [patientRes, doctorRes] = await Promise.all([
+            docClient.send(new GetCommand({ TableName: requiredResourceName("TABLE_PATIENTS"), Key: { patientId: rx.patientId }, ProjectionExpression: "email" })),
+            docClient.send(new GetCommand({ TableName: setting("DYNAMO_TABLE"), Key: { doctorId: rx.doctorId }, ProjectionExpression: "#n", ExpressionAttributeNames: { "#n": "name" } })),
+        ]);
+        const storedEmail = typeof patientRes.Item?.email === 'string' ? patientRes.Item.email : '';
+        if (!storedEmail) return;
+        const { email } = await decryptPHI({ email: storedEmail }, region);
+        if (!email || isPhiCiphertext(email) || !email.includes('@')) return;
+        const storedName = typeof doctorRes.Item?.name === 'string' ? doctorRes.Item.name : '';
+        const doctorName = await decryptPHI({ name: storedName }, region).then(decrypted => decrypted.name, () => '');
+        const prescriber = doctorName && !isPhiCiphertext(doctorName) ? `Dr. ${doctorName}` : 'your doctor';
+        await sendNotification({
+            type: 'PRESCRIPTION_ISSUED',
+            recipientEmail: email,
+            subject: 'New Prescription Issued',
+            message: `A new prescription for ${rx.medication} has been issued by ${prescriber}. Prescription ID: ${rx.prescriptionId}.`,
+            region,
+            metadata: { prescriptionId: rx.prescriptionId, medication: rx.medication },
+        });
+    } catch (notifErr: any) {
+        safeError("Prescription notification failed", { error: notifErr?.name ?? 'UnknownError' });
+    }
+}
+
+/**
+ * The patient and prescriber names that go on a signed prescription, from the stored profiles. The request's names are
+ * never used: a browser sent placeholders and undecrypted values there. An unreadable name stops the prescription.
+ */
+export async function prescriptionParties(docClient: ReturnType<typeof getRegionalClient>, region: string,
+    ids: { patientId: string; doctorId: string }): Promise<{ patientName: string; doctorName: string } | 'PATIENT_NOT_FOUND' | 'NAME_UNAVAILABLE'> {
+    const [patient, doctor] = await Promise.all([
+        docClient.send(new GetCommand({ TableName: requiredResourceName("TABLE_PATIENTS"), Key: { patientId: ids.patientId }, ProjectionExpression: "patientId, #n, #s, erasure, erasureApproval", ExpressionAttributeNames: { "#n": "name", "#s": "status" } })),
+        docClient.send(new GetCommand({ TableName: setting("DYNAMO_TABLE"), Key: { doctorId: ids.doctorId }, ProjectionExpression: "#n", ExpressionAttributeNames: { "#n": "name" } })),
+    ]);
+    // An erased patient's name is a marker, and nothing new is signed while the erasure runs.
+    if (!patient.Item || patientErasureConfirmed(patient.Item)) return 'PATIENT_NOT_FOUND';
+    const readable = (value: unknown): value is string => typeof value === 'string' && value.trim() !== '' && !isPhiCiphertext(value);
+    const stored = { patientName: patient.Item.name, doctorName: doctor.Item?.name };
+    if (typeof stored.patientName !== 'string' || typeof stored.doctorName !== 'string') return 'NAME_UNAVAILABLE';
+    const names = await decryptPHI(stored, region);
+    return readable(names.patientName) && readable(names.doctorName)
+        ? { patientName: names.patientName, doctorName: names.doctorName } : 'NAME_UNAVAILABLE';
+}
+
 // --- CONTROLLER METHODS ---
 
 // POST /clinical/prescriptions
@@ -81,11 +133,22 @@ export const createPrescription = async (req: Request, res: Response) => {
     const medicationRaw = req.body.medication || "";
     const medication = medicationRaw.trim().toLowerCase();
     const authUser = (req as any).user;
-    const { doctorId, patientId, dosage, instructions, doctorName, patientName } = req.body;
+    const { doctorId, patientId, dosage, instructions } = req.body;
 
     if (!doctorId || !medication || !patientId) return res.status(400).json({ error: "Missing fields" });
 
     if (authUser.sub !== doctorId) return res.status(403).json({ error: "HIPAA Violation: Unauthorized." });
+
+    let parties: Awaited<ReturnType<typeof prescriptionParties>>;
+    try {
+        parties = await prescriptionParties(docClient, userRegion, { patientId, doctorId });
+    } catch (nameErr: any) {
+        safeError("Prescription names could not be read", { error: nameErr?.name ?? 'UnknownError' });
+        parties = 'NAME_UNAVAILABLE';
+    }
+    if (parties === 'PATIENT_NOT_FOUND') return res.status(404).json({ error: "Patient not found" });
+    if (parties === 'NAME_UNAVAILABLE') return res.status(503).json({ error: "The patient or prescriber name could not be read, so nothing was signed. Try again later." });
+    const { patientName, doctorName } = parties;
 
     // ─── Allergy Cross-Check ─────────────────────────────────────────────────
     try {
@@ -234,10 +297,10 @@ export const createPrescription = async (req: Request, res: Response) => {
         const realPrice = invData.Item?.price || 15.00;
         const prescriptionId = uuidv4();
         const timestamp = new Date().toISOString();
-        let encryptedPatientName = patientName;
-        let encryptedDoctorName = doctorName;
+        let encryptedPatientName: string;
+        let encryptedDoctorName: string;
         try {
-            const encryptedNames = await encryptPHI({ patientName: patientName || '', doctorName: doctorName || '' }, userRegion);
+            const encryptedNames = await encryptPHI({ patientName, doctorName }, userRegion);
             encryptedPatientName = encryptedNames.patientName;
             encryptedDoctorName = encryptedNames.doctorName;
         } catch (encErr: any) {
@@ -283,30 +346,7 @@ export const createPrescription = async (req: Request, res: Response) => {
         });
 
         // Fire-and-forget prescription notification to patient
-        (async () => {
-            try {
-                const patientRes = await docClient.send(new GetCommand({
-                    TableName: setting("DYNAMO_TABLE_PATIENTS"),
-                    Key: { patientId },
-                    ProjectionExpression: "email, #n",
-                    ExpressionAttributeNames: { "#n": "name" }
-                }));
-                const patientEmail = patientRes.Item?.email;
-                const recipientName = patientRes.Item?.name || patientName || "Patient";
-                if (patientEmail) {
-                    await sendNotification({
-                        type: 'PRESCRIPTION_ISSUED',
-                        recipientEmail: patientEmail,
-                        subject: 'New Prescription Issued',
-                        message: `A new prescription for ${medicationRaw} has been issued by Dr. ${doctorName || 'your doctor'}. Prescription ID: ${prescriptionId}.`,
-                        region: userRegion,
-                        metadata: { prescriptionId, medication: medicationRaw, doctorName: doctorName || '' }
-                    });
-                }
-            } catch (notifErr: any) {
-                safeError("Prescription notification failed", { error: notifErr.message });
-            }
-        })().catch(() => {});
+        notifyPrescriptionIssued(docClient, userRegion, { patientId, doctorId, prescriptionId, medication: medicationRaw }).catch(() => {});
 
         // Event bus: prescription issued
         publishEvent(EventType.PRESCRIPTION_ISSUED, { prescriptionId, doctorId: authUser.sub, patientId, medication }, userRegion).catch(() => {});
@@ -510,6 +550,112 @@ export const requestRefill = async (req: Request, res: Response) => {
         res.status(500).json({ error: "Refill request failed" });
     }
 };
+
+/**
+ * Prescriber declines a refill the patient requested (T3-12, option A1). A refill is billed when it is requested, so it
+ * can only be declined while its bill has never been sent to the payment provider: a bill with a payment attempt or
+ * intent may still be charged, and money already captured goes through cancellation and refund review instead.
+ * One transaction returns the prescription to the dispensed fill it came from and cancels the refill bill; each write
+ * is pinned to what was read, so a payment, cancellation, dispense or erasure that lands meanwhile fails it (409).
+ * Decision (owner default, 2026-12-12): the refill the request used is NOT restored. Restoring it would make the next
+ * request reuse this bill's id (bill ids derive from the count). While refills remain the patient may ask again; to end
+ * them the prescriber declines the new request and cancels the prescription, or issues a new one. A payment that still arrives for the cancelled bill is recorded and flagged for refund review
+ * by the payment webhook (PRESCRIPTION_NOT_PAYABLE), never dispensed.
+ */
+export const denyRefill = async (req: Request, res: Response) => {
+    const region = extractRegion(req);
+    const docClient = getRegionalClient(region);
+    const { prescriptionId } = req.body;
+    const authUser = (req as any).user;
+
+    try {
+        const rx = (await docClient.send(new GetCommand({ TableName: prescriptionsTable(), Key: { prescriptionId }, ConsistentRead: true }))).Item;
+        if (!rx) return res.status(404).json({ error: "Prescription not found" });
+        if (!await isApprovedPrescriber(authUser, rx, region)) {
+            return res.status(403).json({ error: "Only the prescribing clinician can decline this refill." });
+        }
+        if (rx.cancelledAt !== undefined) {
+            return res.status(409).json({ error: "This prescription was cancelled. There is no refill to decline." });
+        }
+        if (rx.status !== RX_STATUS.PENDING) {
+            return res.status(409).json({ error: "Only a refill that is awaiting payment can be declined." });
+        }
+        const remaining = rx.refillsRemaining;
+        if (typeof remaining !== "number" || !Number.isInteger(remaining) || remaining < 0) {
+            return res.status(409).json({ error: BILLING_REVIEW });
+        }
+        const billId = refillBillId(prescriptionId, remaining + 1);
+        const bill = (await docClient.send(new GetCommand({ TableName: transactionTable(), Key: { billId }, ConsistentRead: true }))).Item;
+        if (!bill || bill.referenceId !== prescriptionId || bill.patientId !== rx.patientId) {
+            return res.status(409).json({ error: BILLING_REVIEW });
+        }
+        if (!PAYABLE_BILL_STATUSES.includes(bill.status) || bill.reviewReason !== undefined
+            || bill.paymentAttemptId !== undefined || bill.paymentIntentId !== undefined) {
+            return res.status(409).json({ error: "A payment for this refill has already started. Cancel the prescription instead so the payment is reviewed for a refund." });
+        }
+
+        const now = new Date().toISOString();
+        const pinned = observedRefillCondition(rx);
+        await docClient.send(new TransactWriteCommand({
+            TransactItems: [
+                { Update: {
+                    TableName: prescriptionsTable(), Key: { prescriptionId },
+                    UpdateExpression: "SET #s = :dispensed, refillDeniedAt = :now, refillDeniedBy = :by, updatedAt = :now",
+                    ConditionExpression: `#s = :pending AND refillsRemaining = :observedRefills AND ${pinned.expression}`,
+                    ExpressionAttributeNames: { "#s": "status", ...pinned.names },
+                    ExpressionAttributeValues: {
+                        ":dispensed": RX_STATUS.DISPENSED, ":now": now, ":by": authUser.sub,
+                        ":pending": RX_STATUS.PENDING, ":observedRefills": remaining, ...pinned.values,
+                    },
+                } },
+                { Update: {
+                    TableName: transactionTable(), Key: { billId },
+                    UpdateExpression: "SET #s = :cancelled, updatedAt = :now, cancelReason = :reason",
+                    // Never over a bill whose payment has started (pay reserves paymentAttemptId before charging).
+                    ConditionExpression: "#s = :observedBill AND attribute_not_exists(paymentAttemptId) AND attribute_not_exists(paymentIntentId) AND attribute_not_exists(reviewReason)",
+                    ExpressionAttributeNames: { "#s": "status" },
+                    ExpressionAttributeValues: { ":cancelled": "CANCELLED", ":now": now, ":reason": "REFILL_DENIED", ":observedBill": bill.status },
+                } },
+            ],
+        }));
+
+        await writeAuditLog(authUser.sub, rx.patientId, "DENY_REFILL", `Refill for ${prescriptionId} declined; bill ${billId} cancelled`, { region, ipAddress: req.ip });
+        notifyRefillDenied(docClient, region, { patientId: rx.patientId, prescriptionId, medication: rx.medication }).catch(() => {});
+        return res.json({ message: "Refill declined", prescriptionId, status: RX_STATUS.DISPENSED, refillDeniedAt: now });
+    } catch (e: any) {
+        if (isConditionalFailure(e)) {
+            return res.status(409).json({ error: "This prescription or its refill bill changed while the refill was being declined. Sync to see its current state." });
+        }
+        // Another write on the same prescription or bill was in progress; nothing was changed.
+        if (isWriteConflict(e)) return res.status(409).json({ error: "This prescription or its refill bill is being changed right now. Sync and try again." });
+        safeError("Refill denial failed", e);
+        res.status(500).json({ error: "Refill denial failed" });
+    }
+};
+
+/** Tells the patient their refill was declined. The stored email is KMS-encrypted; failures are logged, never thrown. */
+async function notifyRefillDenied(docClient: ReturnType<typeof getRegionalClient>, region: string,
+    rx: { patientId: string; prescriptionId: string; medication?: string }): Promise<void> {
+    try {
+        const patient = (await docClient.send(new GetCommand({
+            TableName: requiredResourceName("TABLE_PATIENTS"), Key: { patientId: rx.patientId }, ProjectionExpression: "email",
+        }))).Item;
+        const storedEmail = typeof patient?.email === 'string' ? patient.email : '';
+        if (!storedEmail) return;
+        const { email } = await decryptPHI({ email: storedEmail }, region);
+        if (!email || isPhiCiphertext(email) || !email.includes('@')) return;
+        await sendNotification({
+            type: 'GENERAL',
+            recipientEmail: email,
+            subject: 'Refill request declined',
+            message: `Your prescriber declined the refill for ${rx.medication || 'your medication'} (prescription ${rx.prescriptionId}). You have not been charged for it. Contact your doctor before requesting it again if you still need this medication.`,
+            region,
+            metadata: { prescriptionId: rx.prescriptionId },
+        });
+    } catch (notifyErr: any) {
+        safeError("Refill denial notice failed", { prescriptionId: rx.prescriptionId, error: notifyErr?.name ?? 'UnknownError' });
+    }
+}
 
 export const generateQR = async (req: Request, res: Response) => {
     const region = extractRegion(req);

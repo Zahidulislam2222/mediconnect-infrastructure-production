@@ -8,9 +8,10 @@ for (const line of (await readFile(new URL('../.env.example', import.meta.url), 
   if (match) process.env[match[1]] = match[2] || `test-${match[1].toLowerCase()}`;
 }
 process.env.AWS_EC2_METADATA_DISABLED = 'true';
-for (const name of ['TABLE_CAREPLANS', 'TABLE_GRAPH', 'DYNAMO_TABLE', 'DYNAMO_TABLE_DOCTORS', 'TABLE_PATIENTS']) {
+for (const name of ['TABLE_CAREPLANS', 'TABLE_CARE_PLANS', 'TABLE_GRAPH', 'DYNAMO_TABLE', 'DYNAMO_TABLE_DOCTORS', 'TABLE_PATIENTS']) {
   process.env[name] = `test-${name.toLowerCase().replaceAll('_', '-')}`;
 }
+process.env.TABLE_CARE_PLANS = process.env.TABLE_CAREPLANS; // one live table under two setting names
 const require = createRequire(new URL('../patient-service/package.json', import.meta.url));
 const express = require('express');
 const aws = require('./dist/shared/aws-config.js');
@@ -32,13 +33,17 @@ for (const region of ['US', 'EU']) {
         if (input.TableName === process.env.TABLE_GRAPH) return { Item: linked ? { relationship: 'isTreatedBy' } : undefined };
         if (input.TableName === process.env.TABLE_PATIENTS) return { Item: { isIdentityVerified: true, erasure: { state: erasureState } } };
         assert.equal(input.TableName, process.env.TABLE_CAREPLANS);
-        if (command.constructor.name === 'QueryCommand') { clinicalQueries++; return { Items: [{ ...plan, patientId: wrongIndexSubject ? 'test-other' : plan.patientId }] }; }
+        // The live table: key carePlanId + patientId, no index. Anything else is refused by DynamoDB.
+        assert.equal(input.IndexName, undefined, 'the care plans table has no index');
+        if (command.constructor.name === 'ScanCommand') { clinicalQueries++; assert.equal(input.FilterExpression, 'patientId = :pid'); return { Items: [{ ...plan, patientId: wrongIndexSubject ? 'test-other' : plan.patientId }] }; }
+        if (command.constructor.name === 'QueryCommand') { assert.equal(input.KeyConditionExpression, 'carePlanId = :id'); return { Items: [plan] }; }
         if (command.constructor.name === 'PutCommand') { writes++; return {}; }
         if (command.constructor.name === 'UpdateCommand') {
+          assert.deepEqual(input.Key, { carePlanId: 'test-plan', patientId: 'test-patient' }, 'the full live key');
           writes++; assert.ok(input.ConditionExpression.includes('patientId'));
           assert.ok(Object.values(input.ExpressionAttributeValues).includes('test-patient')); return {};
         }
-        return { Item: plan };
+        throw new Error(`Unexpected command ${command.constructor.name}: a GetItem needs the full key`);
       } };
     });
     mock.method(audit, 'writeAuditLog', async (_actor, _subject, action, _detail, metadata) => {

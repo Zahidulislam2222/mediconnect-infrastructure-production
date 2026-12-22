@@ -13,6 +13,11 @@ export const FHIR_CANCELLED = "cancelled";
 export const PATIENT_CANCELLABLE: readonly string[] = ["CONFIRMED", "REFUNDED"];
 export const DOCTOR_CANCELLABLE: readonly string[] = ["CONFIRMED", "IN_PROGRESS", "REFUNDED"];
 export const CLEANUP_CANCELLABLE: readonly string[] = ["CONFIRMED"];
+/** A doctor may record a no-show only on a confirmed appointment the patient never joined (O4). */
+export const NO_SHOW_MARKABLE: readonly string[] = ["CONFIRMED"];
+
+/** The no-show limit, the check-in window and the doctor-fault limit are shared with the video join (communication-service). */
+export { CHECK_IN_OPENS_BEFORE_START_MINUTES, CHECK_IN_STATUSES, DOCTOR_FAULT_AFTER_START_MINUTES, NO_SHOW_AFTER_START_MINUTES } from '../../shared/check-in';
 
 /** The one refund ledger row a cancellation may write; the refund.failed webhook finds it by the same id. */
 export const refundBillId = (appointmentId: string) => `refund-${appointmentId}`;

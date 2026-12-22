@@ -15,6 +15,7 @@ import { writeAuditLog } from '../../../shared/audit';
 import { sendNotification } from '../../../shared/notifications';
 import { randomUUID } from 'crypto';
 import { setting } from '../../../shared/settings';
+import { isPhiCiphertext } from '../../../shared/kms-crypto';
 
 // ─── Configuration ──────────────────────────────────────────────────────
 const TABLE_SHIFTS = setting("TABLE_SHIFTS");
@@ -490,7 +491,9 @@ export const getStaffDirectory = catchAsync(async (req: Request, res: Response) 
 
     const staff = (response.Items || []).map((doc: any) => ({
         id: doc.doctorId,
-        name: doc.name,
+        // Doctor names are KMS-encrypted at rest and the staff service holds no data key (T8-80): ciphertext is shown as
+        // no name rather than as a string of encrypted text.
+        name: isPhiCiphertext(doc.name) ? null : doc.name,
         department: doc.specialization || "General",
         status: doc.verificationStatus,
     }));

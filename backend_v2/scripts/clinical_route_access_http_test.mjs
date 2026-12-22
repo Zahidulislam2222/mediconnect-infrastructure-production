@@ -58,7 +58,10 @@ for (const region of ['US', 'EU']) {
         }
         assert.ok([process.env.TABLE_ALLERGIES, process.env.TABLE_IMMUNIZATIONS, process.env.TABLE_SDOH,
           process.env.TABLE_MPI, process.env.TABLE_EHR, process.env.TABLE_PRESCRIPTIONS, process.env.DYNAMO_TABLE_VITALS].includes(input.TableName), 'No unexpected clinical/provider work');
-        assert.equal(command.constructor.name, input.TableName === process.env.TABLE_MPI ? 'ScanCommand' : 'QueryCommand');
+        // These two live tables have no patient index: they are read by a filtered Scan, never by an index that does not exist.
+        const scanned = [process.env.TABLE_MPI, process.env.TABLE_SDOH].includes(input.TableName);
+        assert.equal(command.constructor.name, scanned ? 'ScanCommand' : 'QueryCommand');
+        if (input.TableName === process.env.TABLE_SDOH) { assert.equal(input.FilterExpression, 'patientId = :pid'); assert.equal(input.IndexName, undefined); }
         assert.equal(input.ExpressionAttributeValues[':pid'], 'test-patient');
         return { Items: [] };
       } };

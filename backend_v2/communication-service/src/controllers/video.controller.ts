@@ -6,11 +6,12 @@ import { getRegionalClient } from '../../../shared/aws-config';
 import { PutCommand, GetCommand, DeleteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { v4 as uuidv4 } from "uuid";
 import { writeAuditLog } from "../../../shared/audit";
-import { safeLog, safeError } from "../../../shared/logger";
+import { safeError } from "../../../shared/logger";
 import { publishEvent, EventType } from '../../../shared/event-bus';
 import { loadAnalyticsRow } from '../../../shared/analytics-sink';
 import { createHash, randomUUID } from "crypto";
 import { requiredEnv, setting } from '../../../shared/settings';
+import { checkInRefusal, isAppointmentPatient } from '../../../shared/check-in';
 
 const catchAsync = (fn: any) => (req: Request, res: Response, next: NextFunction) => {
     Promise.resolve(fn(req, res, next)).catch(next);
@@ -21,6 +22,27 @@ const BASE_RECORDING_BUCKET = setting("RECORDING_BUCKET");
 
 // 🟢 GDPR FIX: Extract region
 export const extractRegion = (req: Request): string => requestJurisdiction(req);
+
+/**
+ * Records the patient's arrival and its time (the refund rule depends on it; the first arrival stands), pinned to the status the check-in window was judged for and never over a cancellation in
+ * progress. Returns false when the appointment changed meanwhile. Rows from before the FHIR copy have no `resource` map.
+ */
+async function recordArrival(db: ReturnType<typeof getRegionalClient>, apt: Record<string, any>): Promise<boolean> {
+    try {
+        await db.send(new UpdateCommand({
+            TableName: "mediconnect-appointments",
+            Key: { appointmentId: apt.appointmentId },
+            UpdateExpression: `SET patientArrived = :arrived, patientArrivedAt = if_not_exists(patientArrivedAt, :arrivedAt)${apt.resource ? ", #res.#s = :fhirArrived" : ""}`,
+            ConditionExpression: "#s = :status AND attribute_not_exists(cancellationClaim)",
+            ExpressionAttributeNames: { "#s": "status", ...(apt.resource ? { "#res": "resource" } : {}) },
+            ExpressionAttributeValues: { ":arrived": true, ":arrivedAt": new Date().toISOString(), ":status": apt.status, ...(apt.resource ? { ":fhirArrived": "arrived" } : {}) }
+        }));
+        return true;
+    } catch (error: any) {
+        if (error?.name === "ConditionalCheckFailedException") return false;
+        throw error;
+    }
+}
 
 // POST /video/session - Create or Join a meeting
 export const createOrJoinSession = catchAsync(async (req: Request, res: Response) => {
@@ -48,6 +70,16 @@ export const createOrJoinSession = catchAsync(async (req: Request, res: Response
         const apt = aptRes.Item;
         if (!apt || (apt.patientId !== userId && apt.doctorId !== userId)) {
             return res.status(403).json({ error: "Unauthorized: You are not a participant" });
+        }
+
+        // The patient joining is their check-in, under the booking service's rule; a doctor joining records nothing. It
+        // comes before the meeting, so a patient is never in the room while the appointment still counts them as absent.
+        if (isAppointmentPatient(apt, userId)) {
+            const refusal = checkInRefusal(apt);
+            if (refusal) return res.status(409).json({ ...refusal, error: refusal.message });
+            if (apt.patientArrived !== true && !await recordArrival(regionalDb, apt)) {
+                return res.status(409).json({ code: "CHECK_IN_CONFLICT", error: "This appointment has just changed. Refresh before joining." });
+            }
         }
 
         const dbRes = await regionalDb.send(new GetCommand({
@@ -103,16 +135,6 @@ export const createOrJoinSession = catchAsync(async (req: Request, res: Response
         const attendeeRes = await chimeClient.send(new CreateAttendeeCommand({
             MeetingId: meeting.MeetingId, ExternalUserId: userId
         }));
-
-        try {
-            await regionalDb.send(new UpdateCommand({
-                TableName: "mediconnect-appointments",
-                Key: { appointmentId },
-                UpdateExpression: "SET #res.#stat = :s, patientArrived = :arrived",
-                ExpressionAttributeNames: { "#res": "resource", "#stat": "status" },
-                ExpressionAttributeValues: { ":s": "arrived", ":arrived": true }
-            }));
-        } catch (e: any) { safeLog("[VIDEO] Could not update FHIR status", { error: e.message }); }
 
         await writeAuditLog(userId, userId, "VIDEO_SESSION_JOINED", `Joined appointment ${appointmentId}`, { region, ipAddress: req.ip });
 

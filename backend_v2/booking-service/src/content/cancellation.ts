@@ -21,8 +21,20 @@ export const CANCELLATION_COPY = {
         `Your appointment (${appointmentId}) was recorded as missed. If you have questions about your payment, please contact support.`,
     ledgerPatient: { refunded: "User requested cancellation", manual: "Refund Failed - Contact Support" },
     ledgerNoShow: "No-show cancellation",
+    // Doctor "mark no-show" (O4): no automatic refund; a paid visit goes to staff review.
+    noShowResponse: "Appointment recorded as a no-show. Any payment is reviewed by our support team.",
+    noShowNotYourAppointment: "Only the appointment's doctor can record a no-show.",
+    noShowNotConfirmed: "Only a confirmed appointment that has not started can be recorded as a no-show.",
+    noShowTooEarly: (minutes: number) => `A no-show can be recorded ${minutes} minutes after the appointment start.`,
+    noShowPatientArrived: "The patient has checked in, so this appointment cannot be recorded as a no-show.",
     ledgerSystem: "System cancellation",
 };
+
+/** Answers to a check-in (PUT /appointments with patientArrived) that is refused. */
+export { CHECK_IN_COPY } from '../../../shared/check-in';
+
+/** Shown on a receipt instead of a name that cannot be read. */
+export const RECEIPT_NAME_FALLBACK = { patient: "Patient", doctor: "Doctor" };
 
 /** Receipt kind and status line for a cancelled appointment. */
 export const RECEIPT_STATUS = {

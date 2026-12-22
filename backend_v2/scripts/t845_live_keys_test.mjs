@@ -370,6 +370,44 @@ test('CDS patient-view reads the patient by patientId and refuses unrelated call
   assert.equal((await call(server, 'POST', '/cds-hooks/mediconnect-patient-alerts', STRANGER, { context: { patientId: PATIENT } })).status, 403);
 });
 
+// Fresh review 2026-12-22 #17: a failed allergy read used to end as "No prescription safety concerns identified".
+test('CDS checks that could not run are shown to the clinician, never as an all-clear', async () => {
+  const aws = doctorRequire('./dist/shared/aws-config.js'), real = aws.getRegionalClient;
+  const allergiesDown = mock.method(aws, 'getRegionalClient', (...args) => { const client = real(...args); return { send: async command => {
+    if (command.input.TableName === LIVE.TABLE_ALLERGIES) throw Object.assign(new Error('test: store unavailable'), { name: 'ServiceUnavailable' });
+    return client.send(command); } }; });
+  try {
+    const server = app([['post', '/cds-hooks/:hookId', cds.invokeCDSHook]]);
+    for (const hook of ['mediconnect-patient-alerts', 'mediconnect-rx-safety']) {
+      const response = await call(server, 'POST', `/cds-hooks/${hook}`, DOCTOR, { context: { patientId: PATIENT, medications: [{ name: 'Testmed' }] } });
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+      assert.ok(response.body.cards.some(c => /^Could not check .*allergies/.test(c.summary) && c.indicator === 'warning'), hook);
+      assert.doesNotMatch(JSON.stringify(response.body), /No prescription safety concerns|store unavailable/, hook);
+    }
+  } finally { allergiesDown.mock.restore(); }
+});
+
+// T8-80 (b): the stored date of birth is encrypted; the age card used to be computed from ciphertext (NaN, no card).
+test('CDS patient-view decrypts the date of birth for age-based screening; an undecryptable one gives no age card', async () => {
+  const { ageInYears } = doctorRequire('./dist/shared/patient-age.js');
+  const patient = rowsOf(LIVE.TABLE_PATIENTS).find(row => row.patientId === PATIENT);
+  Object.assign(patient, { dob: 'enc:1960-03-15', gender: 'female', phone: 'enc:+15550100' });
+  const server = app([['post', '/cds-hooks/:hookId', cds.invokeCDSHook]]);
+  const response = await call(server, 'POST', '/cds-hooks/mediconnect-patient-alerts', DOCTOR, { context: { patientId: PATIENT } });
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  const age = ageInYears('1960-03-15');
+  const card = response.body.cards.find(c => /Age-Based Screening/.test(c.summary));
+  assert.ok(card, 'the age card is shown from the decrypted date of birth');
+  assert.equal(card.summary, `Age-Based Screening Recommendations (Age ${age})`);
+  assert.match(card.detail, /Mammography/, 'gender and age both apply');
+  assert.doesNotMatch(JSON.stringify(response.body), /NaN|enc:/);
+  services[0].crypto.decryptPHI.mock.mockImplementation(async () => { throw new Error('test: data key unavailable'); });
+  const unreadable = await call(server, 'POST', '/cds-hooks/mediconnect-patient-alerts', DOCTOR, { context: { patientId: PATIENT } });
+  assert.equal(unreadable.status, 200);
+  assert.equal(unreadable.body.cards.some(c => /Age-Based Screening/.test(c.summary)), false, 'no age card from an unreadable value');
+  assertNoRejected();
+});
+
 test('prior authorizations: list, detail and review use the live (authId, patientId) key', async () => {
   const server = app([['get', '/prior-auth/:patientId', priorAuth.getPatientPriorAuths],
     ['get', '/prior-auth/detail/:authId', priorAuth.getPriorAuth], ['put', '/prior-auth/:authId/review', priorAuth.reviewPriorAuth]]);
@@ -900,6 +938,30 @@ test('doctor erasure: final write failure still answers 200; a missing Cognito u
   assert.equal((await call(reads, 'GET', `/doctors/${DOCTOR}/schedule`, STRANGER)).status, 404, 'nor their working hours');
 });
 
+// T8-80 (g): the closure email greeted the doctor with the stored (encrypted) name or the account id.
+test('doctor erasure: the closure email greets the doctor by the decrypted name, never ciphertext or the account id', async () => {
+  for (const [label, decrypt, expected] of [
+    ['decryptable name', null, /^Hello Dr\. Mehz,/],
+    ['undecryptable name', async () => { throw new Error('test: data key unavailable'); }, /^Hello Doctor,/],
+  ]) {
+    // A fresh doctor row per case (the previous case erased it).
+    const doctors = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS);
+    doctors.splice(doctors.findIndex(row => row.doctorId === DOCTOR), 1, { doctorId: DOCTOR, name: 'enc:Mehz', verificationStatus: 'APPROVED' });
+    const server = prepareErasure();
+    if (decrypt) services[0].crypto.decryptPHI.mock.mockImplementation(decrypt);
+    const emails = [];
+    services[0].aws.getRegionalSESClient.mock.mockImplementation(() => ({ send: async command => { emails.push(command.input); return {}; } }));
+    const response = await call(server, 'DELETE', `/doctors/${DOCTOR}`, DOCTOR);
+    assert.equal(response.status, 200, `${label}: ${JSON.stringify(response.body)}`);
+    assert.equal(emails.length, 1, label);
+    const text = emails[0].Message.Body.Text.Data;
+    assert.match(text, expected, label);
+    assert.doesNotMatch(text, /enc:|phi:|test-doctor/, `${label}: no ciphertext or account id`);
+    services[0].crypto.decryptPHI.mock.mockImplementation(async fields =>
+      Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, typeof v === 'string' ? v.replace(/^enc:/, '') : v])));
+  }
+});
+
 test('doctor erasure without its restart-window setting fails before any change', async () => {
   const server = prepareErasure();
   const saved = process.env.DOCTOR_ERASURE_STALE_MINUTES;
@@ -947,6 +1009,14 @@ test('doctor-service refuses to start without a valid erasure restart window or 
       // Each must also be a Parameter Store path, not just present.
       process.env[name] = 'not-a-path';
       assert.throws(() => assertDoctorStartupSettings(), new RegExp(name), `refused with an invalid ${name}`);
+    }
+    // T3-11/T3-12: a missing ledger or patient table must stop the service, not break earnings or refills later.
+    for (const name of ['TABLE_TRANSACTIONS', 'TABLE_PATIENTS']) {
+      restore();
+      const value = process.env[name];
+      delete process.env[name];
+      try { assert.throws(() => assertDoctorStartupSettings(), new RegExp(name), `refused without ${name}`); }
+      finally { process.env[name] = value; }
     }
   } finally {
     restore();

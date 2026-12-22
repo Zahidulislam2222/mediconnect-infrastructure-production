@@ -17,7 +17,7 @@ const audit = require('./dist/shared/audit.js');
 const { GoogleAuth } = require('google-auth-library');
 const { deleteProfile, reviewErasure, exportPatientData } = require('./dist/patient-service/src/controllers/patient.controller.js');
 
-async function scenario(run, { approved = false, analyticsAvailable = false, identity = { id: 'test-patient', region: 'EU' }, subscription = null, subscriptionFails = false, auditFails = false, tableRows = {}, deleteFails = null } = {}) {
+async function scenario(run, { approved = false, analyticsAvailable = false, identity = { id: 'test-patient', region: 'EU' }, subscription = null, subscriptionFails = false, auditFails = false, tableRows = {}, deleteFails = null, stripeKey = undefined } = {}) {
   process.env.PRIVACY_EXECUTION_ENABLED = approved ? 'true' : 'false';
   const requestId = '00000000-0000-4000-8000-000000000001';
   let row = { patientId: 'test-patient', name: 'Synthetic Person', isIdentityVerified: true,
@@ -46,7 +46,7 @@ async function scenario(run, { approved = false, analyticsAvailable = false, ide
       return { Items: [] };
     } };
   });
-  mock.method(aws, 'getSSMParameter', async () => undefined);
+  mock.method(aws, 'getSSMParameter', async () => stripeKey);
   mock.method(GoogleAuth.prototype, 'getClient', async () => {
     if (!analyticsAvailable) throw new Error('test analytics unavailable');
     return { getAccessToken: async () => ({ token: 'test-key' }) };
@@ -105,7 +105,7 @@ test('HTTP approved erasure completes every stage before identity removal; repea
     const response = await fetch(`${h.base}/me`, { method: 'DELETE' });
     assert.equal(response.status, 200); assert.equal((await response.json()).status, 'ERASED_WITH_RETENTION');
     assert.equal(h.row().erasure.state, 'COMPLETED');
-    assert.equal(h.row().erasure.completed.length, 37); // T4-3 added 'chatbot'; T8-87 'connections-after-identity'
+    assert.equal(h.row().erasure.completed.length, 38); // T4-3 added 'chatbot'; T8-87 'connections-after-identity'; 2026-12-23 'subscription'
     assert.deepEqual(h.row().erasure.completed.slice(-4), ['completion-audit', 'identity', 'connections-after-identity', 'profile']);
     assert.equal(h.cognito.mock.callCount(), 1); assert.equal(h.ses.mock.callCount(), 0);
     const retry = await fetch(`${h.base}/me`, { method: 'DELETE' }); assert.equal(retry.status, 200);
@@ -116,7 +116,7 @@ test('HTTP partial failure persists the failed stage and never claims deletion; 
   await scenario(async h => {
     const first = await fetch(`${h.base}/me`, { method: 'DELETE' });
     assert.equal(first.status, 503); assert.equal((await first.json()).status, 'RETRY_REQUIRED');
-    assert.equal(h.row().erasure.failedStage, 'analytics'); assert.deepEqual(h.row().erasure.completed, ['appointments']);
+    assert.equal(h.row().erasure.failedStage, 'analytics'); assert.deepEqual(h.row().erasure.completed, ['subscription', 'appointments']);
     const previousReads = h.commands.filter(command => command.constructor.name === 'QueryCommand').length;
     const retry = await fetch(`${h.base}/me`, { method: 'DELETE' }); assert.equal(retry.status, 503);
     assert.equal(h.commands.filter(command => command.constructor.name === 'QueryCommand').length, previousReads);
@@ -270,7 +270,7 @@ test('HTTP erasure deletes only the subject connection rows, by index query and 
   await scenario(async h => {
     const response = await fetch(`${h.base}/me`, { method: 'DELETE' });
     assert.equal(response.status, 200);
-    assert.equal(h.row().erasure.completed.length, 37);
+    assert.equal(h.row().erasure.completed.length, 38);
     const calls = onConnections(h);
     assert.deepEqual(calls.map(command => command.constructor.name), ['QueryCommand', 'DeleteCommand', 'DeleteCommand', 'QueryCommand', 'DeleteCommand', 'DeleteCommand'],
       'chat stage and the pass after identity: one index query, one delete per connection row; no Scan, BatchWrite or ticket delete');
@@ -310,7 +310,7 @@ test('HTTP erasure stops at the chat stage when a connection delete is refused, 
     assert.equal(response.status, 503);
     assert.equal((await response.json()).status, 'RETRY_REQUIRED');
     assert.equal(h.row().erasure.failedStage, 'chat');
-    assert.deepEqual(h.row().erasure.completed, ['appointments', 'analytics']);
+    assert.deepEqual(h.row().erasure.completed, ['subscription', 'appointments', 'analytics']);
     assert.equal(h.cognito.mock.callCount(), 0);
   }, { approved: true, analyticsAvailable: true, tableRows: { [CONNECTIONS]: connectionRows() },
     deleteFails: command => command.input.TableName === CONNECTIONS
@@ -353,3 +353,27 @@ test('HTTP erasure fails the dead-letter stage when the regional setting is miss
     assert.equal(h.cognito.mock.callCount(), 0);
   }, { approved: true, analyticsAvailable: true });
 });
+
+// Found 2026-12-23 before the subscription routes were released: erasure left the Stripe subscription charging.
+const privacySubscription = require('./dist/shared/privacy-subscription.js');
+const retained = { patientId: 'test-patient', status: 'active', stripeSubscriptionId: 'sub_test', stripeCustomerId: 'cus_test' };
+test('HTTP erasure ends the subscription before anything is erased and records it', async () => {
+  const seen = [];
+  await scenario(async h => {
+    mock.method(privacySubscription, 'endErasedPatientSubscriptions', async (_stripe, ...args) => { seen.push(args, structuredClone(h.row().erasure.completed)); return 1; });
+    assert.equal((await fetch(`${h.base}/me`, { method: 'DELETE' })).status, 200);
+    assert.deepEqual(seen, [['test-patient', 'cus_test', Number(process.env.PRIVACY_MAX_PAGES)], []]);
+    assert.ok(h.auditLog.mock.calls.some(call => call.arguments[2] === 'ERASURE_SUBSCRIPTION_ENDED'));
+  }, { approved: true, analyticsAvailable: true, stripeKey: 'test-key', subscription: retained });
+});
+for (const [label, stripeKey] of [['the provider fails', 'test-key'], ['the provider key is missing', undefined]]) {
+  test(`HTTP erasure stops with nothing erased when ${label}`, async () => {
+    await scenario(async h => {
+      mock.method(privacySubscription, 'endErasedPatientSubscriptions', async () => { throw new Error('test provider down'); });
+      const response = await fetch(`${h.base}/me`, { method: 'DELETE' });
+      assert.equal(response.status, 503); assert.equal((await response.json()).status, 'RETRY_REQUIRED');
+      assert.equal(h.row().erasure.failedStage, 'subscription'); assert.deepEqual(h.row().erasure.completed, []);
+      assert.equal(h.row().name, 'Synthetic Person'); assert.equal(h.cognito.mock.callCount(), 0);
+    }, { approved: true, analyticsAvailable: true, stripeKey, subscription: retained });
+  });
+}

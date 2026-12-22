@@ -8,6 +8,7 @@ import {
     getPrescriptions,
     updatePrescription,
     requestRefill,
+    denyRefill,
     generateQR,
     fulfillPrescription,
     cancelPrescription,
@@ -67,6 +68,11 @@ const CheckInteractionsBody = z.object({
 const RequestRefillBody = z.object({
     prescriptionId: z.string().min(1, 'Prescription ID is required'),
     patientId: z.string().optional(),
+});
+
+// T3-12: the prescriber declines a refill awaiting payment; the handler checks prescriber, status and bill.
+const DenyRefillBody = z.object({
+    prescriptionId: z.string().trim().min(1, 'Prescription ID is required').max(128),
 });
 
 const GenerateQRBody = z.object({
@@ -224,6 +230,8 @@ router.post("/prescriptions/check-interactions", authMiddleware, validate({ body
 
 // Pharmacy Actions
 router.post("/pharmacy/request-refill", patientOwnedPharmacyAuthMiddleware, validate({ body: RequestRefillBody }), requestRefill);
+// Clinicians only: authMiddleware refuses patient writes; denyRefill then requires the approved prescriber.
+router.post("/pharmacy/deny-refill", authMiddleware, validate({ body: DenyRefillBody }), denyRefill);
 router.post("/pharmacy/generate-qr", patientOwnedPharmacyAuthMiddleware, validate({ body: GenerateQRBody }), generateQR);
 router.post("/pharmacy/fulfill", authMiddleware, validate({ body: FulfillPrescriptionBody }), fulfillPrescription);
 

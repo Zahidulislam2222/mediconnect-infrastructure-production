@@ -17,18 +17,21 @@ import { publishEvent, EventType } from '../../../shared/event-bus';
 
 import { getCancellationRefundSettings, getCancellationSettings, requiredResourceName, setting } from '../../../shared/settings';
 import { ERASED_MARKER } from '../../../shared/erasure';
-import { CANCELLATION_COPY, RECEIPT_STATUS, REFUND_NOTICES, type RefundStatus } from '../content/cancellation';
+import { arrivedInTime, checkInRefusal, isAppointmentPatient } from '../../../shared/check-in';
+import { CANCELLATION_COPY, CHECK_IN_COPY, RECEIPT_NAME_FALLBACK, RECEIPT_STATUS, REFUND_NOTICES, type RefundStatus } from '../content/cancellation';
 import {
-    CLEANUP_CANCELLABLE, DOCTOR_CANCELLABLE, FHIR_CANCELLED, MANUAL_REFUND_LEDGER_STATUS, PATIENT_CANCELLABLE, REFUNDED_STATUS, refundBillId
+    CLEANUP_CANCELLABLE, DOCTOR_CANCELLABLE, DOCTOR_FAULT_AFTER_START_MINUTES, FHIR_CANCELLED, MANUAL_REFUND_LEDGER_STATUS,
+    NO_SHOW_AFTER_START_MINUTES, NO_SHOW_MARKABLE, PATIENT_CANCELLABLE, REFUNDED_STATUS, refundBillId
 } from '../cancellation-policy';
 import { patientContactEmail, notifyPatient } from '../patient-contact';
 import { doctorTitle } from '../doctor-title';
 import { ageInYears } from '../patient-age';
 import { BOOKING_COPY } from '../content/booking';
 import {
+    PLANS,
     PlanId,
     SubscriptionStatus,
-    TABLE_SUBSCRIPTIONS,
+    subscriptionsTable,
     calculateDiscountedPrice,
     isGpSpecialty,
     SubscriptionRecord,
@@ -147,11 +150,13 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
     const originalPrice = fee;
     let isFreeGpVisit = false;
     let subscriptionId: string | undefined;
+    // The subscription cycle the free visit is spent from; a cancellation returns it only to that same cycle (T3-5).
+    let subscriptionCycleStart: string | undefined;
 
     try {
         // Check if patient (or their family primary) has an active subscription
         const subResult = await docClient.send(new GetCommand({
-            TableName: TABLE_SUBSCRIPTIONS,
+            TableName: subscriptionsTable(),
             Key: { patientId },
         }));
         const sub = subResult.Item as SubscriptionRecord | undefined;
@@ -164,20 +169,25 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
 
         if (sub && sub.status === SubscriptionStatus.ACTIVE && !sub.disputeFrozen) {
             subscriptionId = sub.stripeSubscriptionId;
-            const doctorSpecialty = (doctorRes.Item.specialty || '').toLowerCase();
+            // Doctor profiles store the specialty as `specialization` (for example 'General Practice'); T3-3/B4.
+            const doctorSpecialty = typeof doctorRes.Item.specialization === 'string' ? doctorRes.Item.specialization : '';
 
             // Premium: check if free GP visit available
             if (sub.planId === PlanId.PREMIUM &&
                 sub.freeGpVisitsRemaining > 0 &&
+                typeof sub.cycleStart === 'string' &&
                 isGpSpecialty(doctorSpecialty)) {
                 // The visit is spent inside the booking transaction below, so a failed or lost booking keeps it
                 // and a concurrent booking cannot use the same visit twice.
                 isFreeGpVisit = true;
+                subscriptionCycleStart = sub.cycleStart;
                 discountApplied = 100;
                 fee = 0;
             } else {
-                // Apply percentage discount (server-calculated, loophole #2)
-                const pricing = calculateDiscountedPrice(fee, sub.planId);
+                // Apply the stored discount (server-calculated, loophole #2): the webhook raises it only for a paid plan,
+                // so a plan switched but not paid yet keeps the old one. Never more than the plan's own value.
+                const granted = typeof sub.discountPercent === 'number' ? sub.discountPercent : 0;
+                const pricing = calculateDiscountedPrice(fee, sub.planId, granted);
                 fee = pricing.discountedPrice;
                 discountApplied = pricing.discountPercent;
             }
@@ -317,7 +327,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
                         paymentId: isFreeGpVisit ? undefined : paymentIntentId,
                         createdAt: timestamp, amountPaid: amountToCharge / 100,
                         originalPrice, discountApplied, subscriptionId,
-                        isFreeGpVisit,
+                        isFreeGpVisit, ...(isFreeGpVisit ? { subscriptionCycleStart } : {}),
                         coverageType: "NONE", priority, reason, patientAvatar, patientAge,
                         triageStatus: "WAITING", resource: fhirResource
                     }
@@ -371,12 +381,15 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
             },
             ...(isFreeGpVisit ? [{
                 Update: {
-                    TableName: TABLE_SUBSCRIPTIONS,
+                    TableName: subscriptionsTable(),
                     Key: { patientId },
                     UpdateExpression: 'SET freeGpVisitsRemaining = freeGpVisitsRemaining - :one, updatedAt = :now',
-                    ConditionExpression: 'freeGpVisitsRemaining > :zero AND #st = :active AND (attribute_not_exists(disputeFrozen) OR disputeFrozen = :false)',
+                    // Pinned to the subscription and cycle recorded on the appointment, so a later return goes back
+                    // to the allowance it came from.
+                    ConditionExpression: 'freeGpVisitsRemaining > :zero AND #st = :active AND (attribute_not_exists(disputeFrozen) OR disputeFrozen = :false) AND stripeSubscriptionId = :sid AND cycleStart = :cycle',
                     ExpressionAttributeNames: { '#st': 'status' },
-                    ExpressionAttributeValues: { ':one': 1, ':zero': 0, ':active': SubscriptionStatus.ACTIVE, ':false': false, ':now': timestamp },
+                    ExpressionAttributeValues: { ':one': 1, ':zero': 0, ':active': SubscriptionStatus.ACTIVE, ':false': false, ':now': timestamp,
+                        ':sid': subscriptionId, ':cycle': subscriptionCycleStart },
                 },
             }] : [])
         ]
@@ -540,6 +553,16 @@ async function decryptAppointmentNames(appointment: any, region: string): Promis
     return appointment;
 }
 
+/**
+ * Names printed on a receipt (T8-80 i). Decrypted from a copy, so the appointment record keeps its ciphertext; a name
+ * that could not be decrypted (key unavailable, a legacy double encryption) is never printed, the neutral label is.
+ */
+async function receiptNames(apt: { patientName?: unknown; doctorName?: unknown }, region: string): Promise<{ patientName: string; doctorName: string }> {
+    const copy = await decryptAppointmentNames({ patientName: apt.patientName, doctorName: apt.doctorName }, region);
+    const shown = (value: unknown, fallback: string) => typeof value === 'string' && value.trim() && !isPhiCiphertext(value) ? value : fallback;
+    return { patientName: shown(copy.patientName, RECEIPT_NAME_FALLBACK.patient), doctorName: shown(copy.doctorName, RECEIPT_NAME_FALLBACK.doctor) };
+}
+
 async function decryptAppointmentList(items: any[], region: string): Promise<any[]> {
     return Promise.all(items.map(item => decryptAppointmentNames(item, region)));
 }
@@ -663,8 +686,10 @@ export const cleanupAppointments = catchAsync(async (req: Request, res: Response
             if (!apt.timeSlot) continue;
             const aptTime = new Date(apt.timeSlot);
             const diffMinutes = Math.floor((now.getTime() - aptTime.getTime()) / 60000);
-            const isNoShow = diffMinutes >= 10 && !apt.patientArrived;
-            const isDoctorFault = diffMinutes >= 30 && apt.patientArrived;
+            const overdue = diffMinutes >= DOCTOR_FAULT_AFTER_START_MINUTES;
+            // A patient who came after the no-show limit may still have been seen, so that case waits like a doctor fault.
+            const isNoShow = apt.patientArrived ? overdue && !arrivedInTime(apt) : diffMinutes >= NO_SHOW_AFTER_START_MINUTES;
+            const isDoctorFault = overdue && arrivedInTime(apt);
             if (!isNoShow && !isDoctorFault) continue;
 
             // Each appointment stands alone: one that fails is logged and retried by the next run.
@@ -713,11 +738,8 @@ export const cancelBookingUser = catchAsync(async (req: Request, res: Response) 
     if (!apt) return res.status(404).json({ message: "Appointment not found" });
     if (apt.patientId !== patientId) return res.status(403).json({ message: "Identity mismatch." });
 
-    // Decryption below works in place; the stored resource must keep its encrypted participant names.
+    // The stored resource keeps its encrypted participant names; only the receipt reads decrypted copies (T8-80 i).
     const storedResource = apt.resource ? structuredClone(apt.resource) : null;
-
-    // FIX #7: Decrypt PHI names for downstream use (PDF receipt, etc.)
-    await decryptAppointmentNames(apt, region);
 
     // 🟢 SECURITY FIX 1: Prevent Post-Consultation Refunds (Fraud Prevention)
     if (apt.status === 'COMPLETED' || apt.status === 'IN_PROGRESS') {
@@ -757,7 +779,9 @@ export const cancelBookingUser = catchAsync(async (req: Request, res: Response) 
     // 3b. Atomic: Update appointment status + create refund transaction (only when a payment was taken)
     const ledgerDescription = refund.refundStatus === "REQUIRES_MANUAL_REFUND"
         ? CANCELLATION_COPY.ledgerPatient.manual : CANCELLATION_COPY.ledgerPatient.refunded;
-    await finalizeCancellation(docClient, apt, { status: "CANCELLED", resource: fhirResource, refund, claim, ledgerDescription });
+    // T3-5: a cancellation allowed by the 24-hour rule gives a free GP visit back to the cycle it came from.
+    await finalizeCancellation(docClient, apt, { status: "CANCELLED", resource: fhirResource, refund, claim, ledgerDescription,
+        returnFreeGpVisit: apt.isFreeGpVisit === true });
 
     if (apt.googleEventId && apt.doctorId) {
         deleteFromGoogleCalendar(apt.doctorId, apt.googleEventId, region).catch(e => logger.error("[BOOKING] Calendar delete failed on user cancel", { error: e.message }));
@@ -812,8 +836,7 @@ export const cancelBookingUser = catchAsync(async (req: Request, res: Response) 
         await generator.generateReceipt({
             appointmentId,
             billId: apt.paymentId || appointmentId,
-            patientName: apt.patientName,
-            doctorName: apt.doctorName,
+            ...await receiptNames(apt, region),
             amount: apt.amountPaid ?? 0,
             date: new Date().toISOString(),
             ...receiptFor({ status: "CANCELLED", refundStatus: refund.refundStatus })
@@ -874,12 +897,24 @@ export const updateAppointment = catchAsync(async (req: Request, res: Response) 
         return res.status(403).json({ message: "Security Block: Patients cannot manually change appointment statuses." });
     }
 
-    if (status === 'CANCELLED' || status === 'CANCELLED_NO_SHOW') {
+    // Before any status change: a doctor may neither set nor clear the arrival, alone or together with a status.
+    if (patientArrived !== undefined) {
+        return recordCheckIn(req, res, docClient, existing.Item, requesterId, patientArrived, region);
+    }
+
+    if (status === 'CANCELLED_NO_SHOW') {
+        return markNoShow(req, res, docClient, existing.Item, requesterId, region);
+    }
+
+    if (status === 'CANCELLED') {
         const claim = await claimCancellation(docClient, appointmentId, DOCTOR_CANCELLABLE);
         if (!claim) return res.status(409).json({ message: CANCELLATION_COPY.conflict });
 
         const refund = await decideRefund(docClient, existing.Item, region, "REFUND");
-        await cancelAppointment(existing.Item, status, refund, region, claim);
+        // T3-5: a doctor cancellation before the start is not the patient's fault, so a free GP visit goes back.
+        const startMs = Date.parse(existing.Item.timeSlot);
+        await cancelAppointment(existing.Item, status, refund, region, claim,
+            { returnFreeGpVisit: existing.Item.isFreeGpVisit === true && Number.isFinite(startMs) && Date.now() < startMs });
 
         await writeAuditLog(requesterId || "SYSTEM", existing.Item.patientId, "CANCEL_APPOINTMENT_DOCTOR", `Doctor cancelled appointment ${appointmentId}`, { region, ipAddress: req.ip });
 
@@ -889,11 +924,6 @@ export const updateAppointment = catchAsync(async (req: Request, res: Response) 
     let updateExpression = "set lastUpdated = :now";
     const expressionAttributeValues: any = { ":now": new Date().toISOString() };
     const expressionAttributeNames: any = {};
-
-    if (patientArrived !== undefined) {
-        updateExpression += ", patientArrived = :pa";
-        expressionAttributeValues[":pa"] = patientArrived;
-    }
 
     if (status) {
         updateExpression += ", #s = :s";
@@ -921,10 +951,7 @@ export const updateAppointment = catchAsync(async (req: Request, res: Response) 
 
     let actionType = "UPDATE_APPOINTMENT";
     let actionDesc = `Updated appointment ${appointmentId}`;
-    if (patientArrived !== undefined) {
-        actionType = "PATIENT_CHECK_IN";
-        actionDesc = `Patient entered the virtual waiting room.`;
-    } else if (status) {
+    if (status) {
         actionType = "APPOINTMENT_STATUS_CHANGE";
         actionDesc = `Appointment status changed to ${status}`;
     }
@@ -942,6 +969,76 @@ export const updateAppointment = catchAsync(async (req: Request, res: Response) 
 
     res.status(200).json({ message: "Appointment updated successfully" });
 });
+
+/**
+ * Patient check-in. The arrival decides who pays for a visit that did not happen (a patient no-show is not refunded, a
+ * checked-in patient who was never seen is), so only the patient records it, only as true, and for a confirmed visit only
+ * near its start. The website checks in on every join: a patient already checked in may always rejoin.
+ */
+async function recordCheckIn(req: Request, res: Response, docClient: DocClient, apt: Record<string, any>, requesterId: string | undefined, patientArrived: unknown, region: string) {
+    const { appointmentId } = apt;
+    if (!requesterId || !isAppointmentPatient(apt, requesterId)) {
+        await writeAuditLog(requesterId || "SYSTEM", apt.patientId, "FRAUD_ATTEMPT", "Tried to change the patient's check-in", { region, ipAddress: req.ip, appointmentId });
+        return res.status(403).json({ code: 'CHECK_IN_PATIENT_ONLY', message: CHECK_IN_COPY.patientOnly });
+    }
+    if (patientArrived !== true) return res.status(400).json({ code: 'CHECK_IN_CANNOT_BE_UNDONE', message: CHECK_IN_COPY.cannotUndo });
+    const refusal = checkInRefusal(apt);
+    if (refusal) return res.status(409).json(refusal);
+    if (apt.patientArrived !== true) {
+        try {
+            // Pinned to the status the window was judged for, and never over a live cancellation.
+            await docClient.send(new UpdateCommand({
+                TableName: TABLE_APPOINTMENTS, Key: { appointmentId },
+                UpdateExpression: "SET lastUpdated = :now, patientArrived = :arrived, patientArrivedAt = :now",
+                ConditionExpression: `#s = :status AND ${CLAIM_FREE}`,
+                ExpressionAttributeNames: { "#s": "status" },
+                ExpressionAttributeValues: { ":now": new Date().toISOString(), ":arrived": true, ":status": apt.status, ":staleClaim": staleClaimCutoff() }
+            }));
+        } catch (e) {
+            if ((e as { name?: string })?.name === "ConditionalCheckFailedException") return res.status(409).json({ message: CANCELLATION_COPY.changeConflict });
+            throw e;
+        }
+        if (apt.cancellationClaim) {
+            logger.error("[BOOKING] Appointment changed over an abandoned cancellation claim; check for an unrecorded refund", { appointmentId });
+        }
+    }
+    await writeAuditLog(requesterId, apt.patientId, "PATIENT_CHECK_IN", "Patient entered the virtual waiting room.", { region, ipAddress: req.ip, appointmentId });
+    return res.status(200).json({ message: "Appointment updated successfully" });
+}
+
+/**
+ * Doctor "mark no-show" (O4, B2): only the appointment's own doctor, only a CONFIRMED appointment, only from
+ * NO_SHOW_AFTER_START_MINUTES after the start and only while the patient has not checked in. The claim pins the
+ * arrival fact read here, so a check-in landing meanwhile wins. The money follows the system no-show policy: no
+ * provider refund; a paid visit gets a manual-review ledger row.
+ */
+async function markNoShow(req: Request, res: Response, docClient: DocClient, apt: Record<string, any>, requesterId: string | undefined, region: string) {
+    if (!(req as any).user?.isDoctor || !requesterId || apt.doctorId !== requesterId) {
+        await writeAuditLog(requesterId || "SYSTEM", apt.patientId, "FRAUD_ATTEMPT", "Tried to record a no-show for another doctor's appointment", { region, ipAddress: req.ip });
+        return res.status(403).json({ code: 'NO_SHOW_FORBIDDEN', message: CANCELLATION_COPY.noShowNotYourAppointment });
+    }
+    if (!NO_SHOW_MARKABLE.includes(apt.status)) {
+        return res.status(409).json({ code: 'NO_SHOW_NOT_ELIGIBLE', message: CANCELLATION_COPY.noShowNotConfirmed });
+    }
+    const startMs = Date.parse(apt.timeSlot);
+    if (!Number.isFinite(startMs) || Date.now() < startMs + NO_SHOW_AFTER_START_MINUTES * 60_000) {
+        return res.status(409).json({ code: 'NO_SHOW_TOO_EARLY', message: CANCELLATION_COPY.noShowTooEarly(NO_SHOW_AFTER_START_MINUTES) });
+    }
+    if (apt.patientArrived === true) {
+        return res.status(409).json({ code: 'NO_SHOW_PATIENT_ARRIVED', message: CANCELLATION_COPY.noShowPatientArrived });
+    }
+    const arrival = apt.patientArrived === undefined
+        ? { expression: "attribute_not_exists(patientArrived)", values: {} }
+        : { expression: "patientArrived = :arrived", values: { ":arrived": apt.patientArrived } };
+    const claim = await claimCancellation(docClient, apt.appointmentId, NO_SHOW_MARKABLE, arrival);
+    if (!claim) return res.status(409).json({ code: 'NO_SHOW_CONFLICT', message: CANCELLATION_COPY.conflict });
+
+    const refund = await decideRefund(docClient, apt, region, "NO_SHOW");
+    await cancelAppointment(apt, "CANCELLED_NO_SHOW", refund, region, claim);
+    await writeAuditLog(requesterId, apt.patientId, "MARK_NO_SHOW", `Doctor recorded appointment ${apt.appointmentId} as a no-show`,
+        { region, ipAddress: req.ip, appointmentId: apt.appointmentId, refundStatus: refund.refundStatus });
+    return res.status(200).json({ message: CANCELLATION_COPY.noShowResponse, refundStatus: refund.refundStatus, status: "CANCELLED_NO_SHOW" });
+}
 // ─── Cancellation and refund helpers ─────────────────────────────────────────
 // Every cancellation path claims the appointment first, so only one live caller talks to the payment provider, and
 // records at most one refund row under a deterministic id. A refund counts as issued only when Stripe reports it
@@ -1098,20 +1195,85 @@ async function createAppointmentRefund(stripe: Stripe, paymentIntent: string, ap
     }
 }
 
-type Finalization = { status: string; resource: unknown; refund: RefundOutcome; claim: string; ledgerDescription: string };
+type Finalization = { status: string; resource: unknown; refund: RefundOutcome; claim: string; ledgerDescription: string; returnFreeGpVisit?: boolean };
 
 /**
- * Saves a claimed cancellation atomically: the appointment, its refund row and the released slot. The write is pinned
- * to the claim and to the patient not having been erased meanwhile. A write can commit and still fail on the way
- * back, so a failure is checked against a consistent read; a real failure releases the claim and propagates.
+ * T3-5: the transaction item that gives a cancelled free GP visit back. Only to the subscription and cycle the visit was
+ * spent from (recorded on the appointment at booking), only while that subscription is active and below its plan's
+ * allowance, and only once per appointment (freeGpVisitReturnedAt). Returns undefined when the return does not apply;
+ * the conditions are re-checked atomically in the cancellation transaction.
  */
-async function finalizeCancellation(docClient: DocClient, apt: any, f: Finalization): Promise<void> {
+async function freeGpVisitReturn(docClient: DocClient, apt: any): Promise<{ item: any; appointmentCondition: string } | undefined> {
+    if (apt.isFreeGpVisit !== true || apt.freeGpVisitReturnedAt !== undefined || typeof apt.subscriptionId !== 'string' ||
+        typeof apt.subscriptionCycleStart !== 'string' || !apt.patientId) return undefined;
+    let sub: Record<string, any> | undefined;
+    try {
+        sub = (await docClient.send(new GetCommand({ TableName: subscriptionsTable(), Key: { patientId: apt.patientId }, ConsistentRead: true }))).Item;
+    } catch (e) {
+        logger.warn("[BOOKING] Free GP visit not returned: subscription unreadable", { appointmentId: apt.appointmentId, error: errorMessage(e) });
+        return undefined;
+    }
+    const allowance = PLANS[sub?.planId as PlanId]?.freeGpVisitsPerMonth ?? 0;
+    if (!sub || sub.stripeSubscriptionId !== apt.subscriptionId || sub.cycleStart !== apt.subscriptionCycleStart ||
+        sub.status !== SubscriptionStatus.ACTIVE || !(Number(sub.freeGpVisitsRemaining) < allowance)) {
+        logger.info("[BOOKING] Free GP visit not returned: another cycle, inactive subscription or allowance full", { appointmentId: apt.appointmentId });
+        return undefined;
+    }
+    return {
+        appointmentCondition: "attribute_not_exists(freeGpVisitReturnedAt)",
+        item: { Update: {
+            TableName: subscriptionsTable(), Key: { patientId: apt.patientId },
+            UpdateExpression: "SET freeGpVisitsRemaining = freeGpVisitsRemaining + :one, updatedAt = :returnedAt",
+            ConditionExpression: "stripeSubscriptionId = :sid AND cycleStart = :cycle AND #st = :active AND planId = :plan AND freeGpVisitsRemaining < :allowance",
+            ExpressionAttributeNames: { "#st": "status" },
+            ExpressionAttributeValues: { ":one": 1, ":sid": apt.subscriptionId, ":cycle": apt.subscriptionCycleStart,
+                ":active": SubscriptionStatus.ACTIVE, ":plan": sub.planId, ":allowance": allowance, ":returnedAt": new Date().toISOString() },
+        } },
+    };
+}
+
+/**
+ * Saves a claimed cancellation atomically: the appointment, its refund row, the released slot and, when it applies, the
+ * returned free GP visit. The write is pinned to the claim and to the patient not having been erased meanwhile. A write
+ * can commit and still fail on the way back, so a failure is checked against a consistent read; a real failure releases
+ * the claim and propagates. The free visit never blocks a cancellation: if only its item fails (the subscription changed,
+ * or another write to that row was in flight), the cancellation is saved again without it. A write conflict passes, so
+ * the return is tried once more first.
+ */
+async function finalizeCancellation(docClient: DocClient, apt: any, f: Finalization, conflictRetried = false): Promise<void> {
+    const visitReturn = f.returnFreeGpVisit ? await freeGpVisitReturn(docClient, apt) : undefined;
+    try {
+        await docClient.send(new TransactWriteCommand({ TransactItems: cancellationItems(apt, f, visitReturn) }));
+    } catch (finalizeError) {
+        const saved = await docClient.send(new GetCommand({ TableName: TABLE_APPOINTMENTS, Key: { appointmentId: apt.appointmentId }, ConsistentRead: true }))
+            .then(result => result.Item, () => undefined);
+        if (saved?.cancellationId === f.claim) {
+            logger.info("[BOOKING] Cancellation save reported an error after it committed", { appointmentId: apt.appointmentId });
+            return;
+        }
+        // Only the returned visit's item failed, on its conditions or on a concurrent write of the subscription row.
+        const reasons: { Code?: string }[] = (finalizeError as { CancellationReasons?: { Code?: string }[] })?.CancellationReasons ?? [];
+        const visitFailure = visitReturn !== undefined && (finalizeError as { name?: string })?.name === 'TransactionCanceledException' &&
+            reasons.slice(0, -1).every(r => !r.Code || r.Code === 'None') ? reasons.at(-1)?.Code : undefined;
+        if (visitFailure === 'TransactionConflict' && !conflictRetried) return finalizeCancellation(docClient, apt, f, true);
+        if (visitFailure === 'ConditionalCheckFailed' || visitFailure === 'TransactionConflict') {
+            logger.warn("[BOOKING] Free GP visit not returned: the subscription changed during the cancellation", { appointmentId: apt.appointmentId, reason: visitFailure });
+            return finalizeCancellation(docClient, apt, { ...f, returnFreeGpVisit: false });
+        }
+        await releaseCancellationClaim(docClient, apt.appointmentId, f.claim);
+        throw finalizeError;
+    }
+}
+
+function cancellationItems(apt: any, f: Finalization, visitReturn: { item: any; appointmentCondition: string } | undefined): any[] {
     const now = new Date().toISOString();
     const transactItems: any[] = [{
         Update: {
             TableName: TABLE_APPOINTMENTS, Key: { appointmentId: apt.appointmentId },
-            UpdateExpression: "SET #s = :s, #res = :resource, refundId = :r, refundStatus = :rs, cancellationId = :claim, lastUpdated = :now REMOVE cancellationClaim, cancellationClaimedAt",
-            ConditionExpression: "cancellationClaim = :claim AND (attribute_not_exists(patientName) OR patientName <> :erased)",
+            UpdateExpression: "SET #s = :s, #res = :resource, refundId = :r, refundStatus = :rs, cancellationId = :claim, lastUpdated = :now"
+                + (visitReturn ? ", freeGpVisitReturnedAt = :now" : "") + " REMOVE cancellationClaim, cancellationClaimedAt",
+            ConditionExpression: "cancellationClaim = :claim AND (attribute_not_exists(patientName) OR patientName <> :erased)"
+                + (visitReturn ? ` AND ${visitReturn.appointmentCondition}` : ""),
             ExpressionAttributeNames: { "#s": "status", "#res": "resource" },
             ExpressionAttributeValues: { ":s": f.status, ":resource": f.resource ?? null, ":r": f.refund.refundId, ":rs": f.refund.refundStatus,
                 ":claim": f.claim, ":now": now, ":erased": ERASED_MARKER }
@@ -1137,28 +1299,18 @@ async function finalizeCancellation(docClient: DocClient, apt: any, f: Finalizat
     if (apt.doctorId && apt.timeSlot) {
         transactItems.push({ Delete: { TableName: TABLE_LOCKS, Key: { lockId: `${apt.doctorId}#${normalizeTimeSlot(apt.timeSlot)}` } } });
     }
-    try {
-        await docClient.send(new TransactWriteCommand({ TransactItems: transactItems }));
-    } catch (finalizeError) {
-        const saved = await docClient.send(new GetCommand({ TableName: TABLE_APPOINTMENTS, Key: { appointmentId: apt.appointmentId }, ConsistentRead: true }))
-            .then(result => result.Item, () => undefined);
-        if (saved?.cancellationId === f.claim) {
-            logger.info("[BOOKING] Cancellation save reported an error after it committed", { appointmentId: apt.appointmentId });
-            return;
-        }
-        await releaseCancellationClaim(docClient, apt.appointmentId, f.claim);
-        throw finalizeError;
-    }
+    // Last, so a failure of only its conditions is recognisable from the cancellation reasons.
+    if (visitReturn) transactItems.push(visitReturn.item);
+    return transactItems;
 }
 
 /** Finalizes a claimed cancellation. A failed save releases the claim and propagates; side effects stay best-effort. */
-async function cancelAppointment(apt: any, newStatus: string, refund: RefundOutcome, region: string, claim: string) {
+async function cancelAppointment(apt: any, newStatus: string, refund: RefundOutcome, region: string, claim: string,
+    options: { returnFreeGpVisit?: boolean } = {}) {
     const docClient = getRegionalClient(region);
     const { refundId, refundStatus } = refund;
-    // Decryption below works in place; the stored resource must keep its encrypted participant names.
+    // The stored resource keeps its encrypted participant names; only the receipt reads decrypted copies (T8-80 i).
     const storedResource = apt.resource ? structuredClone(apt.resource) : null;
-    // FIX #7: Decrypt PHI names for downstream use (PDF receipt)
-    await decryptAppointmentNames(apt, region);
     if (storedResource) {
         storedResource.status = FHIR_CANCELLED;
         if (Array.isArray(storedResource.participant)) {
@@ -1167,7 +1319,8 @@ async function cancelAppointment(apt: any, newStatus: string, refund: RefundOutc
     }
     // Finalize: the one step whose failure the caller must see.
     await finalizeCancellation(docClient, apt, { status: newStatus, resource: storedResource, refund, claim,
-        ledgerDescription: newStatus === "CANCELLED_NO_SHOW" ? CANCELLATION_COPY.ledgerNoShow : CANCELLATION_COPY.ledgerSystem });
+        ledgerDescription: newStatus === "CANCELLED_NO_SHOW" ? CANCELLATION_COPY.ledgerNoShow : CANCELLATION_COPY.ledgerSystem,
+        returnFreeGpVisit: options.returnFreeGpVisit === true });
     try {
         // 2. Google Calendar Cleanup (If connected)
         if (apt.googleEventId && apt.doctorId) {
@@ -1182,8 +1335,7 @@ async function cancelAppointment(apt: any, newStatus: string, refund: RefundOutc
         await generator.generateReceipt({
             appointmentId: apt.appointmentId,
             billId: apt.paymentId || apt.appointmentId,
-            patientName: apt.patientName,
-            doctorName: apt.doctorName,
+            ...await receiptNames(apt, region),
             amount: apt.amountPaid ?? 0,
             date: new Date().toISOString(),
             ...receiptFor({ status: newStatus, refundStatus })
@@ -1295,16 +1447,12 @@ export const getReceipt = catchAsync(async (req: Request, res: Response) => {
     if (!apt) return res.status(404).json({ message: "Appointment not found" });
     if (apt.patientId !== userId) return res.status(403).json({ message: "Unauthorized" });
 
-    // FIX #7: Decrypt PHI names for PDF receipt
-    await decryptAppointmentNames(apt, region);
-
     try {
         const generator = new BookingPDFGenerator();
         const url = await generator.generateReceipt({
             appointmentId: apt.appointmentId,
-            billId: apt.paymentId || appointmentId, 
-            patientName: apt.patientName || "Patient",
-            doctorName: apt.doctorName || "Doctor", 
+            billId: apt.paymentId || appointmentId,
+            ...await receiptNames(apt, region),
             // Never invent an amount: a record without one shows what was actually paid, nothing.
             amount: apt.amountPaid ?? 0,
             date: apt.timeSlot || new Date().toISOString(),

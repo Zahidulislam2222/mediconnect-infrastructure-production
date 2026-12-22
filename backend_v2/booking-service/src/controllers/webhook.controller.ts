@@ -12,7 +12,7 @@ import {
     PlanId,
     SubscriptionStatus,
     PLANS,
-    TABLE_SUBSCRIPTIONS,
+    subscriptionsTable,
 } from '../../../shared/subscription';
 import { TABLE_NAMES, requiredResourceName, setting, getWebhookSettings, STRIPE_HANDLER_API_VERSION } from '../../../shared/settings';
 import { REFUND_NOTICES, REFUND_WEBHOOK_COPY, type RefundStatus } from '../content/cancellation';
@@ -26,6 +26,8 @@ import { claimEvent, completeEvent, releaseEvent, eventClaimCondition, type Even
 import { resolveAuthRegion } from '../../../shared/region-context';
 import { ANALYTICS_KEY_EXHAUSTED } from '../../../shared/analytics-sink';
 import { routeWebhookEvent, type WebhookRouting } from '../webhook-routing';
+import { planForPrice } from '../subscription-prices';
+import { subscriptionCycleLine } from '../subscription-invoice';
 
 const TABLE_PRESCRIPTIONS = setting("TABLE_PRESCRIPTIONS");
 const TABLE_APPOINTMENTS = setting("TABLE_APPOINTMENTS");
@@ -962,7 +964,7 @@ async function handleRefundFailed(refund: Stripe.Refund, regionalDb: ReturnType<
 async function blockSubscriptionForDispute(regionalDb: any, patientId: string, dispute: Stripe.Dispute) {
     try {
         await regionalDb.send(new UpdateCommand({
-            TableName: TABLE_SUBSCRIPTIONS, Key: { patientId },
+            TableName: subscriptionsTable(), Key: { patientId },
             UpdateExpression: 'ADD blockingDisputeIds :ids SET disputeFrozen = :frozen, disputedAt = :now',
             ConditionExpression: 'attribute_exists(patientId) AND NOT contains(releasedDisputeIds, :did)',
             ExpressionAttributeValues: { ':ids': new Set([dispute.id]), ':did': dispute.id, ':frozen': true, ':now': new Date().toISOString() },
@@ -977,7 +979,7 @@ async function releaseSubscriptionDispute(regionalDb: any, patientId: string, di
     const now = new Date().toISOString();
     try {
         await regionalDb.send(new UpdateCommand({
-            TableName: TABLE_SUBSCRIPTIONS, Key: { patientId },
+            TableName: subscriptionsTable(), Key: { patientId },
             UpdateExpression: 'DELETE blockingDisputeIds :ids ADD releasedDisputeIds :ids SET disputeResolvedAt = :now',
             ConditionExpression: 'attribute_exists(patientId)',
             ExpressionAttributeValues: { ':ids': new Set([dispute.id]), ':now': now },
@@ -991,7 +993,7 @@ async function releaseSubscriptionDispute(regionalDb: any, patientId: string, di
     // A dispute created in between re-adds itself and sets the flag, so it can never be cleared under it.
     try {
         await regionalDb.send(new UpdateCommand({
-            TableName: TABLE_SUBSCRIPTIONS, Key: { patientId },
+            TableName: subscriptionsTable(), Key: { patientId },
             UpdateExpression: 'SET disputeFrozen = :frozen',
             ConditionExpression: 'attribute_exists(patientId) AND attribute_not_exists(blockingDisputeIds)',
             ExpressionAttributeValues: { ':frozen': false },
@@ -1184,6 +1186,9 @@ async function applySubscriptionLifecycle(current: any, changes: Record<string, 
     if (!terminal && current.lastLifecycleEventCreated !== undefined) {
         if (!Number.isSafeInteger(current.lastLifecycleEventCreated)) throw new Error('Subscription lifecycle requires reconciliation');
         if (current.lastLifecycleEventCreated > fence.created) return false;
+        // A failed renewal reaches us as invoice.payment_failed and subscription.updated in the same second; when the
+        // second one changes nothing, their order does not matter.
+        if (current.lastLifecycleEventCreated === fence.created && Object.entries(changes).every(([field, value]) => current[field] === value)) return true;
         // Stripe timestamps have second precision; equal-time conflicting deliveries need reconciliation.
         if (current.lastLifecycleEventCreated === fence.created) throw new Error('Ambiguous subscription lifecycle order');
     }
@@ -1197,23 +1202,114 @@ async function applySubscriptionLifecycle(current: any, changes: Record<string, 
     try {
         await regionalDb.send(new TransactWriteCommand({ TransactItems: [
             { ConditionCheck: eventClaimCondition(fence.eventId, fence.token) },
-            { Update: { TableName: TABLE_SUBSCRIPTIONS, Key: { patientId: current.patientId },
+            { Update: { TableName: subscriptionsTable(), Key: { patientId: current.patientId },
                 ConditionExpression: conditions.join(' AND '), UpdateExpression: 'SET ' + assignments.join(', '),
                 ExpressionAttributeNames: names, ExpressionAttributeValues: values } },
         ] }));
     } catch (error) {
-        const observed = (await regionalDb.send(new GetCommand({ TableName: TABLE_SUBSCRIPTIONS, Key: { patientId: current.patientId }, ConsistentRead: true }))).Item;
+        const observed = (await regionalDb.send(new GetCommand({ TableName: subscriptionsTable(), Key: { patientId: current.patientId }, ConsistentRead: true }))).Item;
         if (observed?.stripeSubscriptionId !== current.stripeSubscriptionId || observed?.lastLifecycleEventId !== fence.eventId) throw error;
     }
     return true;
 }
+/** The subscription's price: Stripe subscriptions for a plan carry one item. */
+function subscriptionPrice(subscription: Stripe.Subscription): string | undefined {
+    const price = subscription.items?.data?.[0]?.price?.id;
+    return typeof price === 'string' && price ? price : undefined;
+}
+
+/** The plan the subscription's price buys; undefined when the event carries no price, null for a foreign price. */
+async function subscriptionPlan(subscription: Stripe.Subscription, region: string): Promise<PlanId | null | undefined> {
+    const price = subscriptionPrice(subscription);
+    return price ? planForPrice(price, region) : undefined;
+}
+
+/**
+ * A MediConnect subscription on a price no plan lists (a rotated price missing from the configuration, or a price set by
+ * hand at Stripe) gets no benefits, and its events are acknowledged. One review row per subscription price, and one per
+ * paid invoice, tells a person to add the price to its plan or refund the patient. The row carries Stripe ids, never the
+ * patient id: erasure may already have processed this patient's ledger rows.
+ */
+async function recordUnknownPrice(regionalDb: any, subscriptionId: string, priceId: string, paidInvoice?: Stripe.Invoice): Promise<void> {
+    safeError('[WEBHOOK] Subscription price is not a MediConnect plan; no benefits granted, recorded for review', { subscriptionId, invoiceId: paidInvoice?.id });
+    try {
+        await regionalDb.send(new PutCommand({
+            TableName: requiredResourceName('TABLE_TRANSACTIONS'),
+            Item: {
+                billId: paidInvoice?.id ? `subscription-review-${paidInvoice.id}` : unknownPriceBillId(subscriptionId, priceId), type: 'SUBSCRIPTION',
+                status: paidInvoice ? 'PAID' : 'REVIEW', reviewReason: 'SUBSCRIPTION_PRICE_UNKNOWN',
+                stripeSubscriptionId: subscriptionId, stripePriceId: priceId, createdAt: new Date().toISOString(),
+                ...(paidInvoice ? { stripeInvoiceId: paidInvoice.id, amountMinor: paidInvoice.amount_paid, currency: paidInvoice.currency } : {}),
+            },
+            ConditionExpression: 'attribute_not_exists(billId)',
+        }));
+    } catch (error) {
+        if ((error as { name?: string })?.name !== 'ConditionalCheckFailedException') throw error; // already recorded
+    }
+}
+
+/** An event for a subscription without a row: true when it was never recorded because of its unknown price. */
+async function unrecordedForUnknownPrice(price: string | undefined, subscriptionId: string, regionalDb: any, region: string): Promise<boolean> {
+    if (!price || await planForPrice(price, region) !== null) return false;
+    await recordUnknownPrice(regionalDb, subscriptionId, price);
+    return true;
+}
+
+const unknownPriceBillId = (subscriptionId: string, priceId: string) => `subscription-review-${subscriptionId}-${priceId}`;
+/** Whether this subscription's creation was acknowledged without a row because of its price. */
+async function recordedAsUnknownPrice(regionalDb: any, subscriptionId: string, priceId: string): Promise<boolean> {
+    const review = await regionalDb.send(new GetCommand({ TableName: requiredResourceName('TABLE_TRANSACTIONS'),
+        Key: { billId: unknownPriceBillId(subscriptionId, priceId) }, ConsistentRead: true }));
+    return review.Item?.reviewReason === 'SUBSCRIPTION_PRICE_UNKNOWN';
+}
+
+/**
+ * A plan change seen on customer.subscription.updated (an upgrade through POST /subscriptions/upgrade, applied by Stripe
+ * only once its invoice is paid). The plan follows the price. A higher discount is
+ * granted only to an active subscription whose first invoice was applied; a lower one applies at once. Free GP visits
+ * are never added mid-cycle (the next paid cycle grants the new allowance), only capped to the new plan's. A price that
+ * is not a MediConnect plan removes the benefits instead of guessing and is recorded for review; once the price is added
+ * to its plan, the next event restores the plan. The event time is kept so that a renewal invoiced before the change and
+ * paid after it does not put the old plan back.
+ */
+async function planChangeFromPrice(subscription: Stripe.Subscription, current: any, newStatus: SubscriptionStatus, regionalDb: any, region: string, eventCreated: number): Promise<Record<string, unknown>> {
+    const price = subscriptionPrice(subscription);
+    const paidAndActive = newStatus === SubscriptionStatus.ACTIVE && current.benefitsPendingInvoice !== true;
+    const currentDiscount = typeof current.discountPercent === 'number' ? current.discountPercent : 0;
+    if (!price) return {};
+    if (price === current.stripePriceId && current.planId !== PlanId.FREE) {
+        // A switch first seen while its payment was overdue kept the lower discount; the paid subscription gets the plan's.
+        const granted = PLANS[current.planId as PlanId]?.discountPercent ?? 0;
+        return paidAndActive && currentDiscount < granted ? { discountPercent: granted } : {};
+    }
+    const planId = await planForPrice(price, region);
+    if (planId === null) {
+        await recordUnknownPrice(regionalDb, subscription.id, price);
+        return { planId: PlanId.FREE, stripePriceId: price, planChangedEventCreated: eventCreated, discountPercent: 0, freeGpVisitsRemaining: 0 };
+    }
+    const plan = PLANS[planId];
+    const remaining = typeof current.freeGpVisitsRemaining === 'number' ? current.freeGpVisitsRemaining : 0;
+    return {
+        planId, stripePriceId: price, planChangedEventCreated: eventCreated,
+        discountPercent: paidAndActive ? plan.discountPercent : Math.min(currentDiscount, plan.discountPercent),
+        freeGpVisitsRemaining: Math.min(remaining, plan.freeGpVisitsPerMonth),
+    };
+}
+
 async function handleSubscriptionCreated(subscription: Stripe.Subscription, regionalDb: any, region: string, fence: SubscriptionFence) {
-    const { patientId, planId, consentTimestamp, consentTermsVersion } = subscription.metadata || {};
-    if (!patientId || !planId) {
+    const { patientId, planId: requestedPlanId, consentTimestamp, consentTermsVersion } = subscription.metadata || {};
+    if (!patientId || !requestedPlanId) {
         safeError(`Subscription created without metadata: ${subscription.id}`);
         return;
     }
 
+    // The plan is what the subscription's price buys (T3-9); request metadata only covers a legacy event without items.
+    const derived = await subscriptionPlan(subscription, region);
+    if (derived === null) {
+        await recordUnknownPrice(regionalDb, subscription.id, subscriptionPrice(subscription)!);
+        return;
+    }
+    const planId = derived ?? requestedPlanId;
     const plan = PLANS[planId as PlanId];
     if (!plan) {
         safeError(`Unknown plan ID in subscription: ${planId}`);
@@ -1223,16 +1319,18 @@ async function handleSubscriptionCreated(subscription: Stripe.Subscription, regi
     const now = new Date().toISOString();
     const cycleStart = new Date(subscription.current_period_start * 1000).toISOString();
     const cycleEnd = new Date(subscription.current_period_end * 1000).toISOString();
-    const existing = (await regionalDb.send(new GetCommand({ TableName: TABLE_SUBSCRIPTIONS, Key: { patientId }, ConsistentRead: true }))).Item;
+    const existing = (await regionalDb.send(new GetCommand({ TableName: subscriptionsTable(), Key: { patientId }, ConsistentRead: true }))).Item;
     if (existing?.stripeSubscriptionId === subscription.id) return;
-    // A replacement must follow a cancelled cycle. Ambiguous legacy state requires reconciliation.
-    if (existing && (existing.status !== SubscriptionStatus.CANCELLED || !Number.isFinite(Date.parse(existing.cycleEnd)) ||
-        Date.parse(cycleStart) < Date.parse(existing.cycleEnd))) throw new Error('Subscription replacement requires reconciliation');
+    // Only a cancelled subscription is replaced, and only by one that started later (an old `created` event delivered late
+    // must not win). Its stored cycle end does not matter: a cancelled row gives no benefits, and after a renewal that was
+    // never paid that date lies a month ahead, which used to refuse a patient who had just paid for a new subscription.
+    if (existing && (existing.status !== SubscriptionStatus.CANCELLED || !Number.isFinite(Date.parse(existing.cycleStart)) ||
+        Date.parse(cycleStart) < Date.parse(existing.cycleStart))) throw new Error('Subscription replacement requires reconciliation');
 
     try { await regionalDb.send(new TransactWriteCommand({ TransactItems: [
         { ConditionCheck: eventClaimCondition(fence.eventId, fence.token) },
         { Put: {
-        TableName: TABLE_SUBSCRIPTIONS,
+        TableName: subscriptionsTable(),
         // T8-36: a replacement keeps the patient's dispute state (an unresolved dispute still blocks the new plan's
         // benefits); the dispute timestamps fence it against a dispute event landing between the read and this write.
         ConditionExpression: existing ? 'stripeSubscriptionId = :previous AND #status = :cancelled AND cycleEnd = :previousEnd'
@@ -1273,14 +1371,15 @@ async function handleSubscriptionCreated(subscription: Stripe.Subscription, regi
             // The admin freeze (Phase 4 T4-5) travels with the blocking set it belongs to.
             ...Object.fromEntries((['adminFrozenAt', 'adminFrozenBy', 'adminFreezeReason'] as const)
                 .filter(field => existing?.[field] !== undefined).map(field => [field, existing![field]])),
-            consentTimestamp: consentTimestamp || now,
+            // Consent was given in the request that created the subscription; this event may be processed much later.
+            consentTimestamp: consentTimestamp || (Number.isSafeInteger(subscription.created) ? new Date(subscription.created * 1000).toISOString() : now),
             consentTermsVersion: consentTermsVersion || '1.0',
             createdAt: now,
             updatedAt: now,
         },
     } } ] })); } catch (error) {
         // A committed response may have been lost, or another delivery initialized it first.
-        const current = (await regionalDb.send(new GetCommand({ TableName: TABLE_SUBSCRIPTIONS, Key: { patientId }, ConsistentRead: true }))).Item;
+        const current = (await regionalDb.send(new GetCommand({ TableName: subscriptionsTable(), Key: { patientId }, ConsistentRead: true }))).Item;
         if (current?.stripeSubscriptionId !== subscription.id) throw error;
     }
 
@@ -1311,8 +1410,18 @@ async function handleSubscriptionUpdated(subscription: Stripe.Subscription, regi
 
     const mappedStatus = statusMap[subscription.status];
     if (!mappedStatus) throw new Error('Unsupported subscription status requires reconciliation');
-    const current = (await regionalDb.send(new GetCommand({ TableName: TABLE_SUBSCRIPTIONS, Key: { patientId }, ConsistentRead: true }))).Item;
-    if (!current) throw new Error('Subscription update awaits creation');
+    const current = (await regionalDb.send(new GetCommand({ TableName: subscriptionsTable(), Key: { patientId }, ConsistentRead: true }))).Item;
+    if (!current) {
+        const price = subscriptionPrice(subscription);
+        if (await unrecordedForUnknownPrice(price, subscription.id, regionalDb, region)) return;
+        // Its creation was acknowledged without a row because the price was unknown then, and Stripe will not send it again.
+        // The price is known now: record the subscription; the next paid cycle grants the benefits, and the first payment
+        // stays with the review row for a person.
+        if (price && mappedStatus !== SubscriptionStatus.CANCELLED && await recordedAsUnknownPrice(regionalDb, subscription.id, price)) {
+            return handleSubscriptionCreated(subscription, regionalDb, region, fence);
+        }
+        throw new Error('Subscription update awaits creation');
+    }
     if (current.stripeSubscriptionId !== subscription.id) return;
     if (current.status === SubscriptionStatus.CANCELLED && current.lastLifecycleEventId !== fence.eventId) return;
     if (mappedStatus !== SubscriptionStatus.CANCELLED && typeof current.lastPaidEventCreated === 'number' && current.lastPaidEventCreated > fence.created) return;
@@ -1322,7 +1431,9 @@ async function handleSubscriptionUpdated(subscription: Stripe.Subscription, regi
     if (mappedStatus !== SubscriptionStatus.CANCELLED && (subscription.current_period_start * 1000 < Date.parse(current.cycleStart) || Date.parse(cycleEnd) < Date.parse(current.cycleEnd))) return;
     // An active provider snapshot alone does not prove the first invoice has been applied.
     const newStatus = mappedStatus === SubscriptionStatus.ACTIVE && current.benefitsPendingInvoice === true ? SubscriptionStatus.INCOMPLETE : mappedStatus;
+    const planChange = newStatus === SubscriptionStatus.CANCELLED ? {} : await planChangeFromPrice(subscription, current, newStatus, regionalDb, region, fence.created);
     if (!await applySubscriptionLifecycle(current, { status: newStatus, cancelAtPeriodEnd: subscription.cancel_at_period_end || false, cycleEnd, lastLifecyclePeriodStart: subscription.current_period_start,
+        ...planChange,
         ...(newStatus === SubscriptionStatus.CANCELLED ? { discountPercent: 0, freeGpVisitsRemaining: 0 } : {}),
     }, regionalDb, fence)) return;
 
@@ -1343,8 +1454,11 @@ async function handleSubscriptionDeleted(subscription: Stripe.Subscription, regi
     const { patientId } = subscription.metadata || {};
     if (!patientId) return;
 
-    const current = (await regionalDb.send(new GetCommand({ TableName: TABLE_SUBSCRIPTIONS, Key: { patientId }, ConsistentRead: true }))).Item;
-    if (!current) throw new Error('Subscription deletion awaits creation');
+    const current = (await regionalDb.send(new GetCommand({ TableName: subscriptionsTable(), Key: { patientId }, ConsistentRead: true }))).Item;
+    if (!current) {
+        if (await unrecordedForUnknownPrice(subscriptionPrice(subscription), subscription.id, regionalDb, region)) return;
+        throw new Error('Subscription deletion awaits creation');
+    }
     if (current.stripeSubscriptionId !== subscription.id) return;
     if (current.status === SubscriptionStatus.CANCELLED && current.lastLifecycleEventId !== fence.eventId) return;
     if (!await applySubscriptionLifecycle(current, { status: SubscriptionStatus.CANCELLED, discountPercent: 0, freeGpVisitsRemaining: 0 }, regionalDb, fence)) return;
@@ -1360,7 +1474,7 @@ async function handleSubscriptionDeleted(subscription: Stripe.Subscription, regi
 
 /**
  * invoice.paid — Monthly renewal succeeded.
- * Reset free GP visits. Update cycle dates.
+ * Reset free GP visits. Update cycle dates from the subscription line's period, never the invoice's own period.
  */
 async function handleSubscriptionInvoicePaid(invoice: Stripe.Invoice, regionalDb: any, region: string, fence: SubscriptionFence) {
     const subscriptionId = invoice.subscription as string;
@@ -1378,22 +1492,39 @@ async function handleSubscriptionInvoicePaid(invoice: Stripe.Invoice, regionalDb
 
     // Adjustments and prorations do not buy another monthly allowance.
     if (!['subscription_create', 'subscription_cycle'].includes(invoice.billing_reason || '')) return;
-    if (!invoice.id || !Number.isSafeInteger(invoice.period_start) || !Number.isSafeInteger(invoice.period_end) ||
-        invoice.period_start <= 0 || invoice.period_end < invoice.period_start) throw new Error('Invalid subscription invoice period');
-    const current = (await regionalDb.send(new GetCommand({ TableName: TABLE_SUBSCRIPTIONS, Key: { patientId }, ConsistentRead: true }))).Item;
+    const cycle = subscriptionCycleLine(invoice, subscriptionId);
+    if (!invoice.id || !cycle) throw new Error('Subscription invoice has no usable cycle line');
+    // The paid plan is what the invoice's subscription price buys (T3-9): after an upgrade the creation metadata still
+    // names the old plan. A legacy invoice without a price falls back to that metadata check.
+    const paidPrice = cycle.priceId;
+    const pricePlanId = paidPrice ? await planForPrice(paidPrice, region) : undefined;
+    if (paidPrice && pricePlanId === null) {
+        await recordUnknownPrice(regionalDb, subscriptionId, paidPrice, invoice);
+        return;
+    }
+    const current = (await regionalDb.send(new GetCommand({ TableName: subscriptionsTable(), Key: { patientId }, ConsistentRead: true }))).Item;
     if (!current || current.stripeSubscriptionId !== subscriptionId) throw new Error('Subscription invoice awaits matching subscription');
     if (current.status === SubscriptionStatus.CANCELLED) return;
-    const plan = PLANS[current.planId as PlanId];
-    if (!plan || (planId && planId !== current.planId)) throw new Error('Subscription invoice plan requires reconciliation');
-    const periodStart = new Date(invoice.period_start * 1000).toISOString();
-    const periodEnd = new Date(invoice.period_end * 1000).toISOString();
+    const paidPlanId = pricePlanId ?? (current.planId as PlanId);
+    const paidPlan = PLANS[paidPlanId];
+    // The plan was changed after this invoice was drawn up (Stripe holds a renewal for about an hour): the row's plan is
+    // the newer fact. The payment still renews the cycle, with no more free visits than either plan gives.
+    const invoiced = Number.isSafeInteger(invoice.created) ? invoice.created : fence.created;
+    const changedSince = !!paidPrice && paidPrice !== current.stripePriceId && typeof current.planChangedEventCreated === 'number'
+        && current.planChangedEventCreated >= invoiced;
+    const keptPlan = changedSince ? PLANS[current.planId as PlanId] : undefined;
+    const plan = keptPlan && paidPlan ? { discountPercent: Math.min(current.discountPercent ?? 0, keptPlan.discountPercent),
+        freeGpVisitsPerMonth: Math.min(paidPlan.freeGpVisitsPerMonth, keptPlan.freeGpVisitsPerMonth) } : paidPlan;
+    if (!plan || (!paidPrice && planId && planId !== current.planId)) throw new Error('Subscription invoice plan requires reconciliation');
+    const periodStart = new Date(cycle.start * 1000).toISOString();
+    const periodEnd = new Date(cycle.end * 1000).toISOString();
     const alreadyApplied = current.lastRenewalInvoiceId === invoice.id;
     const existingCycleStart = Date.parse(current.cycleStart);
     if (!Number.isFinite(existingCycleStart)) throw new Error('Subscription cycle requires reconciliation');
-    if (!alreadyApplied && (invoice.period_start * 1000 < existingCycleStart ||
-        (invoice.period_start * 1000 === existingCycleStart && current.benefitsPendingInvoice !== true))) return;
-    if (!alreadyApplied && typeof current.lastRenewalPeriodStart === 'number' && current.lastRenewalPeriodStart >= invoice.period_start) return;
-    if (!alreadyApplied && typeof current.lastLifecyclePeriodStart === 'number' && current.lastLifecyclePeriodStart > invoice.period_start) return;
+    if (!alreadyApplied && (cycle.start * 1000 < existingCycleStart ||
+        (cycle.start * 1000 === existingCycleStart && current.benefitsPendingInvoice !== true))) return;
+    if (!alreadyApplied && typeof current.lastRenewalPeriodStart === 'number' && current.lastRenewalPeriodStart >= cycle.start) return;
+    if (!alreadyApplied && typeof current.lastLifecyclePeriodStart === 'number' && current.lastLifecyclePeriodStart > cycle.start) return;
     if (!Number.isSafeInteger(fence.created) || fence.created <= 0) throw new Error('Invalid paid subscription timestamp');
     if (!alreadyApplied && typeof current.lastLifecycleEventCreated === 'number' && current.lastLifecycleEventCreated >= fence.created &&
         current.status !== SubscriptionStatus.ACTIVE && !(current.status === SubscriptionStatus.INCOMPLETE && current.benefitsPendingInvoice === true)) throw new Error('Paid invoice requires lifecycle reconciliation');
@@ -1402,9 +1533,9 @@ async function handleSubscriptionInvoicePaid(invoice: Stripe.Invoice, regionalDb
     if (!alreadyApplied) try { await regionalDb.send(new TransactWriteCommand({ TransactItems: [
         { ConditionCheck: eventClaimCondition(fence.eventId, fence.token) },
         { Update: {
-        TableName: TABLE_SUBSCRIPTIONS,
+        TableName: subscriptionsTable(),
         Key: { patientId },
-        UpdateExpression: 'SET #status = :active, discountPercent = :discount, freeGpVisitsRemaining = :freeGp, cycleStart = :start, cycleEnd = :end, updatedAt = :now, lastRenewalInvoiceId = :invoice, lastRenewalPeriodStart = :period, benefitsPendingInvoice = :notPending, lastPaidEventCreated = :paidCreated',
+        UpdateExpression: 'SET #status = :active, discountPercent = :discount, freeGpVisitsRemaining = :freeGp, cycleStart = :start, cycleEnd = :end, updatedAt = :now, lastRenewalInvoiceId = :invoice, lastRenewalPeriodStart = :period, benefitsPendingInvoice = :notPending, lastPaidEventCreated = :paidCreated, planId = :paidPlan' + (paidPrice && !keptPlan ? ', stripePriceId = :paidPrice' : ''),
         ConditionExpression: snapshot.conditions.join(' AND ') + ' AND stripeSubscriptionId = :subscription AND planId = :plan AND #status = :observedStatus AND cycleStart = :previousStart AND (attribute_not_exists(lastRenewalPeriodStart) OR lastRenewalPeriodStart < :period) AND (attribute_not_exists(lastRenewalInvoiceId) OR lastRenewalInvoiceId <> :invoice)',
         ExpressionAttributeNames: { ...snapshot.names, '#status': 'status' },
         ExpressionAttributeValues: {
@@ -1415,16 +1546,17 @@ async function handleSubscriptionInvoicePaid(invoice: Stripe.Invoice, regionalDb
             ':start': periodStart,
             ':end': periodEnd,
             ':now': new Date().toISOString(),
-            ':invoice': invoice.id, ':period': invoice.period_start, ':subscription': subscriptionId,
+            ':invoice': invoice.id, ':period': cycle.start, ':subscription': subscriptionId,
             ':plan': current.planId, ':observedStatus': current.status, ':previousStart': current.cycleStart, ':notPending': false,
-            ':paidCreated': fence.created,
+            ':paidCreated': fence.created, ':paidPlan': keptPlan ? current.planId : paidPlanId,
+            ...(paidPrice && !keptPlan ? { ':paidPrice': paidPrice } : {}),
         },
     } } ] })); } catch (error) {
-        const observed = (await regionalDb.send(new GetCommand({ TableName: TABLE_SUBSCRIPTIONS, Key: { patientId }, ConsistentRead: true }))).Item;
+        const observed = (await regionalDb.send(new GetCommand({ TableName: subscriptionsTable(), Key: { patientId }, ConsistentRead: true }))).Item;
         if (observed?.stripeSubscriptionId !== subscriptionId) throw error;
         if (observed.status === SubscriptionStatus.CANCELLED) return;
         if (observed.lastRenewalInvoiceId !== invoice.id) {
-            if (typeof observed.lastRenewalPeriodStart === 'number' && observed.lastRenewalPeriodStart >= invoice.period_start) return;
+            if (typeof observed.lastRenewalPeriodStart === 'number' && observed.lastRenewalPeriodStart >= cycle.start) return;
             throw error;
         }
     }
@@ -1440,24 +1572,32 @@ async function handleSubscriptionInvoicePaid(invoice: Stripe.Invoice, regionalDb
 
 /**
  * invoice.payment_failed — Monthly renewal failed.
- * Mark as past_due. Patient gets grace period.
+ * Mark as past_due. Patient gets grace period. A declined FIRST payment is not a lapsed subscription: it stays incomplete
+ * and the checkout shows the decline. An unpaid plan change has no cycle line; its status comes from subscription.updated.
  */
 async function handleSubscriptionInvoiceFailed(invoice: Stripe.Invoice, regionalDb: any, region: string, fence: SubscriptionFence) {
     const subscriptionId = invoice.subscription as string;
     const customerMetadata = (invoice as any).subscription_details?.metadata || {};
     const patientId = customerMetadata.patientId || invoice.metadata?.patientId;
 
-    if (!patientId) return;
+    if (!patientId || invoice.billing_reason === 'subscription_create') return;
+    const cycle = subscriptionCycleLine(invoice, subscriptionId);
 
-    const current = (await regionalDb.send(new GetCommand({ TableName: TABLE_SUBSCRIPTIONS, Key: { patientId }, ConsistentRead: true }))).Item;
-    if (!current) throw new Error('Failed invoice awaits subscription creation');
+    const current = (await regionalDb.send(new GetCommand({ TableName: subscriptionsTable(), Key: { patientId }, ConsistentRead: true }))).Item;
+    if (!current) {
+        if (await unrecordedForUnknownPrice(cycle?.priceId, subscriptionId, regionalDb, region)) return;
+        throw new Error('Failed invoice awaits subscription creation');
+    }
     if (current.stripeSubscriptionId !== subscriptionId) return;
-    if (current.status === SubscriptionStatus.CANCELLED) return;
-    if (!Number.isSafeInteger(invoice.period_start) || invoice.period_start <= 0) throw new Error('Invalid failed invoice period');
-    if (current.lastRenewalInvoiceId === invoice.id || (typeof current.lastRenewalPeriodStart === 'number' && current.lastRenewalPeriodStart >= invoice.period_start)) return;
+    if (current.status === SubscriptionStatus.CANCELLED || current.benefitsPendingInvoice === true) return;
+    if (!cycle) {
+        if (invoice.billing_reason === 'subscription_cycle') throw new Error('Failed renewal invoice has no usable cycle line');
+        return;
+    }
+    if (current.lastRenewalInvoiceId === invoice.id || (typeof current.lastRenewalPeriodStart === 'number' && current.lastRenewalPeriodStart >= cycle.start)) return;
     const existingCycleStart = Date.parse(current.cycleStart);
     if (!Number.isFinite(existingCycleStart)) throw new Error('Subscription cycle requires reconciliation');
-    if (invoice.period_start * 1000 < existingCycleStart) return;
+    if (cycle.start * 1000 < existingCycleStart) return;
     if (!await applySubscriptionLifecycle(current, { status: SubscriptionStatus.PAST_DUE }, regionalDb, fence)) return;
 
     await writeAuditLog(

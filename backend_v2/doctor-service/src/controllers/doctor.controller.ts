@@ -10,7 +10,7 @@ import { PublishCommand } from "@aws-sdk/client-sns";
 import { google } from 'googleapis';
 import { PutCommand, GetCommand, UpdateCommand, ScanCommand, QueryCommand, DeleteCommand, BatchWriteCommand } from "@aws-sdk/lib-dynamodb";
 import { getRegionalClient, getRegionalS3Client, getRegionalRekognitionClient, getRegionalSNSClient, getRegionalSESClient, getRegionalCognitoClient } from '../../../shared/aws-config';
-import { encryptToken, decryptToken, encryptPHI, decryptPHI } from '../../../shared/kms-crypto';
+import { encryptToken, decryptToken, encryptPHI, decryptPHI, isPhiCiphertext } from '../../../shared/kms-crypto';
 import { writeAuditLog } from '../../../shared/audit';
 import { PATIENT_ROWS_TABLES, allItems, rowPrimaryKey } from '../../../shared/patient-data-tables';
 import jwt from 'jsonwebtoken';
@@ -1608,6 +1608,12 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
 
         // 2. Alert Doctor via SES
         if (userCheck.Item?.email) {
+            // The stored name is KMS-encrypted (T8-80): decrypt it for the greeting; if that fails, greet without a name
+            // rather than mailing ciphertext or the account id.
+            const storedName = typeof userCheck.Item.name === 'string' ? userCheck.Item.name : '';
+            const greetingName = await decryptPHI({ name: storedName }, region)
+                .then(decrypted => decrypted.name, () => '')
+                .then(name => (name && !isPhiCiphertext(name) ? name : ''));
             await regionalSes.send(new SendEmailCommand({
                 Source: setting("SYSTEM_EMAIL"), // 🟢 Must be verified in AWS SES
                 Destination: { ToAddresses: [userCheck.Item.email] },
@@ -1615,7 +1621,7 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
                     Subject: { Data: "MediConnect - Account Closed Successfully" },
                     Body: {
                         Text: {
-                            Data: `Hello Dr. ${userCheck.Item.name || id}, \n\nYour professional account with MediConnect has been closed. Your medical identity has been anonymized and biometric data has been destroyed. \n\nIn accordance with medical record laws, your board credentials will be retained for the legal 7-year period to satisfy audit requirements. \n\nThank you for your service.`
+                            Data: `Hello ${greetingName ? `Dr. ${greetingName}` : 'Doctor'}, \n\nYour professional account with MediConnect has been closed. Your medical identity has been anonymized and biometric data has been destroyed. \n\nIn accordance with medical record laws, your board credentials will be retained for the legal 7-year period to satisfy audit requirements. \n\nThank you for your service.`
                         }
                     }
                 }

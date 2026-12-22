@@ -82,6 +82,7 @@ function apply(item, expression, names = {}, values = {}) {
     const [target, source] = assignment.split('=').map(s => s.trim());
     let m;
     if ((m = source.match(/^(\S+)\s*-\s*(:\w+)$/))) item[resolve(target, names)] = item[resolve(m[1], names)] - values[m[2]];
+    else if ((m = source.match(/^(\S+)\s*\+\s*(:\w+)$/))) item[resolve(target, names)] = item[resolve(m[1], names)] + values[m[2]];
     else if (/^:\w+$/.test(source)) item[resolve(target, names)] = structuredClone(values[source]);
     else throw new Error(`Test double cannot apply update: ${assignment}`);
   }
@@ -107,7 +108,7 @@ const appointment = (overrides = {}) => ({
 
 function harness({ region = 'US', appointments = [appointment()], refund = 'succeeded', stripeKey = true, failFinalize = 0,
   bills = [], beforeFinalize = null, providerRefunds = [], commitThenFail = 0, afterStatusQuery = null, failDecrypt = false,
-  subscription = null, doctorSpecialty = undefined, failDobDecrypt = false } = {}) {
+  subscription = null, doctorSpecialty = undefined, failDobDecrypt = false, failNameDecrypt = false, beforeClaim = null, visitConflicts = 0 } = {}) {
   const rows = new Map();
   const key = (table, item) => `${table}|${KEYS[table].map(k => item[k]).join('|')}`;
   const put = (table, item) => rows.set(key(table, item), structuredClone(item));
@@ -121,7 +122,8 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
   // The patient service stores the profile email KMS-encrypted (R5).
   put(PATIENTS, { patientId: 'test-patient', name: 'Test Patient', isIdentityVerified: true, email: 'phi:kms:patient@example.test' });
   put(DOCTORS, { doctorId: 'test-doctor', name: 'Test Doctor', verificationStatus: 'APPROVED', consultationFee: 50,
-    ...(doctorSpecialty ? { specialty: doctorSpecialty } : {}) });
+    // Doctor profiles store the specialty display name as `specialization` (B4).
+    ...(doctorSpecialty ? { specialization: doctorSpecialty } : {}) });
   const SUBS = process.env.TABLE_SUBSCRIPTIONS;
   if (subscription) put(SUBS, subscription);
   const sub = () => get(SUBS, { patientId: 'test-patient' });
@@ -131,10 +133,11 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
   stripe.expireKeys = () => stripe.refunds.clear();
   let finalizeFailures = failFinalize, committedFailures = commitThenFail;
   mock.method(aws, 'getSSMParameter', async name => /cleanup/.test(name) ? CLEANUP_SECRET : (stripeKey ? 'sk_test_key' : undefined));
-  mock.method(audit, 'writeAuditLog', async () => {});
+  const audits = [];
+  mock.method(audit, 'writeAuditLog', async (...args) => { audits.push(args); });
   const decryptRegions = [];
   const loggedErrors = mock.method(logging.logger, 'error', () => {});
-  mock.method(kms, 'decryptPHI', async (fields, keyRegion) => { decryptRegions.push(keyRegion); if (failDecrypt && 'email' in fields) throw new Error('KMS unavailable'); if (failDobDecrypt && 'dob' in fields) throw new Error('KMS unavailable'); return Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, k === 'dob' ? String(v).replace(/^phi:kms:/, '') : String(v).replace(/^phi:kms:/, 'plain-')])); }); // a date stays parseable
+  mock.method(kms, 'decryptPHI', async (fields, keyRegion) => { decryptRegions.push(keyRegion); if (failDecrypt && 'email' in fields) throw new Error('KMS unavailable'); if (failDobDecrypt && 'dob' in fields) throw new Error('KMS unavailable'); if (failNameDecrypt && ('patientName' in fields || 'display' in fields)) throw new Error('KMS unavailable'); return Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, k === 'dob' ? String(v).replace(/^phi:kms:/, '') : String(v).replace(/^phi:kms:/, 'plain-')])); }); // a date stays parseable
   mock.method(kms, 'encryptPHI', async fields => Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, `phi:kms:${v}`])));
   const notices = [], receipts = [];
   mock.method(notifications, 'sendNotification', async notice => { notices.push(notice); });
@@ -191,6 +194,8 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
     }
     if (kind === 'DeleteCommand') { rows.delete(key(input.TableName, input.Key)); return {}; }
     if (kind === 'UpdateCommand') {
+      // Runs once, between the caller's read and its cancellation claim, to model a competing writer.
+      if (beforeClaim && /^SET cancellationClaim/.test(input.UpdateExpression)) { const hook = beforeClaim; beforeClaim = null; hook({ apt: id => get(APPOINTMENTS, { appointmentId: id }) }); }
       const item = get(input.TableName, input.Key);
       if (!holds(item, input.ConditionExpression, input.ExpressionAttributeNames, input.ExpressionAttributeValues)) throw conditional();
       const next = item ?? { ...input.Key };
@@ -202,6 +207,10 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
       if (writesAppointment && finalizeFailures > 0) { finalizeFailures--; throw new Error('test database failure'); }
       // Runs once, between the claim and the final save, to model a competing writer.
       if (writesAppointment && beforeFinalize) { const hook = beforeFinalize; beforeFinalize = null; hook({ apt: id => get(APPOINTMENTS, { appointmentId: id }), sub }); }
+      // Another request writes the subscription row at the same moment: DynamoDB cancels with TransactionConflict on that item.
+      if (visitConflicts > 0 && input.TransactItems.some(entry => Object.values(entry)[0].TableName === SUBS)) {
+        visitConflicts--; throw cancelled(input.TransactItems.map(entry => Object.values(entry)[0].TableName === SUBS ? 'TransactionConflict' : 'None'));
+      }
       const staged = input.TransactItems.map(entry => {
         const [op, spec] = Object.entries(entry)[0];
         const k = op === 'Put' ? spec.Item : spec.Key;
@@ -228,7 +237,7 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
   const invoke = controllerHttpHarness();
   const user = (sub, extra = {}) => ({ sub, region, email: `${sub}@example.test`, ...extra });
   return {
-    stripe, notices, receipts, regions, decryptRegions, loggedErrors, sub, revenue,
+    stripe, notices, receipts, regions, decryptRegions, loggedErrors, sub, revenue, audits,
     bookedAppointments: () => table(APPOINTMENTS), billRows: () => table(BILLS), graphRows: () => table(process.env.TABLE_GRAPH), lockFor: timeSlot => table(LOCKS).filter(l => l.lockId.endsWith(`#${timeSlot}`)),
     put: (tableName, item) => put(tableName, item),
     apt: (id = 'test-apt') => get(APPOINTMENTS, { appointmentId: id }),
@@ -242,7 +251,10 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
     cleanup: () => invoke(controller.cleanupAppointments, { headers: { 'x-internal-secret': CLEANUP_SECRET }, user: user('SYSTEM') }),
     receipt: (appointmentId = 'test-apt') => invoke(controller.getReceipt, { params: { appointmentId }, user: user('test-patient') }),
     doctorUpdate: body => invoke(controller.updateAppointment, { body: { appointmentId: 'test-apt', ...body }, user: user('test-doctor', { isDoctor: true }) }),
-    patientCheckIn: () => invoke(controller.updateAppointment, { body: { appointmentId: 'test-apt', patientArrived: true }, user: user('test-patient') }),
+    markNoShow: (as = user('test-doctor', { isDoctor: true }), appointmentId = 'test-apt') => invoke(controller.updateAppointment,
+      { body: { appointmentId, status: 'CANCELLED_NO_SHOW' }, user: as }),
+    user,
+    patientCheckIn: (body = { patientArrived: true }) => invoke(controller.updateAppointment, { body: { appointmentId: 'test-apt', ...body }, user: user('test-patient') }),
     book: (extra = {}) => invoke(controller.createBooking, { body: { doctorId: 'test-doctor', timeSlot: slot(96 * HOUR), paymentToken: 'pm_test', ...extra }, user: user('test-patient') }),
   };
 }
@@ -479,11 +491,13 @@ test('booking compensation uses a deterministic key and reports a failed refund 
 });
 
 // T3-3: the free GP visit is spent in the same transaction that books the appointment, never before it.
-const premium = (remaining = 1) => ({ patientId: 'test-patient', planId: 'premium', status: 'active', stripeSubscriptionId: 'sub_test', freeGpVisitsRemaining: remaining });
+const CYCLE_START = '2026-12-01T00:00:00.000Z';
+const premium = (remaining = 1, overrides = {}) => ({ patientId: 'test-patient', planId: 'premium', status: 'active', stripeSubscriptionId: 'sub_test',
+  freeGpVisitsRemaining: remaining, cycleStart: CYCLE_START, ...overrides });
 
 test('a free GP visit is spent exactly once by a successful booking, without a card charge', async () => {
   try {
-    const h = harness({ appointments: [], subscription: premium(1), doctorSpecialty: 'general_practice' });
+    const h = harness({ appointments: [], subscription: premium(1), doctorSpecialty: 'General Practice' });
     const result = await h.book();
     assert.equal(result.status, 200);
     assert.equal(h.sub().freeGpVisitsRemaining, 0);
@@ -617,7 +631,7 @@ test('a booking for a profile without an email succeeds and logs the missed conf
 
 test('a free GP visit is kept when the booking transaction fails', async () => {
   try {
-    const h = harness({ appointments: [], subscription: premium(1), doctorSpecialty: 'general_practice', failFinalize: 1 });
+    const h = harness({ appointments: [], subscription: premium(1), doctorSpecialty: 'General Practice', failFinalize: 1 });
     const result = await h.book();
     assert.equal(result.status, 500);
     assert.equal(h.sub().freeGpVisitsRemaining, 1, 'visit not lost');
@@ -628,7 +642,7 @@ test('a free GP visit is kept when the booking transaction fails', async () => {
 
 test('a free GP visit spent by a concurrent booking is never granted twice', async () => {
   try {
-    const h = harness({ appointments: [], subscription: premium(1), doctorSpecialty: 'general_practice',
+    const h = harness({ appointments: [], subscription: premium(1), doctorSpecialty: 'General Practice',
       beforeFinalize: ({ sub }) => { sub().freeGpVisitsRemaining = 0; } });
     const result = await h.book();
     assert.equal(result.status, 409);
@@ -641,7 +655,7 @@ test('a free GP visit spent by a concurrent booking is never granted twice', asy
 
 test('a booking that loses the slot keeps the free GP visit', async () => {
   try {
-    const h = harness({ appointments: [], subscription: premium(1), doctorSpecialty: 'general_practice' });
+    const h = harness({ appointments: [], subscription: premium(1), doctorSpecialty: 'General Practice' });
     h.put(LOCKS, { lockId: `test-doctor#${slot(96 * HOUR)}`, status: 'BOOKED', appointmentId: 'test-other' });
     const result = await h.book();
     assert.equal(result.status, 409);
@@ -809,12 +823,12 @@ test('status changes and check-in wait for a live cancellation; an expired claim
   const claimedAt = offset => new Date(Date.now() + offset).toISOString();
   for (const [label, act] of [['doctor status', h => h.doctorUpdate({ status: 'IN_PROGRESS' })], ['check-in', h => h.patientCheckIn()]]) {
     try {
-      const h = harness({ appointments: [appointment({ cancellationClaim: 'test-live-claim', cancellationClaimedAt: claimedAt(-60_000) })] });
+      const h = harness({ appointments: [appointment({ timeSlot: slot(HOUR / 2), cancellationClaim: 'test-live-claim', cancellationClaimedAt: claimedAt(-60_000) })] });
       assert.equal((await act(h)).status, 409, label);
       assert.equal(h.apt().status, 'CONFIRMED'); assert.equal(h.apt().patientArrived, undefined);
     } finally { mock.restoreAll(); }
     try {
-      const h = harness({ appointments: [appointment({ cancellationClaim: 'test-crashed-claim', cancellationClaimedAt: claimedAt(-2 * HOUR) })] });
+      const h = harness({ appointments: [appointment({ timeSlot: slot(HOUR / 2), cancellationClaim: 'test-crashed-claim', cancellationClaimedAt: claimedAt(-2 * HOUR) })] });
       assert.equal((await act(h)).status, 200, `${label}: expired claim`);
     } finally { mock.restoreAll(); }
   }
@@ -904,7 +918,7 @@ test('a missing refund page bound breaks neither check-in nor a doctor status ch
   const previous = process.env.CANCELLATION_REFUND_MAX_PAGES;
   delete process.env.CANCELLATION_REFUND_MAX_PAGES;
   try {
-    let h = harness();
+    let h = harness({ appointments: [appointment({ timeSlot: slot(HOUR / 2) })] });
     assert.equal((await h.patientCheckIn()).status, 200, 'check-in');
     assert.equal((await h.doctorUpdate({ status: 'IN_PROGRESS' })).status, 200, 'status change');
     mock.restoreAll(); h = harness();
@@ -913,4 +927,327 @@ test('a missing refund page bound breaks neither check-in nor a doctor status ch
     assert.equal(cancelled.body.refundStatus, 'REQUIRES_MANUAL_REFUND');
     assert.equal(h.stripe.refundCalls.length, 0);
   } finally { restoreSetting('CANCELLATION_REFUND_MAX_PAGES', previous); mock.restoreAll(); }
+});
+
+// ── B2 (O4): the doctor's "mark no-show" ────────────────────────────────────────────────────────────────────────
+const MINUTE = 60_000;
+test('the appointment doctor records a no-show after the grace period: no provider refund, a review row, MARK_NO_SHOW', async () => {
+  for (const region of ['US', 'EU']) {
+    try {
+      const h = harness({ region, appointments: [appointment({ timeSlot: slot(-11 * MINUTE) })] });
+      const result = await h.markNoShow();
+      assert.equal(result.status, 200, JSON.stringify(result.body));
+      assert.equal(result.body.refundStatus, 'REQUIRES_MANUAL_REFUND');
+      assert.equal(h.apt().status, 'CANCELLED_NO_SHOW');
+      assert.equal(h.apt().cancellationClaim, undefined);
+      assert.deepEqual(h.stripe.refundCalls, [], 'no provider refund');
+      assert.deepEqual(h.refundRows().map(r => [r.status, r.description, r.amount]), [['FAILED_REQUIRES_MANUAL_REFUND', 'No-show cancellation', -50]]);
+      assert.equal(h.lock(), undefined, 'slot released');
+      assert.deepEqual([h.receipts.at(-1).type, h.receipts.at(-1).status], ['CANCELLATION', 'NO-SHOW']);
+      assert.ok(h.audits.some(([actor, , action]) => actor === 'test-doctor' && action === 'MARK_NO_SHOW'), 'audited');
+      assert.doesNotMatch(result.body.message, /refunded/i);
+    } finally { mock.restoreAll(); }
+  }
+});
+
+test('a no-show is refused for another doctor, a patient, too early, after check-in, or a non-confirmed appointment', async () => {
+  const { NO_SHOW_AFTER_START_MINUTES } = require('./dist/booking-service/src/cancellation-policy.js');
+  assert.equal(NO_SHOW_AFTER_START_MINUTES, 10, 'O4 grace period');
+  for (const [label, overrides, as, expected] of [
+    ['another doctor', {}, h => h.user('test-other-doctor', { isDoctor: true }), 403],
+    ['the patient', {}, h => h.user('test-patient'), 403],
+    ['before start + 10 min', { timeSlot: slot(-(NO_SHOW_AFTER_START_MINUTES - 1) * MINUTE) }, null, 409],
+    ['before the start', { timeSlot: slot(2 * HOUR) }, null, 409],
+    ['the patient checked in', { patientArrived: true }, null, 409],
+    ['in progress', { status: 'IN_PROGRESS' }, null, 409],
+    ['completed', { status: 'COMPLETED' }, null, 409],
+    ['already cancelled', { status: 'CANCELLED' }, null, 409],
+  ]) {
+    try {
+      const h = harness({ appointments: [appointment({ timeSlot: slot(-20 * MINUTE), ...overrides })] });
+      const before = structuredClone(h.apt());
+      const result = await h.markNoShow(as ? as(h) : undefined);
+      assert.equal(result.status, expected, `${label}: ${JSON.stringify(result.body)}`);
+      assert.deepEqual(h.apt(), before, `${label}: appointment unchanged`);
+      assert.equal(h.refundRows().length, 0, label);
+      assert.equal(h.stripe.refundCalls.length, 0, label);
+    } finally { mock.restoreAll(); }
+  }
+});
+
+test('a check-in that lands between the read and the no-show claim wins (409), and concurrent no-shows record once', async () => {
+  try {
+    const h = harness({ appointments: [appointment({ timeSlot: slot(-20 * MINUTE) })],
+      beforeClaim: ({ apt }) => { apt('test-apt').patientArrived = true; } });
+    assert.equal((await h.markNoShow()).status, 409);
+    assert.equal(h.apt().status, 'CONFIRMED'); assert.equal(h.apt().cancellationClaim, undefined);
+    assert.equal(h.refundRows().length, 0);
+  } finally { mock.restoreAll(); }
+  try {
+    const h = harness({ appointments: [appointment({ timeSlot: slot(-20 * MINUTE) })] });
+    const results = await Promise.all([h.markNoShow(), h.markNoShow()]);
+    assert.deepEqual(results.map(r => r.status).sort(), [200, 409]);
+    assert.equal(h.refundRows().length, 1);
+    assert.equal(h.audits.filter(([, , action]) => action === 'MARK_NO_SHOW').length, 1);
+  } finally { mock.restoreAll(); }
+});
+
+test('a doctor cancellation (CANCELLED) still refunds; a no-show of an unpaid visit writes no review row', async () => {
+  try {
+    const h = harness({ appointments: [appointment({ timeSlot: slot(-20 * MINUTE) })] });
+    const result = await h.doctorCancel('CANCELLED');
+    assert.equal(result.status, 200);
+    assert.equal(result.body.refundStatus, 'ISSUED');
+    assert.deepEqual(h.stripe.refundCalls.map(c => c.idempotencyKey), ['appointment-refund:test-apt']);
+  } finally { mock.restoreAll(); }
+  try {
+    const h = harness({ appointments: [appointment({ timeSlot: slot(-20 * MINUTE), paymentId: 'TEST_MODE' })] });
+    assert.equal((await h.markNoShow()).status, 200);
+    assert.equal(h.refundRows().length, 0);
+  } finally { mock.restoreAll(); }
+});
+
+// ── B3 (T3-5): a free GP visit goes back when the patient (24 h rule) or the doctor cancels before the start ────────
+const freeVisit = (overrides = {}) => appointment({ isFreeGpVisit: true, paymentStatus: 'subscription_free', paymentId: undefined, amountPaid: 0,
+  subscriptionId: 'sub_test', subscriptionCycleStart: CYCLE_START, ...overrides });
+
+test('a free GP visit is returned once to its cycle when the patient or the doctor cancels before the start', async () => {
+  for (const cancel of ['patientCancel', 'doctorCancel']) {
+    try {
+      const h = harness({ appointments: [freeVisit()], subscription: premium(0) });
+      const result = await h[cancel]();
+      assert.equal(result.status, 200, `${cancel}: ${JSON.stringify(result.body)}`);
+      assert.equal(h.apt().status, 'CANCELLED');
+      assert.equal(h.sub().freeGpVisitsRemaining, 1, `${cancel}: visit returned`);
+      assert.ok(h.apt().freeGpVisitReturnedAt, `${cancel}: marked returned`);
+      assert.equal(h.refundRows().length, 0, 'nothing was paid');
+      // Replay: the cancellation is finished, so nothing is returned twice.
+      assert.equal((await h[cancel]()).status, 409);
+      assert.equal(h.sub().freeGpVisitsRemaining, 1, `${cancel}: returned once`);
+    } finally { mock.restoreAll(); }
+  }
+});
+
+test('a booked free visit cancelled by the patient is spent and given back (booking -> cancel)', async () => {
+  try {
+    const h = harness({ appointments: [], subscription: premium(1), doctorSpecialty: 'General Practice' });
+    assert.equal((await h.book()).status, 200);
+    const [booked] = h.bookedAppointments();
+    assert.equal(h.sub().freeGpVisitsRemaining, 0);
+    assert.equal(booked.subscriptionCycleStart, CYCLE_START, 'the cycle is recorded at booking');
+    assert.equal((await h.patientCancel(booked.appointmentId)).status, 200);
+    assert.equal(h.sub().freeGpVisitsRemaining, 1);
+  } finally { mock.restoreAll(); }
+});
+
+test('a free visit is not returned to a renewed cycle, another subscription, an inactive one or a full allowance; the cancellation still succeeds', async () => {
+  for (const [label, sub] of [
+    ['renewed cycle', premium(1, { cycleStart: '2027-01-01T00:00:00.000Z' })],
+    ['another subscription', premium(0, { stripeSubscriptionId: 'sub_other' })],
+    ['past due', premium(0, { status: 'past_due' })],
+    ['downgraded to Plus', premium(0, { planId: 'plus' })],
+    ['allowance full', premium(1)],
+    ['no subscription row', null],
+  ]) {
+    try {
+      const h = harness({ appointments: [freeVisit()], subscription: sub });
+      const before = sub ? structuredClone(h.sub()) : undefined;
+      assert.equal((await h.patientCancel()).status, 200, label);
+      assert.equal(h.apt().status, 'CANCELLED', label);
+      assert.equal(h.apt().freeGpVisitReturnedAt, undefined, label);
+      assert.deepEqual(h.sub(), before, `${label}: subscription untouched`);
+    } finally { mock.restoreAll(); }
+  }
+});
+
+test('a subscription change during the cancellation never blocks it: saved without the returned visit', async () => {
+  try {
+    const h = harness({ appointments: [freeVisit()], subscription: premium(0),
+      beforeFinalize: ({ sub }) => { sub().cycleStart = '2027-01-01T00:00:00.000Z'; sub().freeGpVisitsRemaining = 1; } });
+    const result = await h.doctorCancel();
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal(h.apt().status, 'CANCELLED');
+    assert.equal(h.apt().freeGpVisitReturnedAt, undefined);
+    assert.equal(h.sub().freeGpVisitsRemaining, 1, 'the renewed allowance is not topped up');
+    assert.equal(h.lock(), undefined, 'slot released');
+  } finally { mock.restoreAll(); }
+});
+
+test('a free visit is not returned for a late patient cancellation, a doctor cancellation after the start or a no-show', async () => {
+  try {
+    const h = harness({ appointments: [freeVisit({ timeSlot: slot(2 * HOUR) })], subscription: premium(0) });
+    assert.equal((await h.patientCancel()).status, 400, '24-hour rule unchanged');
+    assert.equal(h.sub().freeGpVisitsRemaining, 0);
+  } finally { mock.restoreAll(); }
+  try {
+    const h = harness({ appointments: [freeVisit({ timeSlot: slot(-5 * MINUTE) })], subscription: premium(0) });
+    assert.equal((await h.doctorCancel()).status, 200);
+    assert.equal(h.sub().freeGpVisitsRemaining, 0, 'doctor cancelled after the start');
+  } finally { mock.restoreAll(); }
+  try {
+    const h = harness({ appointments: [freeVisit({ timeSlot: slot(-20 * MINUTE) })], subscription: premium(0) });
+    assert.equal((await h.markNoShow()).status, 200);
+    assert.equal(h.sub().freeGpVisitsRemaining, 0, 'patient no-show');
+  } finally { mock.restoreAll(); }
+});
+
+// ── B4: the free visit reads the real doctor field `specialization` ──────────────────────────────────────────────
+test('the free GP visit follows the doctor specialization display name, never a missing or other field', async () => {
+  const { normalizeSpecialty, isGpSpecialty } = require('./dist/shared/subscription.js');
+  assert.equal(normalizeSpecialty('General Practice'), 'general_practice');
+  assert.equal(normalizeSpecialty('  Family-Medicine '), 'family_medicine');
+  assert.equal(isGpSpecialty('Internal Medicine'), true);
+  assert.equal(isGpSpecialty('Cardiology'), false);
+  assert.equal(isGpSpecialty(undefined), false);
+  for (const [label, doctor, free] of [
+    ['General Practice', { specialization: 'General Practice' }, true],
+    ['Cardiology', { specialization: 'Cardiology' }, false],
+    ['legacy specialty field only', { specialty: 'general_practice' }, false],
+  ]) {
+    try {
+      const h = harness({ appointments: [], subscription: premium(1) });
+      h.put(DOCTORS, { doctorId: 'test-doctor', name: 'Test Doctor', verificationStatus: 'APPROVED', consultationFee: 50, ...doctor });
+      assert.equal((await h.book()).status, 200, label);
+      assert.equal(h.bookedAppointments()[0].isFreeGpVisit, free, label);
+      assert.equal(h.sub().freeGpVisitsRemaining, free ? 0 : 1, label);
+      assert.equal(h.stripe.captured.length, free ? 0 : 1, label);
+    } finally { mock.restoreAll(); }
+  }
+});
+
+// ── T8-80 (i): cancellation receipts name people, never ciphertext ───────────────────────────────────────────────
+test('cancellation receipts carry decrypted names, or the neutral label when a name cannot be decrypted', async () => {
+  for (const cancel of ['patientCancel', 'doctorCancel']) {
+    try {
+      const h = harness();
+      assert.equal((await h[cancel]()).status, 200);
+      assert.deepEqual([h.receipts.at(-1).patientName, h.receipts.at(-1).doctorName], ['plain-patient', 'plain-doctor'], cancel);
+      for (const participant of h.apt().resource.participant) assert.match(participant.actor.display, /^phi:/, `${cancel}: stored names stay encrypted`);
+    } finally { mock.restoreAll(); }
+    try {
+      const h = harness({ failNameDecrypt: true });
+      assert.equal((await h[cancel]()).status, 200);
+      assert.deepEqual([h.receipts.at(-1).patientName, h.receipts.at(-1).doctorName], ['Patient', 'Doctor'], cancel);
+      assert.doesNotMatch(JSON.stringify(h.receipts), /phi:/);
+    } finally { mock.restoreAll(); }
+  }
+  try {
+    const h = harness({ appointments: [appointment({ timeSlot: slot(-20 * MINUTE) })], failNameDecrypt: true });
+    assert.equal((await h.markNoShow()).status, 200);
+    assert.doesNotMatch(JSON.stringify(h.receipts), /phi:/);
+    assert.equal((await h.receipt()).status, 200);
+    assert.deepEqual([h.receipts.at(-1).patientName, h.receipts.at(-1).doctorName], ['Patient', 'Doctor'], 'stored receipt download');
+  } finally { mock.restoreAll(); }
+});
+
+// ── Review 2026-12-22 #1: only the patient checks in, only to true, only from shortly before the start ──────────────
+test('a doctor can neither clear nor set the arrival, so a checked-in patient is never turned into a no-show', async () => {
+  for (const body of [{ patientArrived: false }, { patientArrived: true }, { patientArrived: false, status: 'CANCELLED_NO_SHOW' }, { patientArrived: false, status: 'IN_PROGRESS' }]) {
+    try {
+      const h = harness({ appointments: [appointment({ timeSlot: slot(-20 * MINUTE), patientArrived: true })] });
+      const before = structuredClone(h.apt());
+      const refused = await h.doctorUpdate(body);
+      assert.equal(refused.status, 403, JSON.stringify(refused.body));
+      assert.equal(refused.body.code, 'CHECK_IN_PATIENT_ONLY'); assert.match(refused.body.message, /only the patient/i);
+      assert.deepEqual(h.apt(), before);
+      assert.equal((await h.markNoShow()).status, 409, 'the arrival still blocks the no-show');
+      assert.equal(h.refundRows().length, 0);
+    } finally { mock.restoreAll(); }
+  }
+});
+test('a patient cannot check in days ahead or after the visit window, so cleanup never grants a doctor-fault refund for it', async () => {
+  const { CHECK_IN_OPENS_BEFORE_START_MINUTES: opens, DOCTOR_FAULT_AFTER_START_MINUTES: closes } = require('./dist/booking-service/src/cancellation-policy.js');
+  assert.equal(opens, 60);
+  for (const [label, offset, code] of [['three days ahead', 72 * HOUR, 'CHECK_IN_TOO_EARLY'], ['just before it opens', (opens + 1) * MINUTE, 'CHECK_IN_TOO_EARLY'],
+    ['after the visit window', -(closes + 1) * MINUTE, 'CHECK_IN_CLOSED']]) {
+    try {
+      const h = harness({ appointments: [appointment({ timeSlot: slot(offset) })] });
+      const refused = await h.patientCheckIn();
+      assert.equal(refused.status, 409, label); assert.equal(refused.body.code, code, label);
+      assert.equal(h.apt().patientArrived, undefined, label);
+      if (offset < 0) { await h.cleanup(); assert.equal(h.apt().status, 'CANCELLED_NO_SHOW'); assert.equal(h.stripe.refundCalls.length, 0); }
+    } finally { mock.restoreAll(); }
+  }
+  for (const offset of [(opens - 1) * MINUTE, 0, -(closes - 1) * MINUTE]) {
+    try {
+      const h = harness({ appointments: [appointment({ timeSlot: slot(offset) })] });
+      assert.equal((await h.patientCheckIn()).status, 200, String(offset));
+      assert.equal(h.apt().patientArrived, true);
+      assert.ok(Math.abs(Date.parse(h.apt().patientArrivedAt) - Date.now()) < MINUTE, 'the arrival time is stored');
+      assert.ok(h.audits.some(([, , action]) => action === 'PATIENT_CHECK_IN'));
+    } finally { mock.restoreAll(); }
+  }
+});
+test('a patient cannot undo a check-in or check in to a finished appointment; rejoining and a visit the doctor started keep working', async () => {
+  try {
+    const h = harness({ appointments: [appointment({ timeSlot: slot(-5 * MINUTE), patientArrived: true })] });
+    assert.equal((await h.patientCheckIn({ patientArrived: false })).status, 400);
+    assert.equal(h.apt().patientArrived, true);
+  } finally { mock.restoreAll(); }
+  for (const status of ['CANCELLED', 'CANCELLED_NO_SHOW', 'COMPLETED', 'REFUNDED']) {
+    try {
+      const h = harness({ appointments: [appointment({ timeSlot: slot(-5 * MINUTE), status })] });
+      const refused = await h.patientCheckIn();
+      assert.equal(refused.status, 409, status); assert.equal(refused.body.code, 'CHECK_IN_NOT_ELIGIBLE');
+    } finally { mock.restoreAll(); }
+  }
+  // The website checks in again on every join: a dropped call may be rejoined after the check-in window has closed.
+  for (const overrides of [{ patientArrived: true }, { status: 'IN_PROGRESS' }, { status: 'IN_PROGRESS', patientArrived: true }]) {
+    try {
+      const h = harness({ appointments: [appointment({ timeSlot: slot(-45 * MINUTE), ...overrides })] });
+      assert.equal((await h.patientCheckIn()).status, 200, JSON.stringify(overrides));
+      assert.equal(h.apt().patientArrived, true);
+    } finally { mock.restoreAll(); }
+  }
+});
+
+// ── Review 2026-12-22 #5: a booking charges with the discount the paid subscription row holds ──────────────────────
+test('a booking uses the stored discount, capped at the plan value; a row without one gets no discount', async () => {
+  for (const [label, discountPercent, charged, applied] of [['switched plan not paid yet', 20, 40, 20], ['paid premium', 30, 35, 30], ['above the plan', 90, 35, 30],
+    ['negative', -50, 50, 0], ['missing', undefined, 50, 0], ['not a number', '30', 50, 0]]) {
+    try {
+      const h = harness({ appointments: [], subscription: premium(0, { discountPercent }) });
+      assert.equal((await h.book()).status, 200, label);
+      const [booked] = h.bookedAppointments();
+      assert.deepEqual([booked.amountPaid, booked.discountApplied], [charged, applied], label);
+    } finally { mock.restoreAll(); }
+  }
+});
+
+// ── Review 2026-12-22 #8: a write conflict on the subscription row never fails a cancellation ──────────────────────
+test('a transaction conflict on the returned free visit is retried once, then the cancellation is saved without it', async () => {
+  for (const cancel of ['patientCancel', 'doctorCancel']) for (const [visitConflicts, returned] of [[1, 1], [5, 0]]) {
+    try {
+      const h = harness({ appointments: [freeVisit()], subscription: premium(0), visitConflicts });
+      const result = await h[cancel]();
+      assert.equal(result.status, 200, `${cancel}: ${JSON.stringify(result.body)}`);
+      assert.equal(h.apt().status, 'CANCELLED'); assert.equal(h.apt().cancellationClaim, undefined);
+      assert.equal(h.sub().freeGpVisitsRemaining, returned, `${cancel}: ${visitConflicts} conflict(s)`);
+      assert.equal(h.apt().freeGpVisitReturnedAt !== undefined, returned === 1);
+    } finally { mock.restoreAll(); }
+  }
+});
+
+test('GP and General Practitioner count as general practice for the free visit', () => {
+  const { isGpSpecialty } = require('./dist/shared/subscription.js');
+  for (const name of ['GP', 'gp', 'G.P.', 'General Practitioner', 'general-practitioner', 'General Practice']) assert.equal(isGpSpecialty(name), true, name);
+  for (const name of ['Gynecology', 'GPS', 'General Surgery', '', null]) assert.equal(isGpSpecialty(name), false, String(name));
+});
+// Fresh review 2026-12-22 #3: the no-show limit is 10 minutes, so arriving at +29 and leaving is not the doctor's fault.
+test('a visit that did not happen is the doctor\'s fault only when the patient arrived before the no-show limit', async () => {
+  for (const [label, arrivedAfter, status, refunds] of [['nine minutes late', 9, 'CANCELLED_DOCTOR_FAULT', 1], ['at the limit', 10, 'CANCELLED_NO_SHOW', 0],
+    ['twenty-nine minutes late', 29, 'CANCELLED_NO_SHOW', 0], ['before arrival times were stored', undefined, 'CANCELLED_DOCTOR_FAULT', 1]]) {
+    try {
+      const start = Date.parse(slot(-31 * MINUTE)), timeSlot = new Date(start).toISOString();
+      const patientArrivedAt = arrivedAfter === undefined ? undefined : new Date(start + arrivedAfter * MINUTE).toISOString();
+      const h = harness({ appointments: [appointment({ timeSlot, patientArrived: true, patientArrivedAt })] });
+      assert.equal((await h.cleanup()).body.processed, 1, label);
+      assert.equal(h.apt().status, status, label); assert.equal(h.stripe.refundCalls.length, refunds, label);
+    } finally { mock.restoreAll(); }
+  }
+  try { // still inside the visit window: a doctor who waited may see the late patient
+    const start = Date.parse(slot(-20 * MINUTE));
+    const h = harness({ appointments: [appointment({ timeSlot: new Date(start).toISOString(), patientArrived: true, patientArrivedAt: new Date(start + 15 * MINUTE).toISOString() })] });
+    assert.equal((await h.cleanup()).body.processed, 0); assert.equal(h.apt().status, 'CONFIRMED');
+  } finally { mock.restoreAll(); }
 });

@@ -1,14 +1,16 @@
 import { Router } from 'express';
 import * as DoctorController from '../controllers/doctor.controller';
+import * as TierController from '../controllers/tier.controller';
 
 // 🟢 BOTH MIDDLEWARES IMPORTED HERE
 import { authMiddleware } from '../middleware/auth.middleware';
-import { requireDoctorVerification } from '../middleware/verification.middleware';
+import { requireDoctorRole, requireDoctorVerification } from '../middleware/verification.middleware';
 import multer from 'multer';
 import { uploadDicom } from '../modules/clinical/imaging.controller';
 
 // 🟢 FIX #10: Zod schema validation
 import { validate, CreateDoctorBody, UpdateDoctorBody } from '../../../shared/validation';
+import { UpdateDoctorRateSchema } from '../../../shared/subscription';
 import { z } from 'zod';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024 } });
@@ -46,6 +48,12 @@ router.post('/register-doctor', authMiddleware, validate({ body: CreateDoctorBod
 
 // Profile Loading for Dashboards
 router.get('/register-doctor', authMiddleware, DoctorController.getDoctor);
+
+// T3-11: the signed-in doctor's own tier, earnings and consultation rate. Registered before /doctors/:id routes.
+const ownDoctorAccount = [authMiddleware, requireDoctorRole, requireDoctorVerification];
+router.get('/doctors/me/tier', ...ownDoctorAccount, TierController.getDoctorTier);
+router.get('/doctors/me/earnings', ...ownDoctorAccount, TierController.getDoctorEarnings);
+router.put('/doctors/me/rate', ...ownDoctorAccount, validate({ body: UpdateDoctorRateSchema }), TierController.updateDoctorRate);
 
 // Get Specific Doctor (Patients viewing a doctor's profile)
 router.get('/doctors/:id', authMiddleware, DoctorController.getDoctor);

@@ -38,7 +38,7 @@ for (const name of ['CANCELLATION_CLAIM_TTL_SECONDS', 'CANCELLATION_REFUND_MAX_P
   }
 }
 
-for (const name of ['TABLE_PATIENTS', 'TABLE_TRANSACTIONS']) {
+for (const name of ['TABLE_PATIENTS', 'TABLE_TRANSACTIONS', 'TABLE_SUBSCRIPTIONS']) {
   for (const [label, value] of [['missing', undefined], ['blank', ' '], ['invalid resource name', 'test/table']]) {
     test(`startup is refused when ${name} is ${label}`, () => {
       withSetting(name, value, () => assert.throws(() => validateStartupSettings(), error =>
