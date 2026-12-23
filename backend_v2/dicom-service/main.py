@@ -2,6 +2,7 @@
 from utils.safe_logger import setup_safe_logging
 setup_safe_logging()
 
+import ipaddress
 import os
 import logging
 import time
@@ -68,16 +69,24 @@ def caller_address(request: Request) -> str:
     counts, the caller can write the earlier ones: the same rule as "trust proxy: 1" in the Node services.
     """
     forwarded = ",".join(request.headers.getlist("x-forwarded-for")).split(",")[-1].strip()
-    return forwarded or (request.client.host if request.client else "unknown")
+    address = forwarded or (request.client.host if request.client else "unknown")
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return address
+    if parsed.version == 4:
+        return address
+    # One IPv6 customer owns a whole block and could change the address with every request (same /56 as the Node services).
+    return str(parsed.ipv4_mapped or ipaddress.ip_network(f"{address.split('%')[0]}/56", strict=False))
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """
-    Sliding window rate limiter: 30 requests per 15 minutes per IP.
+    Sliding window rate limiter: 120 requests per 15 minutes per address. A clinic shares one address, so 30 was too few.
     Uses Redis for distributed rate limiting when available, falls back to in-memory.
     """
     WINDOW_SECONDS = 15 * 60
-    MAX_REQUESTS = 30
+    MAX_REQUESTS = 120
     REDIS_PREFIX = "rl:dicom:"
 
     def __init__(self, app):
@@ -118,7 +127,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if redis_result is True:
             return JSONResponse(
                 status_code=429,
-                content={"error": "Rate limit exceeded. Maximum 30 requests per 15 minutes."}
+                content={"error": "Rate limit exceeded. Maximum 120 requests per 15 minutes."}
             )
         elif redis_result is False:
             return await call_next(request)
@@ -130,7 +139,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if len(self._requests[client_ip]) >= self.MAX_REQUESTS:
             return JSONResponse(
                 status_code=429,
-                content={"error": "Rate limit exceeded. Maximum 30 requests per 15 minutes."}
+                content={"error": "Rate limit exceeded. Maximum 120 requests per 15 minutes."}
             )
 
         self._requests[client_ip].append(now)

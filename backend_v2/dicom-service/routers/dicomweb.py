@@ -25,6 +25,7 @@ from typing import Dict, Any, Optional, List
 from fastapi import APIRouter, Request, Depends, HTTPException, Query, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from middleware.account import require_open_account
 from middleware.auth import require_auth
 from services.metadata_store import (
     store_study_metadata,
@@ -335,7 +336,7 @@ async def retrieve_rendered(
 @router.post("/stow-rs/studies")
 async def store_instances(
     request: Request,
-    user: Dict[str, Any] = Depends(require_auth),
+    user: Dict[str, Any] = Depends(require_open_account),
 ):
     """
     STOW-RS: Store DICOM instances via multipart/related.
@@ -416,7 +417,7 @@ async def store_instances(
 async def store_instances_to_study(
     study_uid: str,
     request: Request,
-    user: Dict[str, Any] = Depends(require_auth),
+    user: Dict[str, Any] = Depends(require_open_account),
 ):
     """
     STOW-RS: Store DICOM instances to a specific pre-existing study.
@@ -500,7 +501,7 @@ async def search_studies_endpoint(
     QIDO-RS: Search for DICOM studies matching criteria.
 
     Query Parameters (DICOM PS3.18 Table 6.7.1-1):
-        PatientID: Filter by patient ID (defaults to authenticated user)
+        PatientID: The caller's own ID, or left out; another ID is refused
         StudyDate: DICOM date or date range (YYYYMMDD or YYYYMMDD-YYYYMMDD)
         ModalitiesInStudy: Modality code (CT, MR, US, XR, etc.)
         StudyDescription: Partial text match on study description
@@ -512,11 +513,12 @@ async def search_studies_endpoint(
     user_id = user["id"]
     region = user["region"]
 
-    # Patients can only search their own studies; PatientID param is ignored
-    # for non-admin/non-doctor users (enforced by using JWT identity)
+    # Everybody sees their own studies only, like every other route here. Until 2026-12-23 a doctor could name any patient,
+    # without an approved account or a care link. No client uses that; the care link lives in the Node services.
+    if PatientID and PatientID != user_id:
+        await write_audit_log(user_id, PatientID, "UNAUTHORIZED_DICOM_SEARCH", "Blocked search for another person's studies", region)
+        raise HTTPException(status_code=403, detail="Only your own studies can be searched")
     target_patient = user_id
-    if PatientID and (user.get("is_doctor") or user.get("is_admin")):
-        target_patient = PatientID
 
     filters: Dict[str, Any] = {}
     if StudyDate:

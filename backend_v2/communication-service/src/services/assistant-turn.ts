@@ -20,11 +20,12 @@ import { EventType } from '../../../shared/event-bus';
 import { MetricName } from '../../../shared/metrics';
 import { safeError, safeLog } from '../../../shared/logger';
 import { AiTurnUsage, runAiTurn } from '../utils/ai-provider';
-import { Intent, advisesMedicine, claimsAction, detectIntent, isAbuse, statesUnapprovedDose, untrusted } from '../utils/answer-guards';
+import { Intent, advisesMedicine, claimsAction, detectIntent, givesMedicalAdvice, isAbuse, statesUnapprovedDose, touchesHealth, untrusted } from '../utils/answer-guards';
 import { KnowledgeEntry, SYSTEM_PROMPT, assistantCopy, assistantKnowledge, findEntries, guessLanguage } from '../utils/assistant-content';
 import { EmergencyMatch, detectEmergency, detectEmergencyInContext, emergencyGuidance, emergencyLine, mentionsEmergency, withoutEmergencyLine } from '../utils/emergency';
 import { ModelRouter } from '../utils/model-router';
 import { scrubUserText } from '../utils/pii-scrubber';
+import { toPlainText } from '../utils/plain-text';
 import { executeQueryPlan, planQuery } from '../utils/query-planner';
 import { ValidationResult, rerankByRelevance, scoreConfidence, skippedValidation, validateResponse } from '../utils/rag-validators';
 import { AssistantStore, HistoryMessage } from './assistant-store';
@@ -67,7 +68,6 @@ export interface AssistantTrace {
 }
 export interface AssistantResult { status: number; body: Record<string, any>; trace: AssistantTrace }
 
-const FIXED_ANSWER_TOKENS = 50; // counted for an answer that needs no model (cached)
 /** Emergency guidance waits at most this long for its audit entry; a fixed safety limit, because this path reads no settings. */
 const EMERGENCY_AUDIT_WAIT_MS = 1000;
 /** LightRAG's own "no answer" texts are not knowledge. */
@@ -107,8 +107,9 @@ export function parseAnswer(raw: string, offered: AnswerSource[]): { text: strin
 export function judgeAnswer(answer: { text: string; sources: AnswerSource[] }, approved: string, validation: ValidationResult): { show: boolean; reason?: string } {
     if (!answer.text) return { show: false, reason: 'empty answer' };
     if (!answer.sources.length) return { show: false, reason: 'no source' };
-    if (statesUnapprovedDose(answer.text, approved)) return { show: false, reason: 'dose not in approved information' };
-    if (advisesMedicine(answer.text)) return { show: false, reason: 'medicine advice' };
+    if (givesMedicalAdvice(answer.text, approved)) {
+        return { show: false, reason: statesUnapprovedDose(answer.text, approved) ? 'dose not in approved information' : advisesMedicine(answer.text) ? 'medicine advice' : 'diagnosis' };
+    }
     if (claimsAction(answer.text)) return { show: false, reason: 'claims an action' };
     if (validation.overallVerdict === 'fail') return { show: false, reason: 'validation failed' };
     // Whether the question or the model's own label looks like health says little, so an unchecked answer is never shown.
@@ -236,11 +237,10 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
     const cacheKey = !history.length && intent !== 'medical' && !scrubbedMessage.includes('[REDACTED') ? answerCacheKey(region, scrubbedMessage) : undefined;
     const cached = cacheKey ? readCached(await deps.cache.get(cacheKey)) : undefined;
     if (cached) {
-        const claimed = await claim(FIXED_ANSWER_TOKENS);
-        if (typeof claimed !== 'number') return claimed;
+        // No model was called, so it costs no daily message; the limit per minute on the route keeps anyone from looping on it.
         await store.saveTurn({ sessionId, patientId, startedAt, question: scrubbedMessage, answer: cached.message, intent, cached: true });
         return { status: 200, trace: { outcome: 'cached' },
-            body: { sessionId, message: cached.message, intent, cached: true, sources: cached.sources, remaining: limits.messages - claimed } };
+            body: { sessionId, message: cached.message, intent, cached: true, sources: cached.sources, remaining: limits.messages - messagesUsed } };
     }
 
     // ── Claim today's message before any model call. What the turn will use is not known yet, so an even share of the
@@ -285,8 +285,9 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
     let validation = skippedValidation('No model answer to validate');
     let shown = false;
     if (rawAnswer) {
-        const answer = parseAnswer(rawAnswer, offered);
-        const health = answer.health || intent === 'medical';
+        const parsed = parseAnswer(rawAnswer, offered), answer = { ...parsed, text: toPlainText(parsed.text, reviewed) };
+        // The model's own label is one sign of three: the question and the answer are looked at as well.
+        const health = answer.health || intent === 'medical' || touchesHealth(message) || touchesHealth(answer.text);
         trace.health = health;
         if (answer.signal === 'emergency' || answer.signal === 'self_harm') {
             // The word lists did not see it, the model did: the same fixed guidance answers.

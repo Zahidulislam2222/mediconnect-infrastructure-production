@@ -7,6 +7,7 @@
 
 import { Router } from 'express';
 import { authMiddleware } from '../middleware/auth.middleware';
+import { chatLimiter } from '../middleware/chat-limiter';
 import { requireAssistantAccess } from '../middleware/verification.middleware';
 import { sendMessage, getHistory, getUsage } from '../controllers/chatbot.controller';
 
@@ -17,7 +18,7 @@ router.use(authMiddleware);
 
 // Main chatbot endpoint
 // Someone who has not uploaded a photo ID still gets the emergency guidance: emergencyFirst (index.ts) answers before this.
-router.post('/message', requireAssistantAccess, sendMessage);
+router.post('/message', chatLimiter, requireAssistantAccess, sendMessage);
 
 router.get('/history/:sessionId', requireAssistantAccess, getHistory);
 router.get('/usage', requireAssistantAccess, getUsage);

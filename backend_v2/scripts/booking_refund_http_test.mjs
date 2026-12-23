@@ -112,7 +112,7 @@ const appointment = (overrides = {}) => ({
 
 function harness({ region = 'US', appointments = [appointment()], refund = 'succeeded', stripeKey = true, failFinalize = 0,
   bills = [], beforeFinalize = null, providerRefunds = [], commitThenFail = 0, afterStatusQuery = null, failDecrypt = false,
-  subscription = null, doctorSpecialty = undefined, failDobDecrypt = false, failNameDecrypt = false, beforeClaim = null, visitConflicts = 0, ledgerConflicts = 0, payment = {}, failLedgerPut = false } = {}) {
+  subscription = null, doctorSpecialty = undefined, failDobDecrypt = false, failNameDecrypt = false, beforeClaim = null, visitConflicts = 0, ledgerConflicts = 0, payment = {}, failLedgerPut = false, unreadable = false } = {}) {
   const rows = new Map();
   const key = (table, item) => `${table}|${KEYS[table].map(k => item[k]).join('|')}`;
   const put = (table, item) => rows.set(key(table, item), structuredClone(item));
@@ -182,6 +182,7 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
   mock.method(aws, 'getRegionalClient', selected => { regions.add(selected); return { send: async command => {
     await new Promise(done => setImmediate(done)); // let concurrent requests interleave like a network hop
     const input = command.input, kind = command.constructor.name;
+    if (kind === 'GetCommand' && unreadable && input.TableName === APPOINTMENTS && input.ConsistentRead) throw new Error('test: read failed');
     if (kind === 'GetCommand') { const item = get(input.TableName, input.Key); return { Item: item && structuredClone(item) }; }
     if (kind === 'QueryCommand') {
       if (input.IndexName === 'StatusIndex') {
@@ -1360,6 +1361,26 @@ test('booking payment: money taken without a booking keeps its record, marked fo
     assert.equal((await h.book()).status, 500);
     assert.deepEqual(h.billRows().map(bill => [bill.status, bill.reviewReason]), [['PAID', 'BOOKING_NOT_SAVED']]);
   } finally { mock.restoreAll(); }
+});
+test('booking payment: a refund the provider did not answer stays open for the payment webhook', async () => {
+  try {
+    const h = harness({ appointments: [], failFinalize: 1, refund: 'throw' });
+    const { status, body } = await h.book();
+    assert.equal(status, 500); assert.match(body.error, /returned automatically/); assert.doesNotMatch(body.error, /has been refunded/);
+    assert.deepEqual(h.billRows().map(bill => [bill.status, bill.reviewReason, Boolean(bill.outcomeUnknownAt)]), [['PROCESSING', undefined, true]]);
+  } finally { mock.restoreAll(); }
+});
+test('booking payment: when nobody can read whether the visit was saved, nothing is refunded and the slot stays taken', async () => {
+  for (const options of [{ failFinalize: 1 }, { commitThenFail: 1 }]) {
+    try {
+      const h = harness({ appointments: [], unreadable: true, ...options });
+      const { status, body } = await h.book(), saved = Boolean(options.commitThenFail);
+      assert.deepEqual([status, body.code, h.stripe.refundCalls.length], [503, 'BOOKING_OUTCOME_UNKNOWN', 0]);
+      assert.equal(h.bookedAppointments().length, saved ? 1 : 0);
+      assert.deepEqual(h.billRows().map(bill => [bill.status, Boolean(bill.outcomeUnknownAt)]), [saved ? ['PAID', false] : ['PROCESSING', true]]);
+      assert.notEqual((await h.book()).status, 200, 'the slot is not sold twice');
+    } finally { mock.restoreAll(); }
+  }
 });
 test('booking payment: a write conflict during the save is tried again instead of giving the visit up', async () => {
   for (const [ledgerConflicts, status, bill] of [[1, 200, ['PAID', undefined]], [2, 200, ['PAID', undefined]], [3, 500, ['PAID', 'BOOKING_NOT_SAVED']]]) {

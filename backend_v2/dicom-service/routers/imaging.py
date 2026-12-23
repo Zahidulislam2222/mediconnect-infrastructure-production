@@ -12,7 +12,7 @@ from services.fhir_mapper import dicom_to_fhir_imaging_study
 from services.structured_report import is_structured_report, extract_sr_content, sr_to_fhir_diagnostic_report
 from utils.s3_client import upload_to_s3
 from utils.audit import write_audit_log
-from middleware.auth import require_auth
+from middleware.account import require_open_account
 from services.metadata_store import store_study_metadata
 
 logger = logging.getLogger("dicom-imaging")
@@ -32,7 +32,7 @@ router = APIRouter()
 @router.post("/upload")
 async def process_dicom(
     file: UploadFile = File(...),
-    user: Dict[str, Any] = Depends(require_auth),
+    user: Dict[str, Any] = Depends(require_open_account),
 ):
     # Extract verified identity from JWT (replaces raw header trust)
     x_user_id = user["id"]

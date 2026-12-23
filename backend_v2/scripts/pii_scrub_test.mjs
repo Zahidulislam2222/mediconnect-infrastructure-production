@@ -133,3 +133,11 @@ test('round 4 (m3): more personal details are found', () => {
   for (const [text, secret] of [['write to john.smith at example dot com', 'john.smith'], ['see facebook.com/john.smith', 'john.smith'], ['passport C01X00T47', 'C01X00T47'], ['born 12 03 1985', '12 03 1985'], ['my son Tom has a cough', 'Tom'], ['Smith, John, 3 days of fever', 'Smith'], ['id 3f2b8c1e-9d4a-4f6b-8a21-0c5d7e9f1a2b', '9d4a'], ['MARIA GARCIA needs a refill', 'MARIA']]) assert.ok(!scrubUserText(text).includes(secret), scrubUserText(text));
   for (const text of ['my son Monday had fever', 'BLOOD PRESSURE is high', 'take the 12 03 bus', 'my mother Tuesday', 'HELP ME PLEASE', 'fever, cough, 3 days']) assert.equal(scrubUserText(text), text);
 });
+
+test('round 5 (3): readings and medicine names survive; phone numbers and names still go', () => {
+  for (const text of ['fever of 101 102 103 over three days', 'my temps were 101 102 103', 'my peak flow was 350 400 420', 'Metoprolol Succinate 50 mg', 'Symbicort Turbohaler', 'I take Metoprolol Tartrate and Amlodipine Besylate', 'My doctor gave me Ventolin Evohaler', 'Lantus Solostar 20 units', 'Fieber 385 390 395 seit gestern', 'ma température 385 390 395', 'saturación 940 950 960', 'peak flows of 350, 400 and 420', 'oxygen 980 970 960 last night', 'Insulin Glargine at night', 'Fluticasone Propionate spray', 'Amoxicillin Clavulanate Potassium'])
+    assert.equal(scrubUserText(text), text);
+  for (const [text, secret] of [['I have a fever, call me at 612 345 678', '612 345 678'], ['temps 101 102 103, phone 612 345 678', '612 345 678'], ['ring 555 010 1234', '010'], ['612 345 678', '612'], ['my temps were high so text 612 345 678', '345'], ['Maria Garcia takes Metoprolol Succinate', 'Garcia'], ['Jane Roe had a fever', 'Roe'], ['my son Tom Miller uses Symbicort Turbohaler', 'Miller'], ['Tom Miller Ventolin Evohaler', 'Miller'], ['Amoxicillin Maria Garcia', 'Garcia'], ['Harry Potter Junior', 'Potter']])
+    assert.ok(!scrubUserText(text).includes(secret), scrubUserText(text));
+  assert.match(scrubUserText('temps 101 102 103, phone 612 345 678'), /101 102 103/); assert.match(scrubUserText('Maria Garcia takes Metoprolol Succinate'), /Metoprolol Succinate/);
+});

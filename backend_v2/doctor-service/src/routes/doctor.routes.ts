@@ -15,10 +15,12 @@ import { uploadDicom } from '../modules/clinical/imaging.controller';
 import { validate, CreateDoctorBody, UpdateDoctorBody } from '../../../shared/validation';
 import { UpdateDoctorRateSchema } from '../../../shared/subscription';
 import { z } from 'zod';
+import { createPaidCheckLimiter } from '../../../shared/record-limiter';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024 } });
 
 const router = Router();
+const paidCheckLimiter = createPaidCheckLimiter('doctor:paid-check');
 
 // ─── Zod schemas for verification & closure routes ──────────────────────
 const DoctorIdParams = z.object({
@@ -81,8 +83,8 @@ router.get('/doctors/:id', authMiddleware, DoctorController.getDoctor);
 // 2. VERIFICATION ROUTES (AI-Driven)
 // Obviously, they need access to these to become verified!
 // =============================================================================
-router.post('/doctors/:id/verify-diploma', authMiddleware, validate({ params: DoctorIdParams, body: VerifyDiplomaBody }), DoctorController.verifyDiploma);
-router.post('/doctors/:id/verify-identity', authMiddleware, validate({ params: DoctorIdParams, body: VerifyIdentityBody }), DoctorController.verifyDoctorIdentity);
+router.post('/doctors/:id/verify-diploma', authMiddleware, paidCheckLimiter, validate({ params: DoctorIdParams, body: VerifyDiplomaBody }), DoctorController.verifyDiploma);
+router.post('/doctors/:id/verify-identity', authMiddleware, paidCheckLimiter, validate({ params: DoctorIdParams, body: VerifyIdentityBody }), DoctorController.verifyDoctorIdentity);
 
 
 // =============================================================================

@@ -74,7 +74,8 @@ test('only the patient themself or an approved treating doctor reaches the AI ha
 // treating doctor; the handlers identify doctors by isDoctor and /predict keeps the hub's modelType and vitals.
 const { AICircuitBreaker } = require(`${DIST}/communication-service/src/utils/ai-circuit-breaker.js`);
 test('the real imaging and prediction handlers answer the patient and the treating doctor, never a stranger', async () => {
-  mock.method(aws, 'getRegionalClient', () => rows());
+  const clinical = rows(); // the daily allowance has its own test (ai_tools_http_test)
+  mock.method(aws, 'getRegionalClient', () => ({ send: command => [process.env.TABLE_CHATBOT_USAGE, process.env.TABLE_SUBSCRIPTIONS].includes(command.input.TableName) ? Promise.resolve({ Attributes: { messagesUsed: 1 } }) : clinical.send(command) }));
   const audits = [];
   mock.method(audit, 'writeAuditLog', async (...args) => { audits.push(args[2]); });
   const prompts = [];

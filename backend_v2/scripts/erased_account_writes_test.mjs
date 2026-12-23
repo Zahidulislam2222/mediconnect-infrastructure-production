@@ -22,7 +22,7 @@ const APPROVED = { erasure: { requestId: 'r1', state: 'REVIEW_REQUIRED' }, erasu
 const ERASED = { ...APPROVED, status: 'ERASED_WITH_RETENTION', erasure: { requestId: 'r1', state: 'COMPLETED' } };
 
 /** `meanwhile`: what another request does to the row while the photos are compared. */
-async function run(handler, row, body, meanwhile) {
+async function run(handler, row, body, meanwhile, comparison = async () => ({ FaceMatches: [{}] })) {
   const files = new Map(), changed = []; let version = 0;
   mock.method(audit, 'writeAuditLog', async () => {});
   for (const name of ['encryptPHI', 'decryptPHI']) mock.method(crypto, name, async fields => ({ ...fields }));
@@ -36,13 +36,13 @@ async function run(handler, row, body, meanwhile) {
     if (name === 'PutObjectCommand') { const VersionId = `v${++version}`; files.set(`${input.Key}@${VersionId}`, input.Tagging ?? ''); return { VersionId }; }
     assert.equal(name, 'DeleteObjectCommand'); assert.ok(files.delete(`${input.Key}@${input.VersionId}`), 'exactly the version written here'); return {};
   } }));
-  mock.method(aws, 'getRegionalRekognitionClient', () => ({ send: async () => { Object.assign(row, meanwhile); return { FaceMatches: [{}] }; } }));
+  mock.method(aws, 'getRegionalRekognitionClient', () => ({ send: async () => { Object.assign(row, meanwhile); return comparison(); } }));
   const answer = { status: 200 }, res = { set() { return this; }, status(code) { answer.status = code; return this; }, json(value) { answer.body = value; return this; } };
   try {
     await new Promise((resolve, reject) => {
       const done = { ...res, json(value) { res.json(value); resolve(); return this; }, status(code) { answer.status = code; return this; } };
       controller[handler]({ user: { id: ME, region: 'US' }, params: { id: ME }, body, headers: { 'x-user-region': 'US' } }, done, reject);
-    });
+    }).catch(error => { answer.status = 500; answer.body = { error: error.message }; });
     return { ...answer, files: [...files.keys()], changed };
   } finally { mock.restoreAll(); }
 }
@@ -65,6 +65,50 @@ test('identity check: an erasure approved while the photos are compared wins, an
     const { status, body, files, changed } = await run('verifyIdentity', person(), PHOTOS, meanwhile);
     assert.deepEqual([status, body.code, files, changed], [403, 'ACCOUNT_CLOSING', [], []], JSON.stringify(meanwhile));
   }
+});
+test('identity check: faces that differ, or a check that fails, leave no photo of an account closed meanwhile', async () => {
+  const differs = async () => ({ FaceMatches: [] }), fails = async () => { throw new Error('test: no answer'); };
+  for (const [comparison, open] of [[differs, 200], [fails, 500]]) {
+    for (const meanwhile of [APPROVED, ERASED, { status: 'SUSPENDED' }]) {
+      const { status, files, changed } = await run('verifyIdentity', person(), PHOTOS, meanwhile, comparison);
+      assert.deepEqual([status, files, changed], [open === 200 ? 403 : 500, [], []]);
+    }
+    const { status, files } = await run('verifyIdentity', person(), PHOTOS, {}, comparison); assert.deepEqual([status, files.length], [open, 1]);
+  }
+});
+test('identity check: a suspension during the check wins too', async () => {
+  const { status, body, files, changed } = await run('verifyIdentity', person(), PHOTOS, { status: 'SUSPENDED' });
+  assert.deepEqual([status, body.error, files, changed], [403, 'ACCOUNT_SUSPENDED', [], []]);
+});
+test('linking an insurance account and a new consent: not for an account being closed', async () => {
+  const { requireOpenAccount, requireIdentityVerification } = require('./dist/patient-service/src/middleware/verification.middleware.js');
+  const consent = require('./dist/patient-service/src/modules/gdpr/consent.controller.js');
+  mock.method(audit, 'writeAuditLog', async () => {}); mock.method(require('./dist/shared/event-bus.js'), 'publishEvent', async () => {});
+  let row, stored;
+  mock.method(aws, 'getRegionalClient', () => ({ send: async ({ input }) => {
+    if (input.KeyConditionExpression) return { Items: [{ consentType: 'x', status: 'granted', policyVersion: '1' }] };
+    if (input.Item) { stored.push(input.Item); return {}; }
+    if (!input.TransactItems) return { Item: row };
+    const [{ ConditionCheck: check }, { Put }] = input.TransactItems;
+    if (!holds(row, check.ConditionExpression, check.ExpressionAttributeNames, check.ExpressionAttributeValues)) throw Object.assign(new Error('refused'), { name: 'TransactionCanceledException', CancellationReasons: [{ Code: 'ConditionalCheckFailed' }] });
+    stored.push(Put.Item); return {};
+  } }));
+  const call = async (handler, method = 'GET') => {
+    stored = []; const answer = { status: 200 }, res = { status(code) { answer.status = code; return this; }, json(body) { answer.body = body; return this; } };
+    await handler({ method, user: { id: ME, region: 'US' }, body: { policyVersion: '1', consentType: 'x' }, headers: { 'x-user-region': 'US' } }, res, () => { answer.passed = true; });
+    return [answer.status, answer.passed ?? answer.body.code ?? answer.body.error ?? 'done', stored.length];
+  };
+  try {
+    for (const [state, link, grant, withdraw] of [[person(), true, 1, 1], [person({ status: 'SUSPENDED' }), 'ACCOUNT_SUSPENDED', 1, 1], [person(APPROVED), 'ACCOUNT_CLOSING', 0, 1], [person(ERASED), 'ACCOUNT_CLOSING', 0, 0]]) {
+      row = state;
+      assert.deepEqual(await call(requireOpenAccount), link === true ? [200, true, 0] : [403, link, 0]);
+      assert.deepEqual(await call(consent.updateConsent, 'PUT'), grant ? [201, 'done', 1] : [403, 'ACCOUNT_CLOSING', 0]);
+      assert.deepEqual(await call(consent.withdrawConsent, 'DELETE'), withdraw ? [200, 'done', 1] : [403, 'ACCOUNT_CLOSING', 0]);
+    }
+    assert.equal((await call(requireIdentityVerification, 'PUT'))[1], 'ACCOUNT_CLOSING', 'an erased person is not asked for a photo ID');
+    const routes = readFileSync(new URL('../patient-service/src/routes/patient.routes.ts', import.meta.url), 'utf8');
+    for (const path of ['authorize', 'callback']) assert.match(routes, new RegExp(`'/bluebutton/${path}', requireOpenAccount,`));
+  } finally { mock.restoreAll(); }
 });
 test('profile change: an erasure that wins the race leaves nothing written', async () => {
   for (const meanwhile of [APPROVED, ERASED, { erasureOwner: 'worker' }]) {

@@ -25,8 +25,9 @@ def test_upload_requires_auth(client):
     assert response.status_code == 401
 
 
+@patch("middleware.account.get_patient_account", new_callable=AsyncMock, return_value={"status": "ACTIVE"})
 @patch("routers.imaging.write_audit_log", new_callable=AsyncMock)
-def test_upload_invalid_dicom(mock_audit, client, mock_require_auth):
+def test_upload_invalid_dicom(mock_audit, mock_account, client, mock_require_auth):
     """POST /api/v1/upload with non-DICOM file returns 500 (parse error).
 
     The service must reject files that cannot be parsed as valid DICOM.

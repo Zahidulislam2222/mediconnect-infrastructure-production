@@ -14,9 +14,8 @@ import { jsPDF } from "jspdf";
 import { v4 as uuidv4 } from "uuid";
 import { loadAnalyticsRow } from '../../../shared/analytics-sink';
 import { createHash, randomUUID } from "crypto";
-import { getAssistantSettings, requiredEnv } from '../../../shared/settings';
-import { createAssistantStore } from '../services/assistant-store';
-import { AiTurnUsage, runAiTurn } from '../utils/ai-provider';
+import { requiredEnv } from '../../../shared/settings';
+import { DailyAllowanceUsed, textTokens, withDailyAllowance } from '../services/daily-allowance';
 import { AssistantLanguage, SYMPTOM_SYSTEM_PROMPT, assistantCopy } from '../utils/assistant-content';
 import { AIUnavailableError, parseSymptomResult } from '../utils/clinical-assessment';
 import { EmergencyMatch, detectEmergency } from '../utils/emergency';
@@ -39,19 +38,6 @@ function showEmergency(req: Request, res: Response, emergency: EmergencyMatch) {
     return res.json(symptomEmergencyBody(req, emergency));
 }
 
-/**
- * Takes one of the person's daily assistant messages (M1), so nobody can use up the model calls the whole service shares.
- * `settle` gives it back when no model call was made. Undefined: today's allowance is used up. Throws when the store fails:
- * without a claim there is no paid call.
- */
-async function claimDailyCheck(patientId: string, region: string): Promise<((called: boolean, characters: number) => Promise<void>) | undefined> {
-    const settings = getAssistantSettings(), store = createAssistantStore(region, settings);
-    const limits = settings.limits[await store.plan(patientId)] ?? settings.limits.public;
-    const date = new Date().toISOString().split('T')[0], reserved = Math.ceil(limits.tokens / limits.messages);
-    if (typeof await store.claim(patientId, date, limits, reserved) !== 'number') return undefined;
-    return (called, characters) => store.settle(patientId, date, reserved, called ? { messages: 1, tokens: Math.ceil(characters / 4) } : { messages: 0, tokens: 0 });
-}
-
 export const checkSymptoms = async (req: Request, res: Response) => {
     const user = (req as any).user;
     const { text } = req.body;
@@ -64,24 +50,10 @@ export const checkSymptoms = async (req: Request, res: Response) => {
         const emergency = detectEmergency(text);
         if (emergency) return showEmergency(req, res, emergency);
 
-        let settle;
-        try {
-            settle = await claimDailyCheck(user.sub, userRegion);
-        } catch (e: any) {
-            safeError("[SYMPTOM] Daily allowance could not be read", { error: e?.message });
-            return unavailable();
-        }
-        if (!settle) return res.status(429).json({ error: 'RATE_LIMIT_EXCEEDED', message: withEmergencyLine(req, copy.limit) });
-
         const prompt = untrusted('description', scrubUserText(text));
-        const usage: AiTurnUsage = { reserved: false };
-        let aiResponse;
-        try {
-            // Anthropic -> OpenRouter, daily call cap; ai-provider.ts
-            aiResponse = await runAiTurn(usage, () => aiService.generateResponse(prompt, [], userRegion, SYMPTOM_SYSTEM_PROMPT));
-        } finally {
-            await settle(usage.reserved, prompt.length + SYMPTOM_SYSTEM_PROMPT.length);
-        }
+        // Anthropic -> OpenRouter, daily call cap; ai-provider.ts
+        const aiResponse = await withDailyAllowance(user, userRegion, textTokens(prompt, SYMPTOM_SYSTEM_PROMPT),
+            () => aiService.generateResponse(prompt, [], userRegion, SYMPTOM_SYSTEM_PROMPT));
         const result = parseSymptomResult(aiResponse.text);
         if (result === 'not_enough') {
             const message = withEmergencyLine(req, copy.not_enough);
@@ -106,6 +78,7 @@ export const checkSymptoms = async (req: Request, res: Response) => {
 
     } catch (error: any) {
         if (error instanceof AIUnavailableError) return unavailable();
+        if (error instanceof DailyAllowanceUsed) return res.status(429).json({ error: 'RATE_LIMIT_EXCEEDED', message: withEmergencyLine(req, copy.limit) });
         safeError("[SYMPTOM] Symptom check failed", { error: error.message });
         res.status(500).json({ error: "Internal Server Error", message: withEmergencyLine(req, copy.unavailable) });
     }

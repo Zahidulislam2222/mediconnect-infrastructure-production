@@ -87,6 +87,22 @@ locals {
             "${module.s3_us.bucket_arns["mediconnect-datalake-950110266426"]}/failed-inserts/*",
           ]
         },
+        {
+          # NOT APPLIED YET (2026-12-23, waits for the owner): a new consent and a Blue Button link are stored together with
+          # a check that the account is still open. Needed before the patient release that contains it.
+          actions   = ["dynamodb:ConditionCheckItem"]
+          resources = ["mediconnect-patients"]
+        },
+      ]
+    }
+    # NOT APPLIED YET (2026-12-23, waits for the owner): the imaging service reads the account state before an upload.
+    "mediconnect-dicom-role" = {
+      policy = "dicom-account-state-read"
+      grants = [
+        {
+          actions   = ["dynamodb:GetItem"]
+          resources = ["mediconnect-patients"]
+        },
       ]
     }
   }

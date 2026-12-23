@@ -2,11 +2,13 @@ import { requestJurisdiction } from '../../../shared/region-context';
 import { Request, Response } from "express";
 import { AICircuitBreaker } from "../utils/ai-circuit-breaker";
 import { sendAIFailure } from "../utils/ai-failure";
-import { getSSMParameter } from '../../../shared/aws-config';
 import { writeAuditLog } from "../../../shared/audit";
 import { logger } from "../../../shared/logger";
 import { v4 as uuidv4 } from "uuid";
 import axios from 'axios';
+import { textTokens, withDailyAllowance } from '../services/daily-allowance';
+import { untrusted } from '../utils/answer-guards';
+import { assistantCopy } from '../utils/assistant-content';
 
 const aiService = new AICircuitBreaker();
 
@@ -30,9 +32,8 @@ export const predictRisk = async (req: Request, res: Response) => {
         const visits = history ? ` | Visits in the last 30 days: ${history.recentVisits ?? 'unknown'}, missed/cancelled: ${history.missedAppointments ?? 'unknown'}` : '';
         const clinicalContext = `Model Type: ${modelType} | Vitals: Temp: ${vitals.temp}°F, HR: ${vitals.heartRate} BPM, Systolic BP: ${vitals.bpSys}, Age: ${vitals.age}${visits}`;
 
-        const prompt = `Act as a clinical data scientist. Analyze these vitals: ${clinicalContext}. Provide a Risk Assessment following this EXACT JSON format: {"riskScore": number (0-100), "riskLevel": "Low" | "Medium" | "High", "clinicalJustification": "string", "recommendedIntervention": "string"}. Return ONLY JSON. No markdown.`;
-
-        const aiResponse = await aiService.generateResponse(prompt, [], userRegion);
+        const prompt = untrusted('measurements', clinicalContext), system = assistantCopy.tools.riskSystem.join('\n');
+        const aiResponse = await withDailyAllowance(doctor, userRegion, textTokens(prompt, system), () => aiService.generateResponse(prompt, [], userRegion, system));
         const cleanJson = aiResponse.text.replace(/```json/g, "").replace(/```/g, "").trim();
         const analysis = JSON.parse(cleanJson);
 
@@ -66,12 +67,19 @@ export const summarizeConsultation = async (req: Request, res: Response) => {
     const doctor = (req as any).user;
     const userRegion = extractRegion(req);
 
+    // The note is written into the patient's record as a clinical impression, which only a doctor can author.
+    if (doctor?.isDoctor !== true) {
+        await writeAuditLog(doctor.sub, patientId, "UNAUTHORIZED_AI_ACCESS", "Blocked non-doctor visit note", { region: userRegion, ipAddress: req.ip });
+        return res.status(403).json({ error: "Access Denied: Practitioner role required." });
+    }
+
     if (!transcript || transcript.length < 20) return res.status(400).json({ error: "Transcript too short to summarize." });
 
     try {
-        const prompt = `Act as a medical scribe. Convert this transcript into a clinical SOAP Note: ${transcript.substring(0, 3000)}`; 
-        const aiResponse = await aiService.generateResponse(prompt, [], userRegion);
+        const prompt = untrusted('transcript', transcript), system = assistantCopy.tools.scribeSystem.join('\n');
+        const aiResponse = await withDailyAllowance(doctor, userRegion, textTokens(prompt, system), () => aiService.generateResponse(prompt, [], userRegion, system));
         const soapNote = aiResponse.text;
+        let savedToRecord = false;
 
         // 🟢 SECURITY/STABILITY FIX: Fail gracefully if Doctor Service is down
         if (process.env.DOCTOR_SERVICE_URL) {
@@ -86,6 +94,7 @@ export const summarizeConsultation = async (req: Request, res: Response) => {
                     },
                     timeout: 5000 // 🟢 Prevent indefinite hanging
                 });
+                savedToRecord = true;
             } catch (axiosError) {
                 logger.warn("[PREDICTIVE] EHR sync failed, but summary was generated");
             }
@@ -93,7 +102,7 @@ export const summarizeConsultation = async (req: Request, res: Response) => {
 
         await writeAuditLog(doctor.sub, patientId, "AI_SCRIBE_SUMMARY", "Generated SOAP Note", { region: userRegion, ipAddress: req.ip });
 
-        res.json({ success: true, summary: soapNote });
+        res.json({ success: true, summary: soapNote, savedToRecord });
     } catch (error: any) {
         if (sendAIFailure(res, error)) return;
         logger.error("[PREDICTIVE] Summarization failed", { error: error.message });

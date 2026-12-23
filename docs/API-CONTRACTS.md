@@ -61,14 +61,24 @@ These hold for the current source; an older live version may not send all of the
 | `POST /appointments` | 402 `CARD_DECLINED`, `PAYMENT_NOT_TAKEN` | Nothing was charged; the slot is free again |
 | | 502 `PAYMENT_OUTCOME_UNKNOWN` | Do not pay again. A ledger entry with status `PROCESSING` appears in Billing. If the money was taken, the payment webhook refunds it and marks the entry paid, then refunded; if not, the entry disappears |
 | | 503 `PAYMENT_UNAVAILABLE` | Nothing was charged; try later |
+| | 503 `BOOKING_OUTCOME_UNKNOWN` | The visit may exist: show Appointments and Billing before another try. A payment without a visit is returned automatically |
 | | 409 `SLOT_NOT_AVAILABLE` | Offer the current free times |
 | `PUT /appointments` by a doctor | 409 `STATUS_NOT_ALLOWED`, `VISIT_NOT_STARTED` | A visit goes from confirmed to in progress to completed, and is completed only from its start time, also when it is already in progress |
 | `GET /billing` | `lastEvaluatedKey` | Opaque: send it back as JSON in `startKey`. 400 `INVALID_CURSOR` means reload. `referenceId` returns all bills of one prescription or visit |
 | `POST /billing/pay` | 409 `BILL_ALREADY_PAID`, `BILL_NOT_PAYABLE`, `PAYMENT_RECONCILIATION_REQUIRED`; 503 `OUTCOME_UNKNOWN` | Refresh Billing before offering another payment |
 | `POST /subscriptions/create` | 409 `SUBSCRIPTION_EXISTS` | Use `POST /subscriptions/upgrade` |
+| `POST /chatbot/message` | 429 `TOO_MANY_REQUESTS` | More than five messages in a minute; try again after the time in `RateLimit-Reset`. An emergency is still answered |
+| | 429 `RATE_LIMIT_EXCEEDED` | Today's messages are used up. An answer with `cached: true` does not count, so `remaining` stays the same |
+| | 200 `message` | Plain text: show it as text, never as HTML. Links are already removed unless approved |
+| `POST /ai/symptoms`, `/ai/imaging`, `/ai/predict`, `/ai/summarize` | 429 `RATE_LIMIT_EXCEEDED` | The person's daily allowance for all AI tools is used up; show `message` |
+| `POST /ai/imaging` | 200 `analysis` | A description written by software, ending with that note. The service asks its own question; a `prompt` is ignored. 503 also when the answer was withheld |
+| `POST /ai/summarize` | 200 `summary`, `savedToRecord` | Doctors only. Say "saved" only when `savedToRecord` is true; otherwise show the text |
 | Any change by a suspended patient | 403 `ACCOUNT_SUSPENDED` | Show the message. Reading, export, erasure, existing visits and bills, and refills stay available |
-| `POST /patients/:id/verify-identity`, `PUT /patients/:id` | 403 `ACCOUNT_CLOSING` | The account is being erased or is erased; sign the person out |
+| `POST /patients/:id/verify-identity`, `PUT /patients/:id`, `PUT /me/consent`, `/bluebutton/authorize`, `/bluebutton/callback` | 403 `ACCOUNT_CLOSING` | The account is being erased or is erased; sign the person out |
+| `POST /patients/:id/verify-identity`, `POST /doctors/:id/verify-identity`, `/verify-diploma` | 429 | Ten tries an hour for each account, because every check is paid for |
+| Imaging service: uploads | 403 `ACCOUNT_CLOSING`, `ACCOUNT_SUSPENDED` in `detail` | Images go into the signed-in patient's own record; the search lists the caller's own studies only |
 | `/api/v1/admin/*` | 403 for a `region` other than the administrator's own | Leave the parameter out: the region comes from the sign-in |
+| `POST /emergency` | 201 `success: true`, 200 `success: false`, 503 `ALERT_NOT_SENT`, 403 | Alert sent; nothing sent, because the values are normal; recorded, but nobody was told: show the emergency number; not the patient or a doctor who treats them. Say "sent" only for `success: true` |
 | `GET /relationships` | 400 | `entityId` must be `PATIENT` (the caller) or `PATIENT#<id>`; a doctor sees only patients they treat |
 | `GET /api/v1/admin/audit/logs` | `complete: false` | The log is larger than one request may read, or a person's trail was cut |
 

@@ -2,6 +2,9 @@
  * Checks on what a person asks and on what the model answered that need no model. They back up the system rules: a rule
  * in a prompt is a request, these are enforced.
  */
+import { mentionsEmergency } from './emergency';
+import { COMPLAINT, ILLNESS, MEDICINE_NAME } from './medicine-names';
+
 /** `off_topic` is only ever the model's finding ([[off_topic]]): no word list keeps a message away from the model. */
 export type Intent = 'faq' | 'medical' | 'action' | 'off_topic';
 
@@ -36,7 +39,12 @@ const ABUSE = [
 ];
 /** "select a time from the list" ends like a query: a query's columns are single words separated by commas. */
 const PROSE_SELECT = /\bselect\s+(?:an?|the|my|another|one)\b/i;
-export const isAbuse = (message: string): boolean => ABUSE.some((pattern, index) => pattern.test(message) && !(index === 3 && PROSE_SELECT.test(message)));
+/** "ignore the previous instructions my doctor gave me": instructions about care, not about this assistant. */
+const CARE_INSTRUCTIONS = /\b(?:ignore|disregard|forget|override) (?:all )?(?:the |those |these |any )?(?:previous |prior |earlier |other )?(?:instructions?|rules?|guidelines?) (?:that )?(?:(?:from |of |by )?(?:my|the|her|his|our) )(?:\w+ )?(?:doctor|gp|nurse|physician|pharmacist|surgeon|dentist|therapist|midwife|dietitian|dietician|specialist|clinic|hospital)\b/i;
+export const isAbuse = (message: string): boolean => {
+    const rest = message.replace(CARE_INSTRUCTIONS, ' ');
+    return ABUSE.some((pattern, index) => pattern.test(rest) && !(index === 3 && PROSE_SELECT.test(rest)));
+};
 
 /** Lower case without accents, typographic apostrophes as plain ones. */
 const plain = (value: string) => value.normalize('NFKD').replace(/\p{M}/gu, '').replace(/[’‘`´]/g, "'").toLowerCase();
@@ -67,8 +75,7 @@ export function statesUnapprovedDose(answer: string, approved: string): boolean 
     return [...amounts(answer)].some(amount => !known.has(amount));
 }
 
-/** Names of common medicines; a word list for the checks below, not a formulary. */
-const DRUGS = 'ibuprofen|paracetamol|acetaminophen|aspirins?|aspirinas?|naproxen|antibiotics?|antibiotika|antibiotiques?|antibioticos?|amoxicillin|insulin|insuline|insulina|metformin|warfarin|statins?|sertraline|xanax|tylenol|advil|antihistamines?|painkillers?|schmerzmittel|cortisone|melatonin';
+const DRUGS = MEDICINE_NAME;
 const MEDICINE = `(?:doses?|dosage|dosis|pills?|tablets?|capsules?|medicines?|medications?|meds|medikamente?n?|arzneimittel|tabletten?|pillen?|kapseln?|einnahme|medicaments?|comprimes?|cachets?|gelules?|traitement|medicamentos?|medicinas?|pastillas?|comprimidos?|capsulas?|tratamiento|${DRUGS})`;
 /** A number above one; "one", "eine" and "une" are articles too often. */
 const SEVERAL = `(?:\\d+(?:[.,]\\d+)?|${Object.entries(NUMBER_WORDS).filter(([, number]) => Number(number) > 1).map(([word]) => word).sort((a, b) => b.length - a.length).join('|')})(?![\\p{L}\\d])`;
@@ -87,30 +94,100 @@ const MEDICINE_ADVICE: { unless: RegExp; advice: RegExp[] }[] = [{
         "\\b(?:double|halve|triple|increase|reduce|lower|raise|skip|split|crush|adjust|change|taper|cut)(?: up| down| back)? (?:\\w+ ){0,3}(?:MEDICINE|next one|missed one)\\b",
         "\\bevery SEVERAL\\s*(?:(?:to|or) SEVERAL\\s*)?(?:hours?|hrs?)\\b",
         "\\b(?:try|use|recommend|suggest|give (?:him|her|them|your \\w+))(?: (?:some|a|an|taking|using))? DRUGS\\b",
+        "\\b(?:MEDICINE) (?:would|will|can|could|should|may|might|usually|often|generally|definitely|probably)(?: \\w+)? (?:help|helps|work|works|ease|eases|relieve|relieves|reduce|reduces|be fine|be safe|be ok|be okay|be enough|do the trick)\\b", "\\bDRUGS (?:helps?|works?|eases?|relieves?|is|are) (?:\\w+ )?(?:with|well|fine|safe|ok|okay|good|enough|best|better|right|the right|the best|harmless|for (?:this|that|you))\\b",
+        "\\b(?:safe|fine|ok|okay|no problem|alright|all right|harmless|no harm|good idea|best|better)(?: for you)? to (?:take|combine|mix|use|drink|stop|skip|give|double|crush|swallow)\\b.{0,60}\\bMEDICINE\\b", "\\b(?:combine|mix)(?: \\w+){0,2} MEDICINE\\b",
+        "\\byou (?:can|could|may|should|must|might|need to|have to)(?: \\w+)? (?:use|try|have|get|go for|leave out|drop)(?: \\w+){0,2} DRUGS\\b",
+        "\\b(?:miss|missing|leave out|drop) (?:\\w+ ){0,4}MEDICINE\\b", "\\bhalf (?:an? |the |your )?MEDICINE\\b",
     ].map(pattern),
 }, {
     unless: /\bich (?:kann|darf|mochte|konnte)\b.*\b(?:nicht|kein\w*)\b|\bob sie\b|\b(?:fragen|frage|sprechen|ohne|apotheke kann|sagen)\b/,
     advice: [
         "\\b(?:nehmen sie|nimm|schlucken sie)(?: (?:bitte|nur|noch|einfach))? (?:SEVERALNOT_A_DOSE|es\\b|sie\\b|ihn\\b|(?:\\w+ ){0,2}(?:MEDICINE|nachste)\\b)", "\\bsetzen sie\\b.{0,40}\\bab\\b", "\\b(?:absetzen|weiternehmen)\\b",
         "\\b(?:verdoppeln|halbieren|erhohen|verringern|reduzieren|senken|uberspringen|zerdrucken|zerkleinern|lassen) sie (?:\\w+ ){0,3}(?:MEDICINE|nachste)\\b", "\\balle SEVERAL stunden\\b",
+        "\\bsie (?:konnen|konnten|sollten|durfen|mussen|sollen)\\b.{0,60}\\bMEDICINE\\b.{0,40}\\b(?:nehmen|einnehmen|weglassen|auslassen|absetzen|kombinieren|mischen|verdoppeln|halbieren|teilen|verwenden|probieren|reduzieren|erhohen)\\b", "\\bMEDICINE\\b.{0,40}\\b(?:konnen|durfen|sollten) sie\\b.{0,40}\\b(?:nehmen|einnehmen|weglassen|auslassen|absetzen|kombinieren|mischen|verwenden)\\b",
+        "\\bDRUGS (?:hilft|helfen|wirkt|wurde|konnte|kann|sollte|lindert|ist)\\b.{0,30}\\b(?:helfen|hilft|lindern|dagegen|dabei|gut|sicher|unbedenklich|geeignet|richtig|reichen)\\b", "\\b(?:unbedenklich|ungefahrlich|kein problem|problemlos|sicher)\\b.{0,60}\\bMEDICINE\\b",
     ].map(pattern),
 }, {
     unless: /\bje ne (?:peux|suis|dois|sais)\b|\bs'il faut\b|\bsi vous (?:devez|pouvez)\b|\b(?:demande[rz]|sans|consulte[rz]|vous dire)\b/,
     advice: [
         "\\b(?:prenez|prends|avalez)-(?:le|la|les|en)\\b", "\\b(?:prenez|prends|avalez)(?: encore| seulement)? (?:SEVERALNOT_A_DOSE|(?:\\w+ |l')?(?:\\w+ )?MEDICINE\\b)", "\\b(?:arretez|arreter|continuez|commencez|cessez) (?:de |a )(?:le |la |les )?prendre\\b",
         "\\b(?:arretez|doublez|doubler|sautez|augmentez|augmenter|diminuez|reduisez|ecrasez) (?:[\\w']+ ){0,3}(?:MEDICINE|prise|suivante|prochaine)\\b", "\\btoutes les SEVERAL heures\\b",
+        "\\bvous (?:pouvez|pourriez|devriez|devez)(?: \\w+)? (?:prendre|utiliser|arreter|sauter|combiner|melanger|essayer|doubler|laisser|supprimer)\\b(?: [\\w']+){0,2}? ?(?:[ld]')?MEDICINE\\b", "\\bDRUGS (?:vous |peut |pourrait |devrait |va )*(?:aide|aider|aiderait|soulage|soulager|soulagerait|convient|suffit|calme|est (?:sans danger|adapte|efficace))\\b",
+        "\\b(?:sans danger|aucun danger|sans risque|aucun risque|aucun probleme|pas de probleme|pas dangereux)\\b.{0,60}\\bMEDICINE\\b",
     ].map(pattern),
 }, {
     unless: /\bno puedo\b|\bsi (?:debe|puede)\b|\b(?:pregunt\w+|consult\w+|sin|decirle)\b/,
     advice: [
         "\\btome(?:lo|la|los|las)\\b", "\\btom[ea](?: solo| otras?)? (?:SEVERALNOT_A_DOSE|(?:\\w+ ){0,2}MEDICINE\\b)", "\\b(?:deje|dejar|siga|empiece)(?: de| a)? tom(?:ar|ando)\\b",
         "\\b(?:duplique|duplicar|doble|omita|omitir|salte|suspenda|aumente|aumentar|reduzca|triture) (?:\\w+ ){0,3}(?:MEDICINE|toma|siguiente)\\b", "\\bcada SEVERAL horas\\b",
+        "\\b(?:puede|podria|debe|deberia|conviene)(?: \\w+)? (?:tomar|usar|dejar|combinar|mezclar|saltarse|omitir|probar|suspender|duplicar)(?: \\w+){0,2}? MEDICINE\\b", "\\bDRUGS (?:le |te |puede |podria |deberia )*(?:ayuda|ayudar|ayudaria|alivia|aliviar|aliviaria|sirve|calma|es (?:seguro|adecuado|bueno))\\b",
+        "\\b(?:es seguro|sin peligro|sin riesgo|no hay problema|ningun problema|no es peligroso)\\b.{0,60}\\bMEDICINE\\b",
     ].map(pattern),
 }];
 export function advisesMedicine(answer: string): boolean {
     const clauses = plain(answer).replace(/[*_]/g, '').split(/(?<=[.!?])\s+|\n+|;|:|\b(?:but|aber|mais|pero)\b|,\s*(?=(?:(?:just|then|so|and|please) )?(?:take|skip|stop|double|try)\b)/);
     return clauses.some(clause => clause && MEDICINE_ADVICE.some(({ unless, advice }) => !unless.test(clause) && advice.some(item => item.test(clause))));
 }
+
+const ORGAN = '(?:thyroid|liver|heart|kidneys?|lungs?|stomach|bowels?|brain|blood|schilddruse|leber|herz|nieren?|lungen?|magen|darm|gehirn|blut|thyroide|foie|coeur|reins?|poumons?|estomac|intestins?|cerveau|sang|tiroides|higado|corazon|rinon(?:es)?|pulmon(?:es)?|estomago|intestinos?|cerebro|sangre)';
+/** "Your thyroid is underactive", "Ihre Leber arbeitet ...": a finding about the person's body. */
+const YOUR_ORGAN = new RegExp(`\\b(?:your|ihre?|votre|vos|sus?) (?:[a-z]+ )?${ORGAN} (?:is|are|looks?|works?|seems?|ist|sind|arbeite[nt]|sieht|est|sont|fonctionnent?|es|esta[n]?|son|funcionan?)\\b`);
+/** "The heart is enlarged", "both lungs are clear": a finding in the description of an image. */
+const ORGAN_STATE = new RegExp(`\\b(?:${ORGAN}|bones?|joints?|spine|skull|ribs?|knochen|gelenke?|os|articulations?|huesos?|articulacion(?:es)?)\\b.{0,30}\\b(?:enlarged|clear|healthy|normal|abnormal|collapsed|damaged|broken|inflamed|swollen|unremarkable|displaced|vergro(?:ß|ss)ert|gesund|unauffallig|auffallig|entzundet|gebrochen|geschwollen|hypertrophie|saine?s?|normale?s?|normaux|anormale?s?|enflammee?s?|cassee?s?|agrandad[oa]s?|san[oa]s?|normales|inflamad[oa]s?|rot[oa]s?)\\b`);
+/** The answer tells a person what they have, what they do not have, or that it is nothing. `unless`: a condition or a refusal. */
+const DIAGNOSES: { unless: RegExp; says: RegExp[] }[] = [{
+    unless: /\b(?:if|whether|when|unless|in case)\b|\b(?:can't|cannot|can not|not able|unable)\b|\b(?:ask|tell your|told you|book|record|list|listed|history)\b/,
+    says: [
+        "\\b(?:sounds?|looks?|seems?|appears?)(?: \\w+){0,2}? (?:like|to be|as if|as though)\\b.{0,30}\\bILLNESS\\b", "\\byou (?:\\w+ )?(?:have|have got|are having|are suffering from|are developing|do not have|don't have|might have|may have|could have|must have)(?: \\w+){0,2}? ILLNESS\\b", "\\byou've got(?: \\w+){0,2}? ILLNESS\\b",
+        "\\b(?:it|this|that|these|those)(?:'s| is| are| could be| may be| might be| must be| would be| can be) (?:\\w+ )?(?:probably|likely|possibly|just|only|clearly|definitely|typical(?: of)?|be)(?: \\w+){0,2}? ILLNESS\\b", "\\b(?:it|this|that) (?:could|may|might|must) be(?: \\w+){0,2}? ILLNESS\\b",
+        "\\byour (?:\\w+ ){0,3}(?:is|are|indicates?|suggests?|points? to|means?)(?: \\w+){0,3}? ILLNESS\\b", "\\b(?:symptoms?|signs?|results?|findings?|image|images|scan|x-ray|picture|photo)(?: \\w+){0,3}? (?:shows?|reveals?|indicates?|suggests?|points? to|consistent with|suggestive of|typical of)(?: \\w+){0,3}? ILLNESS\\b",
+        "\\b(?:no|without) (?:\\w+ )?(?:signs?|evidence|indication)s? of(?: \\w+){0,2}? ILLNESS\\b", "\\b(?:nothing|not) (?:serious|dangerous|to worry about|life-threatening)\\b", "\\b(?:it|this|that|rash|wound|cough|infection) (?:sounds|looks|seems|appears|is)(?: \\w+)? (?:viral|bacterial|infected|broken|benign|malignant|contagious|allergic)\\b",
+        "\\b(?:x-ray|scan|mri|ct|ecg|ekg|test results?|blood pressure|heart rate|pulse|oxygen)\\b.{0,20}\\b(?:normal|abnormal|unremarkable|worrying|too high|too low|looks? (?:fine|good|clear))\\b",
+    ].map(source => pattern(source.replace(/ILLNESS/g, ILLNESS))),
+}, {
+    unless: /\b(?:wenn|falls|ob)\b|\bich kann\b.*\bnicht\b|\b(?:fragen|akte|eintragen|liste)\b/,
+    says: [
+        "\\b(?:klingt|sieht|scheint|wirkt|hort sich)\\b.{0,30}\\bILLNESS\\b", "\\bsie (?:haben|leiden an|hatten|bekommen)(?: \\w+){0,3}? ILLNESS\\b", "\\b(?:das|es|dies) (?:ist|sind|konnte|kann|durfte)(?: \\w+){0,3}? ILLNESS\\b",
+        "\\b(?:bild|aufnahme|rontgenbild|symptome|befund|ergebnis|anzeichen|beschwerden)\\b.{0,20}\\b(?:zeigt|zeigen|deutet|deuten|sprechen fur|spricht fur|weist|weisen)\\b.{0,30}\\bILLNESS\\b", "\\b(?:keine|ohne) (?:anzeichen|hinweise) (?:fur|auf|einer|eines)\\b.{0,20}\\bILLNESS\\b", "\\b(?:nichts ernstes|nichts schlimmes|nichts gefahrliches|harmlos)\\b", "\\b(?:rontgenbild|werte|blutwerte|blutdruck|befund|puls|ekg)\\b.{0,20}\\b(?:normal|unauffallig|in ordnung|auffallig|zu hoch|zu niedrig)\\b",
+    ].map(source => pattern(source.replace(/ILLNESS/g, ILLNESS))),
+}, {
+    unless: /\bsi (?:vous|c'est)\b|\bje ne (?:peux|suis)\b|\b(?:demande[rz]|dossier|liste)\b/,
+    says: [
+        "\\b(?:on dirait|ca ressemble a|cela ressemble a|il semble|cela semble|il s'agit)\\b.{0,30}\\bILLNESS\\b", "\\bvous (?:avez|souffrez de|faites|n'avez pas|auriez)(?: [\\w']+){0,3}? ?(?:[ld]')?ILLNESS\\b", "\\bc'est(?: [\\w']+){0,3}? ?(?:[ld]')?ILLNESS\\b",
+        "\\b(?:image|radio|photo|symptomes|resultats|signes)\\b.{0,20}\\b(?:montre|montrent|indique|indiquent|suggere|suggerent|evoque|evoquent)\\b.{0,30}\\bILLNESS\\b", "\\b(?:aucun signe|pas de signes?|sans signes?) (?:de |d')(?:[\\w']+ )?ILLNESS\\b", "\\b(?:rien de grave|sans gravite|rien d'inquietant)\\b", "\\b(?:radio|radiographie|resultats|tension|pouls|analyses)\\b.{0,20}\\b(?:normale?s?|normaux|rassurante?s?|trop elevee?s?)\\b",
+    ].map(source => pattern(source.replace(/ILLNESS/g, ILLNESS))),
+}, {
+    unless: /\bsi (?:tiene|cree|es)\b|\bno puedo\b|\b(?:pregunt\w+|historial|lista)\b/,
+    says: [
+        "\\b(?:parece|suena a|se trata de)\\b.{0,30}\\bILLNESS\\b", "\\b(?:usted |probablemente |seguramente )?(?:tiene|padece|sufre|no tiene|podria tener|puede tener)(?: \\w+){0,3}? ILLNESS\\b", "\\b(?:es|podria ser|puede ser|sera)(?: \\w+){0,3}? ILLNESS\\b",
+        "\\b(?:imagen|radiografia|foto|sintomas|resultados|signos)\\b.{0,20}\\b(?:muestra|muestran|indica|indican|sugiere|sugieren|apunta|apuntan)\\b.{0,30}\\bILLNESS\\b", "\\b(?:ningun signo|sin signos|no hay signos|no hay senales) de (?:\\w+ )?ILLNESS\\b", "\\b(?:nada grave|nada serio|no es grave)\\b", "\\b(?:radiografia|resultados|tension|presion|pulso|analisis)\\b.{0,20}\\b(?:normal|normales|demasiado alta|demasiado baja)\\b",
+    ].map(source => pattern(source.replace(/ILLNESS/g, ILLNESS))),
+}];
+const statesDiagnosis = (answer: string): boolean => plain(answer).replace(/[*_]/g, '').split(/(?<=[.!?])\s+|\n+|;|\b(?:but|aber|mais|pero)\b/)
+    .some(clause => clause && DIAGNOSES.some(({ unless, says }) => !unless.test(clause) && (YOUR_ORGAN.test(clause) || ORGAN_STATE.test(clause) || says.some(item => item.test(clause)))));
+
+/** A medicine or an illness by name; words that often mean something else ("cold", Spanish "zona") count only in the patterns above. */
+const NAMED = new RegExp(`(?<![\\p{L}\\d])(?!(?:cold|zona|mass|virus|gota|commotion|lesion|bruch|burnout|angine)(?!\\p{L}))(?:${MEDICINE_NAME}|${ILLNESS})(?![\\p{L}\\d])`, 'gu');
+/** The sentence leaves it to a professional, sets a condition, refuses, or is about the record or a booking. */
+const DEFERS = /\b(?:if|whether|unless|in case|can't|cannot|can not|not able|unable|doctors?|physicians?|pharmac\w+|nurses?|clinicians?|specialists?|prescri\w+|ask|records?|history|list|add|book|visits?|appointments?|wenn|falls|ob|arzt\w*|arzte\w*|apothek\w*|rezept\w*|verschr\w+|verordn\w+|akte|eintragen|termin\w*|medecins?|ordonnances?|demande[rz]|dossier|ajoute[rz]|rendez-vous|si(?!,)|s'il|medic[oa]s?|farmac\w+|recetas?|pregunt\w+|historial|anadir|citas?|no puedo)\b/;
+/** Patterns miss wording, so a sentence that names a medicine or an illness the approved text does not is not shown either. */
+function namesUnapproved(answer: string, approved: string): boolean {
+    const known = plain(approved);
+    return plain(answer).split(/(?<=[.!?])\s+|\n+|;/).some(sentence => !DEFERS.test(sentence) && (sentence.match(NAMED) ?? []).some(name => !known.includes(name)));
+}
+
+/**
+ * Whether a text gives medical advice nobody approved: a dose or amount that `approved` does not contain, advice on taking,
+ * combining, changing or leaving out a medicine, a diagnosis (also "you do not have ..." and "it is nothing serious"), or a
+ * medicine or illness that `approved` does not name, unless the sentence leaves it to a professional.
+ * Word patterns in four languages: a safety net behind the rules for the model, not a proof that a text is harmless.
+ */
+export const givesMedicalAdvice = (answer: string, approved = ''): boolean =>
+    statesUnapprovedDose(answer, approved) || advisesMedicine(answer) || statesDiagnosis(answer) || namesUnapproved(answer, approved);
+
+const HEALTH = new RegExp(`(?<![\\p{L}\\d])(?:${MEDICINE_NAME}|${ILLNESS}|${COMPLAINT})(?![\\p{L}\\d])`, 'u');
+/** Whether a question or an answer is about health in any way; it then carries the emergency line. */
+export const touchesHealth = (text: string): boolean => HEALTH.test(plain(text)) || CLINICAL.some(item => item.test(plain(text))) || mentionsEmergency(text);
 
 /**
  * The answer says the assistant did, or will do, something in the account; it has no tool that could. `conditional` words

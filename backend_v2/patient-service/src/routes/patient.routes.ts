@@ -19,7 +19,8 @@ import multer from 'multer';
 
 // 🟢 BOTH MIDDLEWARES IMPORTED HERE
 import { authMiddleware, requireMFA } from '../middleware/auth.middleware';
-import { refuseSuspended, requireIdentityVerification } from '../middleware/verification.middleware';
+import { requireOpenAccount, requireIdentityVerification } from '../middleware/verification.middleware';
+import { createPaidCheckLimiter } from '../../../shared/record-limiter';
 import { ownExportLimiter, requirePatientAccount } from '../middleware/self-service-privacy';
 import { writeAuditLog } from '../../../shared/audit';
 import { getConsent, updateConsent, withdrawConsent } from '../modules/gdpr/consent.controller';
@@ -66,6 +67,7 @@ const StartExportQuery = z.object({ _type: z.string().optional(), _since: z.stri
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024 } });
 
 const router = Router();
+const paidCheckLimiter = createPaidCheckLimiter('patient:paid-check');
 const patientFromPath = patientClinicalAccess(req => req.params.patientId);
 const patientFromBody = patientClinicalAccess(req => req.body?.patientId);
 
@@ -161,7 +163,7 @@ router.post('/privacy/erasure/:patientId/resume', requireMFA, (req, res, next) =
 // ==========================================
 // 🟢 FIX #10: Zod validation on mutation routes
 router.post(['/register-patient', '/'], validate({ body: CreatePatientBody }), createPatient);
-router.post('/patients/:id/verify-identity', validate({ body: VerifyIdentityBody }), verifyIdentity);
+router.post('/patients/:id/verify-identity', paidCheckLimiter, validate({ body: VerifyIdentityBody }), verifyIdentity);
 router.get(['/register-patient', '/me'], getProfile);
 // T8-28: access, portability and erasure requests (GDPR Art. 15/17/20) need only the authenticated account. Photo-ID
 // verification is a clinical-feature gate; it must not block a person from getting or erasing their own data.
@@ -266,8 +268,8 @@ router.put('/care-plans/:carePlanId', validate({ body: UpdateCarePlanBody }), up
 // 🔵 14. BLUE BUTTON 2.0 (CMS)
 // ==========================================
 // Reads by method, but they link a new account.
-router.get('/bluebutton/authorize', refuseSuspended, startBlueButtonAuth);
-router.get('/bluebutton/callback', refuseSuspended, handleBlueButtonCallback);
+router.get('/bluebutton/authorize', requireOpenAccount, startBlueButtonAuth);
+router.get('/bluebutton/callback', requireOpenAccount, handleBlueButtonCallback);
 router.get('/bluebutton/patient/:patientId', getBlueButtonPatient);
 router.get('/bluebutton/eob/:patientId', getBlueButtonEOB);
 router.get('/bluebutton/coverage/:patientId', getBlueButtonCoverage);

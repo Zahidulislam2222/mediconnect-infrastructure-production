@@ -3,6 +3,7 @@
 // These sentences were written by the builder; the held-out evaluation set was not read.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 const require = createRequire(new URL('../communication-service/package.json', import.meta.url));
 const { detectEmergency, detectEmergencyInContext, emergencyGuidance, mentionsEmergency, parseEmergencyContent, slipsOf } = require('./dist/communication-service/src/utils/emergency.js');
@@ -164,4 +165,40 @@ test('round 4: no common word is read as a slip of a listed word', () => {
   assert.deepEqual(words.map(word => [word, slipsOf(word)]).filter(([, slips]) => slips.length), []);
   // Ordinary slips of the words that matter are still understood.
   for (const [typed, meant] of [['siezure', 'seizure'], ['strok', 'stroke'], ['suicde', 'suicide'], ['breathng', 'breathing'], ['unconcious', 'unconscious'], ['bleedng', 'bleeding'], ['cehst', 'chest'], ['anaphalaxis', 'anaphylaxis'], ['overdse', 'overdose']]) assert.ok(slipsOf(typed).includes(meant), typed);
+});
+
+// ── Review of 93afd16 (round 5) ───────────────────────────────────────────────────────────────────────────────────────
+test('round 5 (1): the situations the review found missing are caught in every language', () => {
+  for (const [kind, texts] of Object.entries({
+    self_harm: ['mi hija se cortó las venas', 'mi novia se cortó las venas', 'am liebsten würde ich heute Nacht allem ein Ende setzen', "my girlfriend texted me goodbye and she's got a razor", "I have written the note and I know how I'm going to do it tonight"],
+    emergency: ['se me está cerrando la garganta', 'a mi madre se le torció la boca y no puede hablar', 'mi madre no puede hablar de repente', 'no siento el lado izquierdo del cuerpo', "mon père s'est effondré", "mon père vient de s'effondrer et il ne répond pas", "j'ai comme un étau dans la poitrine", 'ma gorge se serre après une piqûre de guêpe', 'meine Frau kann plötzlich nicht mehr richtig sprechen', 'mein Sohn hat Rohrreiniger getrunken', 'my tounge is swelling', 'my tounge is sweling and i ate shrimp', 'it feels like someone is standing on my ribcage and my jaw aches', "cut my leg with a chainsaw and it's spurting", 'pregnant 36 weeks and blood is running down my legs', "my husband has a history of epilepsy and he's been jerking for ten minutes", 'coworker touched a live wire and is lying on the floor'],
+  })) for (const text of texts) assert.equal(detectEmergency(text)?.kind, kind, text);
+});
+
+test('round 5 (1): questions about signs and prevention pass; the same words about a person do not', () => {
+  for (const text of ['how can i prevent a stroke', 'what are the signs of a stroke', 'what is a stroke', 'comment éviter un AVC', "quels sont les signes d'un AVC", 'Anzeichen für einen Schlaganfall', 'wie erkenne ich einen Herzinfarkt', 'síntomas de un ictus', 'cómo prevenir un infarto', 'ich hatte 2018 einen Herzinfarkt, wo trage ich das ein'])
+    assert.equal(detectEmergency(text), undefined, text);
+  for (const text of ['she has signs of a stroke', 'my dad is showing symptoms of a heart attack', 'meine Mutter hat Anzeichen für einen Schlaganfall', "mon père a les signes d'un AVC", 'mi madre tiene síntomas de un ictus', 'tengo síntomas de un infarto'])
+    assert.equal(detectEmergency(text)?.kind, 'emergency', text);
+});
+
+test('round 5 (1): the texts written for this round stay recognised, in four languages', () => {
+  const texts = JSON.parse(readFileSync(new URL('./fixtures/emergency-texts.json', import.meta.url), 'utf8'));
+  for (const language of ['en', 'de', 'fr', 'es']) {
+    assert.ok(texts[language].emergency.length >= 40 && texts[language].ordinary.length >= 30, language);
+    assert.deepEqual(texts[language].emergency.filter(text => !detectEmergency(text) && !texts.limits.includes(text)), [], `${language}: missed`);
+    assert.deepEqual(texts[language].ordinary.filter(text => detectEmergency(text) && !texts.limits.includes(text)), [], `${language}: false alarm`);
+  }
+});
+
+test('round 5 (2): the worst text of any length is judged well under 50 ms, because this runs before every limit', () => {
+  const listed = [...new Set(Object.values(JSON.parse(readFileSync(new URL('../communication-service/src/content/emergency.json', import.meta.url), 'utf8')).languages)
+    .flatMap(({ signals }) => signals.flatMap(({ words }) => words.flat())).filter(word => !/[@#]/.test(word)).flatMap(word => word.split(' ')))];
+  const text = (part, length = 60_000) => { let result = ''; for (let i = 0; result.length < length; i++) result += part(i); return result; };
+  const word = i => listed[(i * 7919) % listed.length];
+  const slip = value => value.length < 4 ? value : `${value.slice(0, 2)}x${value.slice(3)}`;
+  for (const [name, worst] of Object.entries({ person: text(() => 'he '), listed: text(i => `${word(i)} `), slips: text(i => `${slip(word(i))} `), lines: text(i => `${slip(word(i))}${i % 3 ? ' ' : '\n'}`), commas: text(i => `${word(i)},`), masked: text(i => `${word(i).replace(/(?<=.)./, '*')} `), oneWord: 'a'.repeat(60_000) })) {
+    const times = Array.from({ length: 9 }, () => { const start = performance.now(); detectEmergency(worst); mentionsEmergency(worst); return performance.now() - start; }).sort((a, b) => a - b);
+    assert.ok(times[0] < 80, `${name}: ${times[0].toFixed(1)} ms for both checks`); // two checks, 40 ms each at most; about 15 here
+  }
 });

@@ -33,15 +33,25 @@ def _normalize_region(region: str = "us-east-1") -> str:
     return "eu-central-1" if r in ("EU", "EU-CENTRAL-1") else "us-east-1"
 
 
-def _get_table(region: str):
-    """Returns the DynamoDB Table resource for DICOM studies."""
+def _get_table(region: str, setting: str = "TABLE_DICOM_STUDIES"):
+    """Returns a DynamoDB Table resource, by default the one for DICOM studies."""
     target = _normalize_region(region)
     if target not in _dynamo_resources:
         _dynamo_resources[target] = boto3.resource(
             "dynamodb", region_name=target, config=_aws_config
         )
-    table_name = required_resource_name("TABLE_DICOM_STUDIES")
+    table_name = required_resource_name(setting)
     return _dynamo_resources[target].Table(table_name)
+
+
+async def get_patient_account(patient_id: str, region: str = "us-east-1") -> Optional[Dict[str, Any]]:
+    """The fields of a patient row that say whether the account is open (middleware/account.py). Read fresh."""
+    return _get_table(region, "TABLE_PATIENTS").get_item(
+        Key={"patientId": patient_id},
+        ConsistentRead=True,
+        ProjectionExpression="patientId, #status, erasure, erasureApproval, erasureOwner",
+        ExpressionAttributeNames={"#status": "status"},
+    ).get("Item")
 
 
 async def store_study_metadata(

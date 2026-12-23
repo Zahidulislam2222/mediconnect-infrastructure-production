@@ -11,7 +11,8 @@
   },
   "patient POST /fhir/token": {
     "reason": "SMART App Launch is not implemented: 501 for everyone",
-    "public": "501 for everyone"
+    "public": "501 for everyone",
+    "noWrite": "SMART App Launch is not implemented: 501"
   },
   "patient GET /fhir/launch": {
     "reason": "SMART App Launch is not implemented: 501 for everyone",
@@ -32,7 +33,8 @@
     "empty": "public medical reference at an outside service, unreachable in this test"
   },
   "doctor POST /upload-scan": {
-    "reason": "no file in this request; the handler stores a scan under the caller's own id"
+    "reason": "no file in this request; the handler stores a scan under the caller's own id",
+    "noWrite": "no file in this request"
   },
   "doctor GET /register-doctor": {
     "query": {
@@ -50,12 +52,20 @@
   "doctor PUT /prescription": {
     "body": {
       "status": "ISSUED"
-    }
+    },
+    "states": [
+      "ISSUED",
+      "completed"
+    ]
   },
   "doctor PUT /prescriptions": {
     "body": {
       "status": "ISSUED"
-    }
+    },
+    "states": [
+      "ISSUED",
+      "completed"
+    ]
   },
   "doctor POST /emergency-access": {
     "byDesign": {
@@ -108,7 +118,8 @@
     "empty": "public medical reference at an outside service, unreachable in this test"
   },
   "patient POST /upload-scan": {
-    "reason": "no file in this request; the handler stores a scan under the caller's own id"
+    "reason": "no file in this request; the handler stores a scan under the caller's own id",
+    "noWrite": "no file in this request"
   },
   "patient GET /me/export": {
     "reason": "the caller's own export needs more stand-ins than this test has; scripts/privacy_http_test.mjs tests it",
@@ -117,7 +128,8 @@
   "booking POST /appointments/:appointmentId/reminders": {
     "body": {
       "type": "24h"
-    }
+    },
+    "noWrite": "the test patient already got this reminder; what it stores is tested in scripts/booking_reminder_http_test.mjs"
   },
   "communication POST /ai/predict": {
     "body": {
@@ -154,13 +166,19 @@
     "echo": "repeats the number it was asked to check"
   },
   "booking POST /appointments": {
-    "reason": "the slot rules refuse this time; what a booking does is tested in scripts/booking_refund_http_test.mjs"
+    "reason": "the slot rules refuse this time; what a booking does is tested in scripts/booking_refund_http_test.mjs",
+    "noWrite": "what it stores is tested in scripts/booking_refund_http_test.mjs"
   },
   "staff POST /shifts": {
     "byDesign": {
       "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
     },
-    "reason": "needs a staff form; other callers are refused before the form is read"
+    "body": {
+      "staffId": "staff-9",
+      "startTime": "2027-01-01T08:00:00.000Z",
+      "endTime": "2027-01-01T16:00:00.000Z",
+      "department": "x"
+    }
   },
   "staff GET /shifts": {
     "byDesign": {
@@ -171,7 +189,10 @@
     "byDesign": {
       "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
     },
-    "reason": "needs a staff form; other callers are refused before the form is read"
+    "body": {
+      "shiftId": "00000000-0000-4000-8000-00000000beef",
+      "status": "COMPLETED"
+    }
   },
   "staff DELETE /shifts/:shiftId": {
     "byDesign": {
@@ -182,7 +203,10 @@
     "byDesign": {
       "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
     },
-    "reason": "needs a staff form; other callers are refused before the form is read"
+    "body": {
+      "assignedTo": "staff-9",
+      "priority": "Low"
+    }
   },
   "staff GET /tasks": {
     "byDesign": {
@@ -193,7 +217,10 @@
     "byDesign": {
       "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
     },
-    "reason": "needs a staff form; other callers are refused before the form is read"
+    "body": {
+      "taskId": "00000000-0000-4000-8000-00000000beef",
+      "status": "COMPLETED"
+    }
   },
   "staff DELETE /tasks/:taskId": {
     "byDesign": {
@@ -455,5 +482,157 @@
   },
   "patient GET /fhir/\\$export-poll/:exportId": {
     "shows": "\"request\":\"$export\""
+  },
+  "booking POST /appointments/cancel": {
+    "noWrite": "what it stores is tested in scripts/booking_refund_http_test.mjs"
+  },
+  "booking POST /billing/pay": {
+    "noWrite": "what it stores is tested in scripts/subscription_webhook_replay_http_test.mjs and the billing tests"
+  },
+  "booking POST /eligibility/check": {
+    "body": {
+      "payerId": "BCBS-001"
+    }
+  },
+  "booking POST /eligibility/batch": {
+    "body": {
+      "payerId": "BCBS-001"
+    }
+  },
+  "booking POST /subscriptions/cancel": {
+    "noWrite": "needs the payment provider; what it stores is tested in scripts/subscription_webhook_replay_http_test.mjs"
+  },
+  "booking POST /subscriptions/create": {
+    "noWrite": "needs the payment provider; what it stores is tested in scripts/subscription_webhook_replay_http_test.mjs"
+  },
+  "booking POST /subscriptions/upgrade": {
+    "noWrite": "needs the payment provider; what it stores is tested in scripts/subscription_webhook_replay_http_test.mjs"
+  },
+  "booking POST /system/cleanup-no-shows": {
+    "noWrite": "called by the scheduler with its own secret; what it stores is tested in scripts/booking_refund_http_test.mjs"
+  },
+  "booking PUT /prior-auth/:authId/review": {
+    "states": [
+      "pending",
+      "completed"
+    ],
+    "body": {
+      "decision": "approved"
+    }
+  },
+  "communication DELETE /video/session": {
+    "noWrite": "no call is open here; what it stores is tested in scripts/video_check_in_http_test.mjs"
+  },
+  "communication POST /ai/summarize": {
+    "body": {
+      "transcript": "A synthetic visit about a mild cough."
+    },
+    "noWrite": "the note is stored by the doctor service; scripts/ai_tools_http_test.mjs"
+  },
+  "doctor DELETE /doctors/:id": {
+    "noWrite": "needs an approved closure request"
+  },
+  "doctor POST /cds-hooks/:hookId": {
+    "noWrite": "answers with advice cards and stores nothing"
+  },
+  "doctor POST /doctors/:id/verify-diploma": {
+    "noWrite": "needs an uploaded document"
+  },
+  "doctor POST /doctors/:id/verify-identity": {
+    "noWrite": "the face check answers \"no match\" here"
+  },
+  "doctor POST /doctors/credential-reviews/:id": {
+    "noWrite": "checks an officer sign-in itself, which this test does not have; scripts/credential_review_http_test.mjs"
+  },
+  "doctor POST /doctors/erasures/:id/retry": {
+    "noWrite": "checks an officer sign-in itself, which this test does not have"
+  },
+  "doctor POST /lab/orders": {
+    "body": {
+      "tests": [
+        "718-7"
+      ]
+    }
+  },
+  "doctor POST /lab/results": {
+    "body": {
+      "results": [
+        {
+          "loinc": "718-7",
+          "value": "13",
+          "unit": "g/dL"
+        }
+      ]
+    }
+  },
+  "doctor POST /pharmacy/generate-qr": {
+    "noWrite": "needs a paid prescription; scripts/pharmacy_access_http_test.mjs"
+  },
+  "doctor POST /prescriptions/check-interactions": {
+    "noWrite": "answers and stores nothing"
+  },
+  "doctor PUT /doctors/:id/schedule": {
+    "body": {
+      "schedule": {},
+      "timezone": "UTC"
+    }
+  },
+  "patient DELETE /bluebutton/disconnect/:patientId": {
+    "states": [
+      "connected"
+    ]
+  },
+  "patient DELETE /me/consent": {
+    "states": [
+      "granted"
+    ]
+  },
+  "patient POST /emergency": {
+    "body": {
+      "heartRate": 200,
+      "type": "MANUAL_OVERRIDE"
+    }
+  },
+  "patient POST /fhir/launch-context": {
+    "noWrite": "SMART App Launch is not implemented: 501"
+  },
+  "patient POST /mpi/search": {
+    "noWrite": "a search"
+  },
+  "patient POST /patients/:id/verify-identity": {
+    "noWrite": "the face check answers \"no match\" here; what it stores is tested in scripts/erased_account_writes_test.mjs"
+  },
+  "patient POST /patients/:patientId/allergies": {
+    "body": {
+      "category": "medication"
+    }
+  },
+  "patient PUT /patients/:patientId/allergies/:allergyId": {
+    "body": {
+      "notes": "x"
+    }
+  },
+  "patient PUT /immunizations/:patientId/:immunizationId": {
+    "body": {
+      "notes": "x"
+    }
+  },
+  "patient POST /privacy/erasure/:patientId/resume": {
+    "noWrite": "needs a fresh second factor; scripts/privacy_http_test.mjs"
+  },
+  "patient POST /privacy/erasure/:patientId/review": {
+    "noWrite": "needs a fresh second factor; scripts/privacy_http_test.mjs"
+  },
+  "doctor POST /prescription": {
+    "noWrite": "needs the signing key and the document service; scripts/prescription_payload_test.mjs"
+  },
+  "doctor POST /prescriptions": {
+    "noWrite": "needs the signing key and the document service; scripts/prescription_payload_test.mjs"
+  },
+  "doctor POST /pharmacy/request-refill": {
+    "noWrite": "needs a prescription at another step; scripts/pharmacy_access_http_test.mjs"
+  },
+  "doctor POST /pharmacy/deny-refill": {
+    "noWrite": "needs a prescription at another step; scripts/pharmacy_access_http_test.mjs"
   }
 }

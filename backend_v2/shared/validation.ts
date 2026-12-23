@@ -228,6 +228,7 @@ export const SymptomCheckBody = z.object({
 export const ClinicalImageBody = z.object({
     imageBase64: z.string().min(1, 'Image data is required'),
     patientId: z.string().min(1, 'Patient ID is required'),
+    /** Older clients send one; the service asks its own fixed question (content/assistant-copy.json). */
     prompt: z.string().max(2000).optional(),
 });
 
@@ -252,7 +253,8 @@ export const PredictRiskBody = z.object({
 export const SummarizeConsultationBody = z.object({
     transcript: z.string().min(1, 'Consultation transcript is required').max(50000),
     patientId: z.string().min(1, 'Patient ID is required'),
-    doctorId: z.string().min(1, 'Doctor ID is required'),
+    // The note belongs to the signed-in doctor; the website never sent this field, so requiring it refused every note.
+    doctorId: z.string().optional(),
 });
 
 // ─── CHAT / VIDEO SCHEMAS ────────────────────────────────────────────────

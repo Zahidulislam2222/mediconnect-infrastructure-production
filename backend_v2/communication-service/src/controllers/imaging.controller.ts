@@ -2,13 +2,17 @@ import { requestJurisdiction } from '../../../shared/region-context';
 import { Request, Response } from "express";
 import { AICircuitBreaker } from "../utils/ai-circuit-breaker";
 import { sendAIFailure } from "../utils/ai-failure";
-import { getSSMParameter } from '../../../shared/aws-config';
-import { scrubPII, mapToFHIRImagingReport } from "../utils/fhir-mapper";
+import { mapToFHIRImagingReport } from "../utils/fhir-mapper";
 import { writeAuditLog } from "../../../shared/audit";
 import { logger } from "../../../shared/logger";
 import { v4 as uuidv4 } from "uuid";
 import { jsPDF } from "jspdf";
-import autoTable from 'jspdf-autotable';
+import { textTokens, withDailyAllowance } from '../services/daily-allowance';
+import { givesMedicalAdvice } from '../utils/answer-guards';
+import { AIUnavailableError } from '../utils/clinical-assessment';
+import { assistantCopy } from '../utils/assistant-content';
+import { requiredPositiveInteger } from '../../../shared/settings';
+import { safeError } from '../../../shared/logger';
 
 const aiService = new AICircuitBreaker();
 
@@ -17,7 +21,7 @@ const extractRegion = (req: Request): string => requestJurisdiction(req);
 
 export const analyzeClinicalImage = async (req: Request, res: Response) => {
     const doctor = (req as any).user;
-    const { imageBase64, prompt, patientId } = req.body;
+    const { imageBase64, patientId } = req.body;
     const reportId = uuidv4();
     const userRegion = extractRegion(req);
 
@@ -33,14 +37,19 @@ export const analyzeClinicalImage = async (req: Request, res: Response) => {
     if (!imageBase64 || !patientId) return res.status(400).json({ error: "Missing image or patient ID." });
 
     try {
-        const cleanPrompt = scrubPII(prompt || "Perform a detailed clinical analysis of this imaging scan. Identify anomalies.");
-
-        // CIRCUIT BREAKER (Vision Mode)
-        const aiResponse = await aiService.generateVisionResponse(cleanPrompt, imageBase64, userRegion);
-        const analysisText = aiResponse.text;
+        // The question is always ours: free text beside the image would be a way around the assistant's rules.
+        const { imagingSystem, imagingRequest, imagingNote } = assistantCopy.tools, system = imagingSystem.join('\n');
+        const inputTokens = requiredPositiveInteger('AI_IMAGE_INPUT_TOKENS') + textTokens(system, imagingRequest);
+        const aiResponse = await withDailyAllowance(doctor, userRegion, inputTokens,
+            () => aiService.generateVisionResponse(imagingRequest, imageBase64, userRegion, system));
+        if (givesMedicalAdvice(aiResponse.text)) {
+            safeError('[IMAGING] Answer withheld: it gave a diagnosis, a dose or advice on a medicine');
+            throw new AIUnavailableError();
+        }
+        const analysisText = `${aiResponse.text}\n\n${imagingNote}`;
 
         // FHIR R4 MAPPING
-        const fhirReport = mapToFHIRImagingReport(patientId, doctor.sub, analysisText, aiResponse.provider);
+        const fhirReport = mapToFHIRImagingReport(patientId, analysisText, aiResponse.provider);
 
         // MULTI-PAGE PDF GENERATION
         const doc = new jsPDF();
@@ -53,7 +62,7 @@ export const analyzeClinicalImage = async (req: Request, res: Response) => {
             pdfDoc.rect(0, 0, 210, 25, "F");
             pdfDoc.setTextColor(255, 255, 255);
             pdfDoc.setFontSize(18);
-            pdfDoc.text("MediConnect: Radiology AI Analysis", 10, 16);
+            pdfDoc.text("MediConnect: AI image description", 10, 16);
             pdfDoc.setTextColor(0, 0, 0);
         };
 
@@ -67,7 +76,7 @@ export const analyzeClinicalImage = async (req: Request, res: Response) => {
 
         doc.setFont("helvetica", "bold");
         doc.setFontSize(12);
-        doc.text("Clinical Findings & Conclusion:", 10, 65);
+        doc.text("Description (not reviewed by a doctor):", 10, 65);
 
         doc.setFont("helvetica", "normal");
         doc.setFontSize(10);

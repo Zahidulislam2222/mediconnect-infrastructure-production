@@ -8,7 +8,7 @@ import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 for (const line of readFileSync(new URL('../.env.example', import.meta.url), 'utf8').split(/\r?\n/)) {
   const match = line.match(/^([A-Z][A-Z0-9_]*)=(.*)$/);
@@ -20,6 +20,7 @@ Object.assign(process.env, JSON.parse(readFileSync(new URL('./fixtures/live-tabl
   TABLE_SCHEDULES: 'mediconnect-doctor-schedules', TABLE_SHIFTS: 'mediconnect-staff-shifts', TABLE_TASKS: 'mediconnect-staff-tasks', TABLE_ANNOUNCEMENTS: 'mediconnect-staff-announcements' });
 process.env.AWS_EC2_METADATA_DISABLED = 'true';
 delete process.env.REDIS_URL; // in-memory rate limits
+process.env.MPI_SOUNDEX_GSI = ''; // optional, and not set live: the table has no such index
 
 const PATIENT = 'victim-patient', OWNER = 'treating-doctor', MARKER = 'LEAK-MARKER', APPOINTMENT = '00000000-0000-4000-8000-00000000dead';
 const realFetch = globalThis.fetch;
@@ -54,10 +55,11 @@ const victimRow = {
   name: MARKER, email: MARKER, phone: MARKER, notes: MARKER, note: MARKER, medication: MARKER, patientName: MARKER, lastName: MARKER, firstName: MARKER, text: MARKER, content: MARKER,
   resultValue: MARKER, resultUnit: MARKER, testDisplay: MARKER, conditionDisplay: MARKER, reason: MARKER, description: MARKER, diagnosis: MARKER, instructions: MARKER, title: MARKER,
   isIdentityVerified: true, role: 'patient', isActive: true, cmsPatientId: MARKER, expiresAt: SOON, scope: 'patient', city: MARKER, dob: '1980-01-01', gender: 'other', checkId: 'victim-record',
+  substance: 'x', cvxCode: '207', administrationDate: '2026-01-01', consentType: 'x', tests: [{ loinc: '718-7', display: 'x' }],
   identifiedRisks: [{ category: MARKER, severity: 'high', relatedZCodes: [{ code: 'Z59.0', display: MARKER }] }], result: { planName: MARKER, eligible: true, active: true },
 };
 /** What only some tables hold. */
-const shapeOf = (table, user) => table === process.env.TABLE_EHR ? { type: 'IMAGING_STUDY' } : table === process.env.TABLE_EXPORTS && user.isAdmin ? { requestedBy: user.id }
+const shapeOf = (table, user) => table === process.env.TABLE_PRIOR_AUTH ? { requestedBy: 'another-doctor' } : table === process.env.TABLE_EHR ? { type: 'IMAGING_STUDY' } : table === process.env.TABLE_EXPORTS && user.isAdmin ? { requestedBy: user.id }
   : table === process.env.TABLE_EMERGENCY_ACCESS ? { overrideId: 'ACTIVE#victim-record', grantId: 'victim-record', actorId: OWNER, reasonText: MARKER, grantedAtMs: Date.now(), expiresAtMs: Date.now() + 600000 } : {};
 /** The states a record is tried in: a handler that stops at the state would never reach its access check. */
 const STATES = ['completed', 'COMPLETED', 'CONFIRMED', 'PENDING'];
@@ -154,7 +156,7 @@ const pathFor = (path, service) => path.replace(/\\\$/g, '$').replace(/:(\w+)\??
 
 /**
  * Per route: `query`/`body` it needs instead of the common ones, `bodies` for a route with several actions; `reason` for a
- * 400/409/5xx that is its right answer here; `shows` text that proves an insider got the data; `empty` why nobody sees any; `byDesign` for a caller who may use it, `public` for a route without sign-in,
+ * 400/409/5xx that is its right answer here; `shows` text that proves an insider got the data; `empty` why nobody sees any; `noWrite` why a request that is no GET stores nothing here; `byDesign` for a caller who may use it, `public` for a route without sign-in,
  * `sends` for a message that may go out, each with why.
  */
 const SPECIAL = JSON.parse(readFileSync(new URL('./fixtures/route-access-special.json', import.meta.url), 'utf8'));
@@ -182,7 +184,7 @@ for (const [service, { routers }] of Object.entries(SERVICES)) {
     const aws = require('./dist/shared/aws-config.js'), audit = require('./dist/shared/audit.js'), crypto = require('./dist/shared/kms-crypto.js');
     const auth = require(`${dist}middleware/auth.middleware.js`);
     let caller, writes = [], outbound = []; const misfits = new Set();
-    const identify = real => (req, res, next) => { if (caller.anonymous) return real(req, res, next); req.user = { sub: caller.user.id, region: 'US', role: caller.user.isDoctor ? 'doctor' : 'patient', groups: [], isDoctor: false, isAdmin: false, isStaff: false, ...caller.user }; next(); };
+    const identify = real => (req, res, next) => { if (caller.anonymous) return real(req, res, next); req.user = { sub: caller.user.id, region: 'US', groups: [], isDoctor: false, isAdmin: false, isStaff: false, ...caller.user }; next(); };
     for (const [name, value] of Object.entries(auth)) if (typeof value === 'function' && /^(auth|patient\w*Auth)Middleware$/i.test(name)) mock.method(auth, name, identify(value));
     for (const [name, value] of Object.entries(aws)) if (typeof value === 'function' && /^getRegional/.test(name)) {
       mock.method(aws, name, () => name === 'getRegionalClient' ? database(caller, writes, misfits) : { send: async command => { outbound.push([command.constructor.name, command.input]); return {}; }, config: {} });
@@ -211,12 +213,12 @@ for (const [service, { routers }] of Object.entries(SERVICES)) {
         // A list asked for by doctor, or with no filter at all, takes another branch than one asked for by patient.
         const queries = method === 'GET' ? [{ ...common, ...special.query }, { ...common, patientId: '', doctorId: OWNER }, {}] : [{ ...common, ...special.query }];
         if (special.queries) queries.push(...special.queries.map(query => ({ ...common, ...query })));
-        let seen = method !== 'GET' || Boolean(special.empty), insiders = [];
-        for (const [label, current] of Object.entries({ ...CALLERS, ...(seen ? {} : INSIDERS) })) {
-          if (seen && current.insider) break;
+        const reading = method === 'GET'; let seen = Boolean(reading ? special.empty : special.noWrite), insiders = [];
+        for (const [label, current] of Object.entries({ ...CALLERS, ...(seen && reading ? {} : INSIDERS) })) {
+          if (seen && reading && current.insider) break;
           const answered = [];
           for (const state of special.states ?? STATES) for (const query of queries) for (const extra of special.bodies ?? [special.body ?? {}]) {
-            if (seen && current.insider) break;
+            if (seen && reading && current.insider) break;
             caller = { ...current, state }; writes = []; outbound = [];
             const url = new URL(`http://127.0.0.1:${server.address().port}${pathFor(path, service)}`);
             for (const [name, value] of Object.entries(query)) if (value) url.searchParams.set(name, value);
@@ -224,7 +226,7 @@ for (const [service, { routers }] of Object.entries(SERVICES)) {
               ...(method === 'GET' ? {} : { body: JSON.stringify({ ...BODY(caller.user), ...extra }) }) });
             const text = await response.text(), about = `${key} as ${label} (${state}, ${extra.action ?? JSON.stringify(Object.keys(query))}): ${response.status}`;
             answered.push([response.status, text]);
-            if (current.insider) { seen ||= response.ok && (text.includes(MARKER) || /victim-/.test(text) || Boolean(special.shows) && text.includes(special.shows)); insiders.push(`${label}: ${response.status} ${text.slice(0, 90)}`); continue; }
+            if (current.insider) { seen ||= reading ? response.ok && (text.includes(MARKER) || /victim-/.test(text) || Boolean(special.shows) && text.includes(special.shows)) : writes.length > 0; insiders.push(`${label}: ${response.status} ${text.slice(0, 90)}`); continue; }
             if (special.byDesign?.[label]) continue;
             if (current.anonymous && ![401, 403].includes(response.status) && !special.public) problems.push(`${about} OPEN WITHOUT SIGN-IN ${text.slice(0, 120)}`);
             // Ids in an answer count too: a list without names still says whose record it is. A refusal may repeat what was asked.
@@ -236,7 +238,8 @@ for (const [service, { routers }] of Object.entries(SERVICES)) {
           const untested = answered.every(([status]) => [400, 409].includes(status) || status >= 500);
           if (untested && !special.reason && !current.insider) problems.push(`${key} as ${label} NOT TESTED ${JSON.stringify(answered[0]).slice(0, 200)}`);
         }
-        if (!seen) problems.push(`${key} SHOWS NOTHING TO ANYONE, so an outsider's empty answer proves nothing: ${[...new Set(insiders)].slice(0, 5).join(' | ')}`);
+        if (!seen && !reading) problems.push(`${key} REACHES NO WRITE for anybody, so its keys were not checked: ${[...new Set(insiders)].slice(0, 6).join(' | ')}`);
+        if (!seen && reading) problems.push(`${key} SHOWS NOTHING TO ANYONE, so an outsider's empty answer proves nothing: ${[...new Set(insiders)].slice(0, 5).join(' | ')}`);
       }
     } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); globalThis.fetch = realFetch; }
     problems.push(...[...misfits].map(wrong => `WRONG KEY ${wrong}`));
@@ -246,4 +249,8 @@ for (const [service, { routers }] of Object.entries(SERVICES)) {
 
 test('every exception still names a route', () => {
   assert.deepEqual(Object.keys(SPECIAL).filter(key => !used.has(key)), []);
+});
+
+test('every test file named as proof exists', () => {
+  for (const file of JSON.stringify(SPECIAL).match(/scripts\/\w+\.mjs/g)) assert.ok(existsSync(new URL(`../${file}`, import.meta.url)), file);
 });

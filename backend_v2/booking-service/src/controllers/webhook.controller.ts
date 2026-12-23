@@ -754,13 +754,16 @@ async function handleChargeRefunded(charge: Stripe.Charge, regionalDb: any, regi
                     TableName: requiredResourceName("TABLE_TRANSACTIONS"),
                     Key: { billId },
                     UpdateExpression: "SET #s = :s, refundedAt = :now, refundId = :rid, refundedAmountMinor = :amount"
-                        + (pendingAnalytics ? ", refundAnalyticsPending = :pending" : ""),
+                        + (pendingAnalytics ? ", refundAnalyticsPending = :pending" : "")
+                        // Returned before its visit was saved: should this refund fail later, the money must not count as income.
+                        + (ledger?.status === BOOKING_PAYMENT_PROCESSING ? ", reviewReason = :unsaved" : ""),
                     ExpressionAttributeNames: { "#s": "status" },
                     ConditionExpression: 'billId = :billKey AND attribute_not_exists(refundAnalyticsPending) AND ' + (previousLedgerAmount === undefined
                         ? 'attribute_not_exists(refundedAmountMinor)' : 'refundedAmountMinor = :previousLedger'),
                     ExpressionAttributeValues: { ":s": partial ? "PARTIALLY_REFUNDED" : "REFUNDED", ":now": refundNow,
                         ":rid": charge.id, ":amount": charge.amount_refunded, ':billKey': billId,
                         ...(pendingAnalytics ? { ':pending': pendingAnalytics } : {}),
+                        ...(ledger?.status === BOOKING_PAYMENT_PROCESSING ? { ':unsaved': 'BOOKING_NOT_SAVED' } : {}),
                         ...(previousLedgerAmount === undefined ? {} : { ':previousLedger': previousLedgerAmount }) }
                 }
             });
@@ -901,7 +904,7 @@ async function handleRefundUpdated(refund: Stripe.Refund, regionalDb: ReturnType
  * reversed in revenue analytics (+amount, keyed by the refund id, so a redelivery adds nothing). The bill comes from
  * the refund's PaymentIntent; a lookup failure propagates so Stripe retries.
  */
-async function reverseFailedRefund(refund: Stripe.Refund, region: string, metadataOf: (intentId: string) => Promise<Stripe.Metadata | undefined>) {
+async function reverseFailedRefund(refund: Stripe.Refund, regionalDb: ReturnType<typeof getRegionalClient>, region: string, metadataOf: (intentId: string) => Promise<Stripe.Metadata | undefined>) {
     // Review 2 #6: only a failed refund is known to have been counted by charge.refunded and then returned; a canceled
     // one (requires_action methods; MediConnect takes cards only) may never have been counted, so a person checks it.
     if (refund.status !== 'failed') {
@@ -915,6 +918,23 @@ async function reverseFailedRefund(refund: Stripe.Refund, region: string, metada
         safeError(`Refund ${refund.id} failed; no bill found for revenue analytics; reconciliation required`);
         return;
     }
+    const { Item: bill } = await regionalDb.send(new GetCommand({ TableName: requiredResourceName('TABLE_TRANSACTIONS'), Key: { billId }, ConsistentRead: true }));
+    if (bill?.type === 'BOOKING_FEE' && !isCollectedFee(bill)) {
+        // A payment without a visit was never income, so there is nothing to put back. The money is with us again: the bill
+        // says so instead of "refunded", and a refund made by hand is recorded like the first one.
+        safeError(`Refund ${refund.id} of a booking payment without a visit failed; a person must return the money`);
+        try {
+            await regionalDb.send(new UpdateCommand({
+                TableName: requiredResourceName('TABLE_TRANSACTIONS'), Key: { billId },
+                UpdateExpression: 'SET #s = :paid, refundFailedAt = :now REMOVE refundedAmountMinor, refundedAt, refundId',
+                ConditionExpression: '#s = :refunded AND attribute_not_exists(refundFailedAt)', ExpressionAttributeNames: { '#s': 'status' },
+                ExpressionAttributeValues: { ':paid': 'PAID', ':refunded': 'REFUNDED', ':now': new Date().toISOString() },
+            }));
+        } catch (error) {
+            if ((error as { name?: string })?.name !== 'ConditionalCheckFailedException') throw error;
+        }
+        return;
+    }
     // Review 2 #5: the same parties as the REFUND row it reverses.
     await pushRevenueToBigQuery({
         billId, patientId: meta?.patientId || 'UNKNOWN', doctorId: meta?.doctorId || 'UNKNOWN',
@@ -924,7 +944,7 @@ async function reverseFailedRefund(refund: Stripe.Refund, region: string, metada
 
 async function handleRefundFailed(refund: Stripe.Refund, regionalDb: ReturnType<typeof getRegionalClient>, region: string,
     metadataOf: (intentId: string) => Promise<Stripe.Metadata | undefined>) {
-    await reverseFailedRefund(refund, region, metadataOf);
+    await reverseFailedRefund(refund, regionalDb, region, metadataOf);
     const appointmentId = refund.metadata?.appointmentRefund;
     if (!appointmentId) {
         safeError(`Refund ${refund.id} failed and is not an appointment refund; manual refund follow-up required`);

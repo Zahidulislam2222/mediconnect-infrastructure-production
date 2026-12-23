@@ -122,3 +122,11 @@ test('round 4 (m5): a body that cannot be read gets a JSON answer with the line,
     assert.equal(response.status, status, path); const answer = await response.json(); assert.match(answer.message, /112/); assert.doesNotMatch(JSON.stringify(answer), /SyntaxError|node_modules/);
   }
 });
+
+test('round 5 (8): five chat messages a minute per person; the sixth is refused with the line, an emergency is not', async () => {
+  const send = (user, message) => post('/chatbot/message', { message }, { user, region: 'EU' });
+  const statuses = []; for (let i = 0; i < 6; i++) statuses.push((await send('patient-loop', 'How do I book?')).status);
+  assert.ok(statuses.slice(0, 5).every(status => status !== 429), statuses.join()); assert.equal(statuses[5], 429);
+  const refused = await send('patient-loop', 'How do I book?'); assert.match(refused.body.message, /112/);
+  assert.equal((await send('patient-loop', 'I cannot breathe')).body.intent, 'emergency'); assert.notEqual((await send('patient-other', 'How do I book?')).status, 429);
+});

@@ -16,6 +16,7 @@ from utils.safe_logger import setup_safe_logging
 setup_safe_logging()
 
 import logging
+import ipaddress
 import os
 import time
 from collections import defaultdict
@@ -75,7 +76,15 @@ def caller_address(request: Request) -> str:
     counts, the caller can write the earlier ones: the same rule as "trust proxy: 1" in the Node services.
     """
     forwarded = ",".join(request.headers.getlist("x-forwarded-for")).split(",")[-1].strip()
-    return forwarded or (request.client.host if request.client else "unknown")
+    address = forwarded or (request.client.host if request.client else "unknown")
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return address
+    if parsed.version == 4:
+        return address
+    # One IPv6 customer owns a whole block and could change the address with every request (same /56 as the Node services).
+    return str(parsed.ipv4_mapped or ipaddress.ip_network(f"{address.split('%')[0]}/56", strict=False))
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):

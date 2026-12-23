@@ -1,3 +1,5 @@
+import { ACCOUNT_SUSPENDED, PATIENT_SUSPENDED_STATUS, isPatientSuspended } from './account-status';
+
 /**
  * Value the patient-service erasure workflow writes over identifying fields (for example a prescription's patientName
  * and a bill's patientId). Services that must recognise erased records compare against this definition; the erasure
@@ -33,6 +35,15 @@ export const PATIENT_NOT_ERASED = {
     names: { '#accountStatus': 'status' },
     values: { ':erasedStatus': PATIENT_ERASED_STATUS, ':deletedStatus': 'DELETED', ':erasureApproved': 'APPROVED' },
 } as const;
+/** As above, and an administrator has not suspended the account either: for writes that start something new. */
+export const PATIENT_OPEN = {
+    condition: `${PATIENT_NOT_ERASED.condition} AND (attribute_not_exists(#accountStatus) OR #accountStatus <> :suspendedStatus)`,
+    names: PATIENT_NOT_ERASED.names,
+    values: { ...PATIENT_NOT_ERASED.values, ':suspendedStatus': PATIENT_SUSPENDED_STATUS },
+} as const;
+/** Why this patient row may not start something new; undefined when it may. The same rule as PATIENT_OPEN, for a row already read. */
+export const closedAccount = (row: Record<string, any> | undefined) =>
+    !row || row.status === 'DELETED' || row.erasureOwner !== undefined || patientErasureConfirmed(row) ? ACCOUNT_CLOSING : isPatientSuspended(row) ? ACCOUNT_SUSPENDED : undefined;
 /** Answer to someone who still changes an account that is being erased. */
 export const ACCOUNT_CLOSING = { code: 'ACCOUNT_CLOSING', error: 'This account is being closed and can no longer be changed.' } as const;
 /** A doctor row that was erased (status DELETED, or the erasure marker that is never removed). */

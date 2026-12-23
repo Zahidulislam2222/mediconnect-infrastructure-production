@@ -316,7 +316,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
         }));
     } catch (e) {
         if (e instanceof ConditionalCheckFailedException || (e as { name?: string })?.name === 'ConditionalCheckFailedException') {
-            return res.status(409).json({ message: "This time slot is already taken." });
+            return res.status(409).json({ code: 'SLOT_NOT_AVAILABLE', message: "This time slot is already taken." });
         }
         throw e;
     }
@@ -402,6 +402,11 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
         catch (error: any) { logger.error("[BOOKING] The payment record could not be updated", { appointmentId, billId: transactionId, error: error?.name }); }
     };
 
+    const stillProcessing = { ConditionExpression: "#s = :processing", ExpressionAttributeNames: { "#s": "status" } };
+    /** This request gives up without knowing the outcome: the payment webhook returns the money if there is no visit (unbooked-payment.ts). */
+    const leaveToWebhook = () => closeLedgerRow(new UpdateCommand({ ...ledgerKey, ...stillProcessing, UpdateExpression: "SET outcomeUnknownAt = :now",
+        ExpressionAttributeValues: { ":processing": BOOKING_PAYMENT_PROCESSING, ":now": new Date().toISOString() } }));
+
     // Step 1: Capture payment BEFORE committing to database
     if (stripeInstance && paymentIntentId) {
         // Written before the money is taken, so a lost answer or a stopped process leaves a record: the patient sees it in
@@ -418,11 +423,9 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
             logger.error("[BOOKING] Payment step failed", { step, appointmentId, paymentIntentId, type: error?.type, code: error?.code }));
         if (outcome !== 'captured') {
             // No booking is written. An unknown outcome is for a person: money may have been taken without a booking.
-            const stillProcessing = { ConditionExpression: "#s = :processing", ExpressionAttributeNames: { "#s": "status" } };
             if (outcome === 'unknown') {
                 logger.error("CRITICAL ESCALATION: Booking payment outcome unknown. Manual reconciliation required.", { appointmentId, paymentIntentId });
-                await closeLedgerRow(new UpdateCommand({ ...ledgerKey, ...stillProcessing, UpdateExpression: "SET outcomeUnknownAt = :now",
-                    ExpressionAttributeValues: { ":processing": BOOKING_PAYMENT_PROCESSING, ":now": new Date().toISOString() } }));
+                await leaveToWebhook();
             } else {
                 await closeLedgerRow(new DeleteCommand({ ...ledgerKey, ...stillProcessing, ExpressionAttributeValues: { ":processing": BOOKING_PAYMENT_PROCESSING } }));
             }
@@ -599,12 +602,17 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
                 logger.error("[BOOKING] Booking is stored; a step after it failed", { appointmentId, error: dbError.message });
                 return res.status(200).json({ message: "Appointment Secured", id: appointmentId, billId: transactionId, priority, queueStatus: "WAITING" });
             }
-        } catch { /* unreadable: fall through to the refund; its webhook marks a stored booking as refunded */ }
+        } catch {
+            // The visit may exist, so nothing is refunded and the slot stays taken (its lock ends by itself).
+            logger.error("[BOOKING] It is unknown whether the booking was saved", { appointmentId, paymentIntentId });
+            if (paymentIntentId) await leaveToWebhook();
+            return res.status(503).json({ error: "Booking not confirmed", code: 'BOOKING_OUTCOME_UNKNOWN', message: BOOKING_PAYMENT_COPY.bookingUnknown });
+        }
         // ─── DB FAIL AFTER CAPTURE: Issue refund (money was already taken) ───
         // ORIGINAL: Cancelled the payment hold (which hadn't been captured yet).
         // FIX: Now that capture happens first, we must REFUND (not cancel).
         logger.error("[BOOKING] CRITICAL: DB transaction failed after payment capture. Issuing refund.", { error: dbError.message });
-        let compensationRefund: RefundStatus = "REQUIRES_MANUAL_REFUND";
+        let compensationRefund: RefundStatus = "REQUIRES_MANUAL_REFUND", refundLater = false;
         if (stripeInstance && paymentIntentId) {
             try {
                 // A retried compensation must never refund twice; Stripe replays the first result for this key.
@@ -615,15 +623,14 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
                 compensationRefund = PROVIDER_REFUND_STATUS[refund.status ?? ''] ?? "REQUIRES_MANUAL_REFUND";
                 if (compensationRefund === "REQUIRES_MANUAL_REFUND") logger.error("CRITICAL ESCALATION: Booking compensation refund was not issued. Manual intervention required.", { appointmentId, paymentIntentId, refundStatus: refund.status });
                 else logger.info(`Refund issued for failed booking: ${paymentIntentId}`);
-            } catch (refundError) {
-                // CRITICAL: Money taken but DB and refund both failed
-                // This requires manual intervention
-                logger.error("CRITICAL ESCALATION: Payment captured but both DB write and refund failed. Manual intervention required.", {
-                    appointmentId, paymentIntentId, patientId, amount: amountToCharge
-                });
+            } catch (refundError: any) {
+                // No answer from the provider: the row stays open, and the payment webhook asks again with the same key.
+                refundLater = true;
+                logger.error("[BOOKING] The refund could not be requested; the payment webhook tries again", { appointmentId, paymentIntentId, type: refundError?.type });
             }
             // The money was taken without a booking; the refund webhook turns the row into REFUNDED.
-            await closeLedgerRow(new UpdateCommand({ ...ledgerKey, UpdateExpression: "SET #s = :paid, reviewReason = :reason",
+            if (refundLater) await leaveToWebhook();
+            else await closeLedgerRow(new UpdateCommand({ ...ledgerKey, UpdateExpression: "SET #s = :paid, reviewReason = :reason",
                 ConditionExpression: "#s IN (:processing, :paid)", ExpressionAttributeNames: { "#s": "status" },
                 ExpressionAttributeValues: { ":paid": "PAID", ":processing": BOOKING_PAYMENT_PROCESSING, ":reason": "BOOKING_NOT_SAVED" } }));
         }
@@ -631,6 +638,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
             try { await docClient.send(new DeleteCommand({ TableName: TABLE_LOCKS, Key: { lockId: lockKey } })); } catch { logger.warn('BOOKING_COMPENSATION_FAILED'); }
         }
         const outcome = !paymentIntentId ? "Your booking was not completed."
+            : refundLater ? "Your booking was not completed. Your payment will be returned automatically; you can follow it in Billing."
             : compensationRefund === "ISSUED" ? "Your payment has been refunded."
             : compensationRefund === "PENDING" ? "A refund of your payment has been requested and is being processed."
             : "Your booking was not completed and the automatic refund did not go through. Support will refund your payment.";

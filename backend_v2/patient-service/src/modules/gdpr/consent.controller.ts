@@ -1,12 +1,13 @@
 import { requestJurisdiction } from '../../../../shared/region-context';
 import { Request, Response } from 'express';
-import { PutCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { GetCommand, PutCommand, QueryCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
 import { randomUUID } from 'crypto';
 import { getRegionalClient } from '../../../../shared/aws-config';
 import { writeAuditLog } from '../../../../shared/audit';
 import { safeError } from '../../../../shared/logger';
 import { publishEvent, EventType } from '../../../../shared/event-bus';
-import { TABLE_NAMES } from '../../../../shared/settings';
+import { TABLE_NAMES, setting } from '../../../../shared/settings';
+import { ACCOUNT_CLOSING, PATIENT_ERASED_STATUS, PATIENT_NOT_ERASED } from '../../../../shared/erasure';
 
 // =============================================================================
 // GDPR Consent Versioning (Article 7 - Conditions for Consent)
@@ -158,10 +159,17 @@ export const updateConsent = async (req: Request, res: Response) => {
         };
 
         // Append-only: always a PutCommand, never an UpdateCommand on old rows
-        await dynamicDb.send(new PutCommand({
-            TableName: CONSENT_TABLE,
-            Item: consentRecord
-        }));
+        // An erased person gives no new consent, and their address and browser are not stored again.
+        try {
+            await dynamicDb.send(new TransactWriteCommand({ TransactItems: [
+                { ConditionCheck: { TableName: setting('DYNAMO_TABLE'), Key: { patientId }, ConditionExpression: PATIENT_NOT_ERASED.condition,
+                    ExpressionAttributeNames: PATIENT_NOT_ERASED.names, ExpressionAttributeValues: PATIENT_NOT_ERASED.values } },
+                { Put: { TableName: CONSENT_TABLE, Item: consentRecord } },
+            ] }));
+        } catch (error: any) {
+            if (error?.name !== 'TransactionCanceledException' || error.CancellationReasons?.[0]?.Code !== 'ConditionalCheckFailed') throw error;
+            return res.status(403).json(ACCOUNT_CLOSING);
+        }
 
         await writeAuditLog(patientId, patientId, 'GRANT_CONSENT', `Patient granted consent for ${consentType} under policy ${policyVersion}`, {
             region,
@@ -223,6 +231,11 @@ export const withdrawConsent = async (req: Request, res: Response) => {
         if (!patientId) {
             return res.status(401).json({ error: 'Unauthorized' });
         }
+
+        // Withdrawing stays possible until the account is erased; after that nothing is active and nothing is stored again.
+        const { Item: account } = await dynamicDb.send(new GetCommand({ TableName: setting('DYNAMO_TABLE'), Key: { patientId }, ConsistentRead: true,
+            ProjectionExpression: '#status', ExpressionAttributeNames: { '#status': 'status' } }));
+        if (account?.status === PATIENT_ERASED_STATUS) return res.status(403).json(ACCOUNT_CLOSING);
 
         const { consentType } = req.body || {};
 

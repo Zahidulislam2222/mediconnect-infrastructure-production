@@ -31,6 +31,8 @@ const PATIENT_EMAIL = 'patient@example.test';
 
 const rowKey = (table, key) => `${table}|${JSON.stringify(Object.entries(key).sort())}`;
 function apply(item, expression, names = {}, values = {}) {
+  const [set, remove] = expression.split(/\sREMOVE\s+/i);
+  if (remove) { apply(item, set, names, values); return apply(item, `REMOVE ${remove}`); }
   if (/^REMOVE\s/i.test(expression)) { for (const name of expression.replace(/^REMOVE\s+/i, '').split(',')) delete item[name.trim()]; return; }
   for (const assignment of expression.replace(/^SET\s+/i, '').split(',')) {
     const [target, source] = assignment.split('=').map(s => s.trim());
@@ -174,6 +176,21 @@ for (const [label, bill] of [['the process stopped after the capture', processin
     } finally { mock.restoreAll(); }
   });
 }
+test('a refund of a payment without a visit that fails later adds no income, and the bill no longer says "refunded"', async () => {
+  try {
+    const h = harness({ bill: processing(0, { outcomeUnknownAt: new Date().toISOString() }), withoutVisit: true });
+    // The refund event can arrive before the row says that no visit exists.
+    assert.equal((await h.deliver('charge.refunded', refunded)).status, 200);
+    assert.deepEqual([h.bill().status, h.bill().reviewReason], ['REFUNDED', 'BOOKING_NOT_SAVED']);
+    const failed = { id: 're_test', object: 'refund', amount: 5000, status: 'failed', payment_intent: 'pi_test', metadata: paid.metadata };
+    for (const type of ['refund.failed', 'refund.updated']) assert.equal((await h.deliver(type, failed)).status, 200);
+    assert.deepEqual([h.revenue().length, h.bill().status, h.bill().refundedAmountMinor], [0, 'PAID', undefined]);
+    assert.ok(h.errors().some(text => /a person must return the money/.test(text)));
+    assert.equal((await h.deliver('charge.refunded', refunded)).status, 200, 'the refund made by hand');
+    assert.equal((await h.deliver('refund.updated', failed)).status, 200, 'the old failure, delivered again');
+    assert.deepEqual([h.bill().status, h.revenue().length], ['REFUNDED', 0]);
+  } finally { mock.restoreAll(); }
+});
 test('the payment event arriving again after the refund changes nothing', async () => {
   try {
     const h = harness({ bill: { status: 'REFUNDED', paymentIntentId: 'pi_test', refundedAmountMinor: 5000 }, withoutVisit: true });

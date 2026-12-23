@@ -285,3 +285,36 @@ test('a case report is found on a later page: DynamoDB cuts the page before it f
     assert.equal(response.status, 200, await response.text()); assert.deepEqual(starts, [undefined, { at: 1 }]);
   } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
 });
+
+// Found 2026-12-23 when the route test began to call every write as a permitted person: the handler read a `role` that the
+// sign-in never sets, so an alert by the treating doctor was always refused.
+test('emergency alert: the patient and the doctor who treats them; nobody else', async () => {
+  const { triggerEmergency } = require('./dist/patient-service/src/modules/iot/emergency.js');
+  let user, linked, doctor, stored; const audits = [];
+  mock.method(audit, 'writeAuditLog', async (_actor, _subject, action) => { audits.push(action); });
+  mock.method(require('./dist/shared/event-bus.js'), 'publishEvent', async () => {});
+  mock.method(aws, 'getRegionalSNSClient', () => ({ send: async () => ({}) }));
+  mock.method(aws, 'getRegionalClient', () => ({ send: async ({ input }) => {
+    if (input.Item) { stored.push(input.Item); return {}; }
+    if (input.TableName === process.env.DYNAMO_TABLE_DOCTORS) return { Item: doctor };
+    if (input.TableName === process.env.TABLE_GRAPH) return { Item: linked ? { relationship: 'isTreatedBy' } : undefined };
+    return { Item: { isIdentityVerified: true, status: 'SUSPENDED' } };
+  } }));
+  const app = express(); app.use(express.json()); app.use((req, _res, next) => { req.user = user; next(); }); app.post('/emergency', triggerEmergency);
+  const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const press = async () => { stored = []; audits.length = 0; const { status } = await fetch(`http://127.0.0.1:${server.address().port}/emergency`, { method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-user-region': 'EU' }, body: JSON.stringify({ patientId: 'test-patient', heartRate: 0, type: 'MANUAL_OVERRIDE' }) }); return [status, stored.length]; };
+  process.env.SNS_TOPIC_ARN_EU = 'test-topic';
+  const treating = { id: 'test-doctor', region: 'EU', isDoctor: true };
+  try {
+    user = { id: 'test-patient', region: 'EU', isPatient: true }; assert.deepEqual(await press(), [201, 1], 'also when the account is suspended');
+    process.env.SNS_TOPIC_ARN_EU = ''; assert.deepEqual([...await press(), audits.includes('EMERGENCY_NOT_DISPATCHED')], [503, 1, true], 'recorded, but nobody was told');
+    process.env.SNS_TOPIC_ARN_EU = 'test-topic';
+    for (const [who, link, state, expected] of [[treating, true, 'APPROVED', [201, 1]], [treating, false, 'APPROVED', [403, 0]], [treating, true, 'SUSPENDED', [403, 0]],
+      [treating, true, 'PENDING_OFFICER_APPROVAL', [403, 0]], [{ id: 'test-other-patient', region: 'EU', isPatient: true }, false, 'APPROVED', [403, 0]]]) {
+      user = who; linked = link; doctor = { verificationStatus: state, isIdentityVerified: true };
+      assert.deepEqual(await press(), expected, `${who.id} ${link} ${state}`);
+      assert.equal(audits.includes('UNAUTHORIZED_EMERGENCY'), expected[0] === 403);
+    }
+  } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
+});

@@ -83,7 +83,7 @@ async def check_all_services(
 
     await write_audit_log(
         admin["id"], "SYSTEM", "ADMIN_HEALTH_CHECK",
-        "Admin ran platform-wide health check", "us-east-1"
+        "Admin ran platform-wide health check", admin["region"]
     )
 
     return {

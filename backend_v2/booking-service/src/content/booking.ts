@@ -15,6 +15,7 @@ export const BOOKING_PAYMENT_COPY = {
     unavailable: "The payment service could not be reached. You have not been charged. Please try again in a few minutes.",
     notCharged: "The payment did not go through. You have not been charged.",
     unknown: "We could not confirm your payment. Check Billing before you try again, so that you do not pay twice.",
+    bookingUnknown: "We could not confirm your booking. Look at your appointments and at Billing before you try again. A payment without a visit is returned automatically.",
 };
 
 /** Answers when a doctor sets a visit status that does not follow from the visit. */

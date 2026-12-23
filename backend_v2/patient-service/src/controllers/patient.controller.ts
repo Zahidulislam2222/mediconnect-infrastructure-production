@@ -30,8 +30,7 @@ import axios from 'axios';
 import { publishEvent, EventType } from '../../../shared/event-bus';
 import { TABLE_NAMES, regionalBucket, requiredEnv, requiredResourceName, setting, getPrivacySettings, getPrivacyAnalyticsSettings } from '../../../shared/settings';
 import { PATIENT_ROWS_TABLES, allItems, patientRowsCommand, patientRowsTableName, rowPrimaryKey } from '../../../shared/patient-data-tables';
-import { ACCOUNT_CLOSING, ERASED_MARKER, PATIENT_NOT_ERASED, patientErasureConfirmed } from '../../../shared/erasure';
-import { ACCOUNT_SUSPENDED, isPatientSuspended } from '../../../shared/account-status';
+import { ACCOUNT_CLOSING, ERASED_MARKER, PATIENT_NOT_ERASED, PATIENT_OPEN, closedAccount } from '../../../shared/erasure';
 import { requirePatientClinicalAccess } from '../../../shared/patient-access-http';
 import { ageInYears } from '../../../shared/patient-age';
 
@@ -521,8 +520,8 @@ export const verifyIdentity = catchAsync(async (req: Request, res: Response) => 
         return res.status(401).json({ error: "Security Alert: Account no longer exists." });
     }
     // A sign-in from before an erasure stays valid until it expires; it must not put a photo and an identity back.
-    if (patientErasureConfirmed(userCheck.Item)) return res.status(403).json(ACCOUNT_CLOSING);
-    if (isPatientSuspended(userCheck.Item)) return res.status(403).json(ACCOUNT_SUSPENDED);
+    const refusal = closedAccount(userCheck.Item);
+    if (refusal) return res.status(403).json(refusal);
 
     // 🟢 HIPAA/GDPR FIX: Strict Pathing & Auto-Delete Tags
     const idCardKey = `patient/${userId}/id_card.jpg`;
@@ -533,6 +532,16 @@ export const verifyIdentity = catchAsync(async (req: Request, res: Response) => 
     const bucketName = regionalBucket(CONFIG.BUCKET_NAME, region);
 
     const stored: { Key: string; VersionId?: string }[] = [];
+    /**
+     * The account can be closed while the photos are being checked, and an erasure may already have passed the files. Then
+     * exactly the versions written here are removed again. If it is approved after this read, its own file step finds them.
+     */
+    const withdrawIfClosed = async () => {
+        const { Item } = await dynamicDb.send(new GetCommand({ TableName: targetTable, Key: { patientId: userId }, ConsistentRead: true }));
+        const closed = closedAccount(Item);
+        if (closed) for (const file of stored) await regionalS3.send(new DeleteObjectCommand({ Bucket: bucketName, ...file }));
+        return closed;
+    };
     if (idImage) {
         const { VersionId } = await regionalS3.send(new PutObjectCommand({
             Bucket: bucketName,
@@ -550,8 +559,13 @@ export const verifyIdentity = catchAsync(async (req: Request, res: Response) => 
         SimilarityThreshold: 80
     });
     
-    const aiResponse = await regionalRek.send(compareCmd);
+    const aiResponse = await regionalRek.send(compareCmd).catch(async (error: any) => {
+        await withdrawIfClosed();
+        throw error;
+    });
     if (!aiResponse.FaceMatches || aiResponse.FaceMatches.length === 0) {
+        const closed = await withdrawIfClosed();
+        if (closed) return res.status(403).json(closed);
         return res.json({ verified: false, message: "Face does not match ID card." });
     }
 
@@ -566,25 +580,22 @@ export const verifyIdentity = catchAsync(async (req: Request, res: Response) => 
         TableName: targetTable,
         Key: { patientId: userId },
         UpdateExpression: "set avatar = :a, isIdentityVerified = :v, identityStatus = :s, #g = :g, #res.#gen = :g",
-        ConditionExpression: PATIENT_NOT_ERASED.condition,
+        ConditionExpression: PATIENT_OPEN.condition,
     ExpressionAttributeNames: { 
-        ...PATIENT_NOT_ERASED.names,
+        ...PATIENT_OPEN.names,
         "#g": "gender",
         "#res": "resource",
         "#gen": "gender"
     },
     ExpressionAttributeValues: { 
-        ...PATIENT_NOT_ERASED.values,
+        ...PATIENT_OPEN.values,
         ':a': selfieKey, ':v': true, ':s': "VERIFIED", ':g': gender }
     })).then(() => true, (error: any) => {
         if (error?.name === 'ConditionalCheckFailedException') return false;
         throw error;
     });
     if (!kept) {
-        // The erasure was approved while the photos were being checked, and it may already have passed the files: remove
-        // exactly the versions written here.
-        for (const file of stored) await regionalS3.send(new DeleteObjectCommand({ Bucket: bucketName, ...file }));
-        return res.status(403).json(ACCOUNT_CLOSING);
+        return res.status(403).json(await withdrawIfClosed() ?? ACCOUNT_CLOSING);
     }
 
     await writeAuditLog(userId, userId, "IDENTITY_VERIFIED", "Patient AI facial biometric match successful", {

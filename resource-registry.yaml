@@ -95,7 +95,8 @@ dynamodb:
   # -- Tables with env var overrides --
   - name: mediconnect-patients
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
-    app_files: [backend_v2/patient-service, legacy_lambdas/mediconnect-get-patients]
+    app_files: [backend_v2/patient-service, backend_v2/dicom-service/services/metadata_store.py, legacy_lambdas/mediconnect-get-patients]
+    note: "dicom-service needs TABLE_PATIENTS and GetItem from the next release (account state before an upload); its role is not checked yet"
     env_var: DYNAMO_TABLE
     env_aliases: [TABLE_PATIENTS, DYNAMO_TABLE_PATIENTS]
     runtime_access: "comm-role inline phase4-care-link-reads: GetItem (T8-52 clinical AI care-link check, 2026-12-06)"
@@ -1328,4 +1329,6 @@ phases_3_8_access_20261223:
   needed_before_release:
     - {role: mediconnect-comm-role, action: "dynamodb:GetItem", resource: mediconnect-subscriptions, reason: plan of the assistant user; without it every member gets the free limit}
     - {role: mediconnect-admin-role, action: "ssm:GetParameter", resource: /mediconnect/prod/crypto/phi_data_key, reason: readable names on admin pages}
+    - {role: mediconnect-patient-role, action: "dynamodb:ConditionCheckItem", resource: mediconnect-patients, reason: a consent and a Blue Button link are stored with a check of the account state; without it storing either fails}
+    - {role: mediconnect-dicom-role, action: "dynamodb:GetItem", resource: mediconnect-patients, reason: account state before an image upload; without it every upload is refused}
   kubernetes: Node services read mediconnect-<service>-settings ConfigMaps (envFrom); AKS and EKS deployment stays off

@@ -10,11 +10,12 @@ import { requestJurisdiction } from '../../../../shared/region-context';
 import { Request, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { createHmac } from 'crypto';
-import { PutCommand, GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { GetCommand, TransactWriteCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { getRegionalClient } from '../../../../shared/aws-config';
 import { writeAuditLog } from '../../../../shared/audit';
 import { encryptToken, decryptToken } from '../../../../shared/kms-crypto';
 import { setting } from '../../../../shared/settings';
+import { ACCOUNT_CLOSING, PATIENT_OPEN } from '../../../../shared/erasure';
 
 const TABLE_BB_CONNECTIONS = setting("TABLE_BB_CONNECTIONS");
 
@@ -174,20 +175,27 @@ export const handleBlueButtonCallback = async (req: Request, res: Response) => {
         const encryptedAccess = await encryptToken(tokens.access_token, region);
         const encryptedRefresh = tokens.refresh_token ? await encryptToken(tokens.refresh_token, region) : null;
 
-        await db.send(new PutCommand({
-            TableName: TABLE_BB_CONNECTIONS,
-            Item: {
-                ...connectionKey(stateData.userId),
-                status: 'connected',
-                accessToken: encryptedAccess,
-                refreshToken: encryptedRefresh,
-                expiresAt: new Date(Date.now() + (tokens.expires_in * 1000)).toISOString(),
-                cmsPatientId: tokens.patient,
-                scope: tokens.scope,
-                connectedAt: now,
-                updatedAt: now,
-            },
-        }));
+        // The account may have been closed while the provider answered: the link is stored only for an open account.
+        try {
+            await db.send(new TransactWriteCommand({ TransactItems: [
+                { ConditionCheck: { TableName: setting('DYNAMO_TABLE'), Key: { patientId: stateData.userId }, ConditionExpression: PATIENT_OPEN.condition,
+                    ExpressionAttributeNames: PATIENT_OPEN.names, ExpressionAttributeValues: PATIENT_OPEN.values } },
+                { Put: { TableName: TABLE_BB_CONNECTIONS, Item: {
+                    ...connectionKey(stateData.userId),
+                    status: 'connected',
+                    accessToken: encryptedAccess,
+                    refreshToken: encryptedRefresh,
+                    expiresAt: new Date(Date.now() + (tokens.expires_in * 1000)).toISOString(),
+                    cmsPatientId: tokens.patient,
+                    scope: tokens.scope,
+                    connectedAt: now,
+                    updatedAt: now,
+                } } },
+            ] }));
+        } catch (error: any) {
+            if (error?.name !== 'TransactionCanceledException' || error.CancellationReasons?.[0]?.Code !== 'ConditionalCheckFailed') throw error;
+            return res.status(403).json(ACCOUNT_CLOSING);
+        }
 
         await writeAuditLog(stateData.userId, stateData.userId, 'BLUEBUTTON_CONNECTED', 'Blue Button 2.0 account connected', { region });
 

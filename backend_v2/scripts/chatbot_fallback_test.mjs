@@ -160,7 +160,7 @@ test('real local HTTP: 20 concurrent requests of one user (limit 10) -> at most 
   }
 });
 
-test('T8-58: concurrent cached answers are claimed too: 20 requests, limit 10, count exactly 10', async () => {
+test('round 5 (8): a cached answer costs no daily message, because no model was called', async () => {
   const question = 'How do I book an appointment with a doctor?';
   for (const [label, message, intent] of [['cached', question, 'action']]) {
     answerCache.set(`chatbot:${answerCacheKey('US', question)}`, JSON.stringify({ message: 'Cached synthetic answer', sources: [] }));
@@ -168,14 +168,14 @@ test('T8-58: concurrent cached answers are claimed too: 20 requests, limit 10, c
     mock.method(redis, 'isRedisConnected', () => true); mock.method(redis, 'getRedisClient', () => ({ get: async key => answerCache.get(key) ?? null }));
     try {
       const results = await Promise.all(Array.from({ length: 20 }, () => world.send(message, 'test-session')));
-      assert.deepEqual(tally(results), { 200: 10, RATE_LIMIT_EXCEEDED: 10 }, label);
+      assert.deepEqual(tally(results), { 200: 20 }, label);
       const answered = results.filter(result => result.status === 200);
       assert.ok(answered.every(({ body }) => body.intent === intent && body.cached === true), label);
-      assert.deepEqual(answered.map(({ body }) => body.remaining).sort((a, b) => a - b), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 'each answer reports its own claimed count');
-      assert.deepEqual([world.usageRow('test-patient').messagesUsed, world.usageRow('test-patient').tokensUsed], [10, 500], label);
+      assert.ok(answered.every(({ body }) => body.remaining === 10), 'nothing was used');
+      assert.equal(world.usageRow('test-patient')?.messagesUsed ?? 0, 0, label);
       const saved = world.writes.filter(write => write.table === process.env.TABLE_CHAT_SESSIONS).map(write => write.item.messageIndex);
       assert.equal(new Set(saved).size, saved.length, 'concurrent turns never overwrite each other in the session');
-      assert.equal(saved.length, 20);
+      assert.equal(saved.length, 40);
     } finally { await world.close(); mock.restoreAll(); globalThis.fetch = realFetch; }
   }
 });

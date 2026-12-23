@@ -9,12 +9,16 @@
  */
 import { assistantKnowledge, guessLanguage } from './assistant-content';
 import capitalised from '../content/capitalised-words.json';
+import { isMedicineWord } from './medicine-names';
 
 const MONTHS = 'jan(?:uary|uar|vier)?|j[aä]nner|ene(?:ro)?|feb(?:ruary|ruar|rero)?|f[eé]vr(?:ier)?|mar(?:ch|s|zo)?|m[aä]rz|apr(?:il)?|avr(?:il)?|abr(?:il)?|may|mai|mayo|june?|juni|juin|junio|july?|juli|juillet|julio|aug(?:ust)?|ao[uû]t|ago(?:sto)?|sep(?:t|tember|tembre|tiembre)?|oct(?:ober|obre|ubre)?|okt(?:ober)?|nov(?:ember|embre|iembre)?|dec(?:ember)?|dez(?:ember)?|d[eé]c(?:embre)?|dic(?:iembre)?';
 /** A unit after a number range: "1000-2000 mg" is a dose, not a phone number. */
 const UNIT_AFTER = /^\s*(?:(?:mg|mcg|µg|ug|g|kg|ml|cl|l|dl|iu|i\.?u\.?|i\.?e\.?|units?|einheiten|unit[eé]s?|unidades|k?cal|calor[a-z]*|steps|schritte|pas|pasos|bpm|mmhg|mmol|cells|per|pro|par|por|tablets?|pills?|drops?|puffs?|tabletten|comprim[a-z]+|times|days?|weeks?|hours?)(?![\p{L}\d])|\/|%|°)/iu;
 /** Numbers after such a word are measurements ("glucose was 110 125 130"), not a phone or card number. */
-const READING_BEFORE = /\b(?:readings?|levels?|values?|counts?|glucose|sugars?|pressure|bp|pulse|heart rate|platelets?|weights?|cholesterol|results?|blutzucker|blutdruck|puls|werte?|gewicht|thrombozyten|glyc[eé]mie|tension|pouls|poids|valeurs?|plaquettes|glucosa|az[uú]car|presi[oó]n|pulso|peso|valores?|plaquetas)\b[^.!?\n]{0,60}$/iu;
+const READING_BEFORE = /(?<!\p{L})(?:fevers?|temps?|temperatures?|peak flows?|flows?|oxygen|saturations?|sats|spo2|bpm|measure(?:d|ments?)|scores?|fieber|temperatur(?:en)?|sauerstoff(?:werte?)?|s[aä]ttigung|fi[eè]vre|temp[eé]ratures?|d[eé]bits?|oxyg[eè]ne|fiebre|calentura|temperaturas?|saturaci[oó]n|ox[ií]geno|flujos?|readings?|levels?|values?|counts?|glucose|sugars?|pressure|bp|pulse|heart rate|platelets?|weights?|cholesterol|results?|blutzucker|blutdruck|puls|werte?|gewicht|thrombozyten|glyc[eé]mie|tension|pouls|poids|valeurs?|plaquettes|glucosa|az[uú]car|presi[oó]n|pulso|peso|valores?|plaquetas)(?!\p{L})(?<between>[^.!?\n]{0,60})$/iu;
+/** "I have a fever, call me at 612 345 678": after such a word a number is a phone number again. */
+const CONTACT_WORD = /(?<!\p{L})(?:call|phone|telephone|tel|ring|text|sms|whatsapp|mobile|cell|contact|reach|number|anrufen|ruf\p{L}*|telefon\p{L}*|handy\p{L}*|mobil|erreich\p{L}*|nummer|appele[rz]|appelle|t[eé]l\p{L}*|portable|joindre|num[eé]ro|ll[aá]m\p{L}*|tel[eé]fono|m[oó]vil|celular|n[uú]mero)(?!\p{L})/iu;
+const isReading = (before: string): boolean => { const found = READING_BEFORE.exec(before); return !!found && !CONTACT_WORD.test(found.groups!.between); };
 /** A six-digit number is taken for a one-time code only next to one of these words, or when it is the whole text. */
 const CODE_WORD = /\b(?:code|codes|otp|pin|passcode|token|verification|sms|c[oó]digo|kode|best[aä]tigungscode)\b/iu;
 
@@ -128,7 +132,7 @@ export function scrubPII(text: string, maxLength: number | null = MAX_LENGTH): s
         .replace(NUMERIC_DATE, (match, first, _separator, second) => validDay(first, second) ? "[REDACTED_DATE]" : match)
         .replace(WRITTEN_DATE, "[REDACTED_DATE]")
         .replace(NAME_LABEL, scrubName)
-        .replace(NAME_AFTER_SIGN, (match, sign, name) => NOT_A_PERSON.test(name) || isMedical(name) ? match : `${sign}[REDACTED_NAME]`)
+        .replace(NAME_AFTER_SIGN, (match, sign, name) => NOT_A_PERSON.test(name) || isMedical(name) || isMedicineWord(foldWord(name.split(' ')[0])) ? match : `${sign}[REDACTED_NAME]`)
         .replace(DE_ADDRESS, "[REDACTED_ADDRESS]").replace(DE_ADDRESS_OTHER, "[REDACTED_ADDRESS]")
         .replace(FR_ADDRESS, "[REDACTED_ADDRESS]").replace(ES_ADDRESS, "[REDACTED_ADDRESS]")
         .replace(EN_CAPITALISED, "[REDACTED_ADDRESS]").replace(EN_LOWER, "[REDACTED_ADDRESS]")
@@ -138,7 +142,7 @@ export function scrubPII(text: string, maxLength: number | null = MAX_LENGTH): s
         // Without a valid check digit it still counts as a (mistyped) card when written like one.
         .replace(CREDIT_CARD, match => CARD_GROUPS.test(match) ? "[REDACTED_PAYMENT]" : match)
         .replace(PHONE, (match, offset: number, whole: string) => {
-            if (unitFollows(whole, offset + match.length) || READING_BEFORE.test(whole.slice(Math.max(0, offset - 80), offset))) return match;
+            if (unitFollows(whole, offset + match.length) || isReading(whole.slice(Math.max(0, offset - 80), offset))) return match;
             if (/^\d{6}$/.test(match)) return whole.trim() === match || CODE_WORD.test(whole.slice(Math.max(0, offset - 40), offset + match.length + 40)) ? "[REDACTED_CONTACT]" : match;
             return digitsIn(match) >= 7 ? "[REDACTED_CONTACT]" : match;
         });
@@ -184,6 +188,12 @@ const ALL_CAPS_NAME = /(?<![\p{L}\d_[])\p{Lu}{3,}(?: \p{Lu}{3,}){1,2}(?= \p{Ll}|
 
 /** Removes the parts of a run of capitalised words that are two or more words not known otherwise. */
 function scrubRun(run: string): string {
+    // The name of a medicine stays, and what stands before or after it is looked at by itself: "Tom Miller Ventolin Evohaler".
+    const words = run.split(' '), medicine = words.findIndex(word => isMedicineWord(foldWord(word)));
+    if (medicine >= 0) {
+        return [words.slice(0, medicine), words.slice(medicine + 1)].map(rest => rest.length > 1 ? scrubRun(rest.join(' ')) : rest.join(' '))
+            .reduce((before, after) => [before, words[medicine], after].filter(Boolean).join(' '));
+    }
     if (isMedical(run)) return run;
     const parts = run.split(' '), out: string[] = [];
     let name: string[] = [];
@@ -217,7 +227,7 @@ export function scrubUserText(text: string): string {
         .replace(NAME_HERE, (match, name, sign) => scrubRun(name) === name ? match : `${scrubRun(name)}${sign}`)
         .replace(LOWER_NAME_HERE, (match, name: string, sign) => name.split(' ').some(ordinary) || isMedical(name) ? match : `[REDACTED_NAME]${sign}`)
         .replace(I_AM_LOWER, (match, sign, first, second) => ordinary(first) || ordinary(second) || isMedical(`${first} ${second}`) ? match : `${sign}[REDACTED_NAME]`);
-    const words = scrubbed.replace(/\[REDACTED_[A-Z]+\]/g, '').match(/[\p{L}'’-]+/gu) ?? [];
+    const words = scrubbed.replace(/\[REDACTED_[A-Z]+\]/g, '').match(/[\p{L}'’-]+/gu)?.filter(word => !isMedicineWord(foldWord(word))) ?? [];
     const titleCase = words.length >= 5 && words.filter(word => /^\p{Lu}/u.test(word)).length > words.length * 0.6;
     return titleCase || guessLanguage(scrubbed) === 'de' ? scrubbed : scrubbed.replace(CAP_RUN, scrubRun);
 }

@@ -20,14 +20,14 @@ export class AICircuitBreaker {
     }
 
     /** Image analysis with the VISION model settings. Unsupported image formats are refused before any call. */
-    public async generateVisionResponse(prompt: string, imageBase64: string, region: string): Promise<AIResponse> {
+    public async generateVisionResponse(prompt: string, imageBase64: string, region: string, system?: string): Promise<AIResponse> {
         const data = imageBase64.replace(/^data:image\/[a-z+.-]+;base64,/i, '');
         const mediaType = imageMediaType(data);
         if (!mediaType) throw new UnsupportedImageError();
         const response = await this.provider.generate([
             { type: 'image', source: { type: 'base64', media_type: mediaType, data } },
             { type: 'text', text: scrubPII(prompt) },
-        ], region, taskConfig('VISION'));
+        ], region, taskConfig('VISION'), [], system);
         return { ...response, text: scrubPII(response.text) };
     }
 
