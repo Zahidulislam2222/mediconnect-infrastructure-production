@@ -642,7 +642,8 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
             : compensationRefund === "ISSUED" ? "Your payment has been refunded."
             : compensationRefund === "PENDING" ? "A refund of your payment has been requested and is being processed."
             : "Your booking was not completed and the automatic refund did not go through. Support will refund your payment.";
-        // The code tells a client that this is settled: there is no visit, and the money is on its way back or was never taken.
+        // The code tells a client that this attempt is over: there is no visit, and `message` says where the money is. When the
+        // provider refused the refund, a person must do it: the bill stays PAID with BOOKING_NOT_SAVED.
         res.status(500).json({ code: 'BOOKING_NOT_COMPLETED', error: `System Error. ${outcome}`, message: outcome });
     }
 });

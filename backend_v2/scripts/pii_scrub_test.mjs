@@ -124,6 +124,11 @@ test('odd input is safe and the work is bounded', () => {
   }
 });
 
+test('a long chain of hyphenated words takes no longer than other text', () => {
+  const started = performance.now(); scrubUserText('Xx-'.repeat(13000), null); assert.ok(performance.now() - started < 1000);
+  assert.ok(!scrubUserText('Please call Anne-Marie Vandenbroucke about it').includes('Vandenbroucke'));
+});
+
 test('round 4 (M3): a run with a medical word is never redacted', () => {
   for (const text of ['Deep Vein Thrombosis in my leg', 'Possible Aortic Dissection', 'My son has Testicular Torsion', 'I may have an Ectopic Pregnancy', 'Septic Shock since this morning', 'I was told Atrial Fibrillation', 'she has Multiple Sclerosis', 'This is Pulmonary Embolism I think', "I'm septic shock scared", 'could it be Kawasaki Disease', 'He has Guillain Barre Syndrome', 'Necrotizing Fasciitis on my arm', 'Internal Bleeding after the fall', 'Diabetic Ketoacidosis again', 'Acute Pancreatitis', 'my daughter Bacterial Meningitis', 'Embolie Pulmonaire', 'Choque Séptico', 'Compartment Syndrome in my leg', 'Placental Abruption'])
     assert.equal(scrubUserText(text), text);
@@ -162,4 +167,21 @@ test('run 5: a name after a sign without its apostrophe, and German addresses wi
   }
   for (const text of ['my names not shown on the invoice', 'my names are wrong', 'my names spelled wrong', 'my names missing', "i'm called back by the doctor when?", 'im called in for a visit', 'Ich wohne in Berlin 12 Jahre', 'Ich wohne seit 12 Jahren hier', 'Der Kniewinkel 90 Grad', 'Fragebogen 2 ausfüllen', 'Faktor 8 im Blut',
     'Stuhlgang 3 mal am Tag', 'Ich wohne 12 km entfernt', 'Kann ich im Raum 3 warten?']) assert.equal(scrubUserText(text), text);
+});
+
+// Review of 90d8fb7: the wider street and name rules must not take readings, doses or conditions.
+test('review of 90d8fb7: German readings, doses, scales and conditions survive the address and name rules', () => {
+  for (const text of ['Temperaturanstieg 39 Grad seit gestern', 'Starker Blutdruckanstieg 180 zu 110', 'Blutzuckeranstieg 250 nach dem Essen', 'Troponin-Anstieg 45 im Labor',
+    'Einstieg 25 mg Sertralin, dann 50 mg', 'Behandlungspfad 2 beginnen', 'Vaginalring 3 Wochen tragen', 'Arbeitsplatz 8 Stunden sitzen', 'Spazierweg 30 Minuten geht gut', 'Der Kreuzweg 5 km geschafft', 'Akuter Schwindel beim Aufstehen', 'Hoher Puls 130 in Ruhe', 'Kribbelnde Finger Zehen Lippen', 'Blutung Schwangerschaft Woche 12', 'Bauchschmerzen Übelkeit Erbrechen', 'Dolor Pecho Brazo Izquierdo', 'Kreislaufplatz 40 % Leistung',
+    'Ich lebe zur Zeit Diät 1200 kcal', 'Das Leben Stress 9 von 10', 'Mein Leben Marathon 4 war schön und ich bin müde', 'Zwischenblutung Eileiterschwangerschaft', 'Ich wohne im Stockwerk 4 und bekomme keine Luft', 'Ich wohne in Berlin 1 Monat', 'Ich lebe im Heim Pflegegrad 3', 'Ich habe Schmerzen im Knie Ellenbogen und Handgelenk', 'Ich wohne in Berlin 12 Jahre',
+    "I'm called hypertensive because of my readings", 'I am called allergic to penicillin', "i'm called epileptic, can I drive?", 'im called pregnant by the test', 'My names tingling in my left arm', "I'm called obese", 'Gehweg 200 Meter', 'Gehweg 200 m ohne Pause', 'Infusionsweg 2 wechseln', 'Zwei Temperaturanstiege 39 und 40', 'Perte Connaissance ce matin', 'Je suis Enceinte Saignements depuis hier', 'Ich lebe im Dauerstress Blutdruck 160', 'Ich wohne im Dachgeschoss 4 Treppen, dann Atemnot', 'Falta Aire por la noche']) {
+    assert.equal(scrubUserText(text), text);
+  }
+  for (const [text, ...secrets] of [['Ich wohne im Birkenstieg 7, Blutdruckanstieg 180 zu 110', 'Birken'], ['wir leben Am Alten Markt 9', 'Alten'], ['Meine Adresse ist Rosenkamp 12 b', 'Rosen'], ["I'm called Orla Finnegan", 'Orla', 'Finnegan'], ['im Jane Roe and I need help', 'Jane', 'Roe'],
+    ['Please send the file to Maria dos Santos tomorrow', 'Maria', 'Santos'], ['Ich bin Anna Krebs und brauche Hilfe', 'Anna', 'Krebs'], ['Guten Tag, Peter Herz, ich habe Husten', 'Herz'], ['Frau Krebs hat morgen einen Termin', 'Krebs'], ['Frau Wunde hat morgen einen Termin', 'Wunde'],
+    ["C'est le dossier d'Anne Dupont, je voudrais une copie", 'Anne', 'Dupont'], ['Lindengasse 12/3 in Wien', 'Linden', '12', '3'], ['Ich wohne im Rosenweg 12/2/7', 'Rosen', '12'], ['Birkenstieg 7 von Anfang an', 'Birken'], ['Rosenweg 14 bis Freitag', 'Rosen'], ['Rosenweg 12 / 3 bitte', 'Rosen'], ['Rosenweg 7 m, bitte', 'Rosen'],
+    ["i'm called amber kelly", 'amber', 'kelly'], ['im called grace manning', 'grace', 'manning'], ['my names holly summers', 'holly', 'summers']]) {
+    const scrubbed = scrubUserText(text); for (const secret of secrets) assert.ok(!scrubbed.includes(secret), `${text} -> ${scrubbed}`);
+  }
+  assert.ok(scrubUserText('Ich wohne im Birkenstieg 7, Blutdruckanstieg 180 zu 110').endsWith('Blutdruckanstieg 180 zu 110'));
 });

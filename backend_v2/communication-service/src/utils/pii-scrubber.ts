@@ -53,6 +53,8 @@ const PARTICLES = 'van|von|der|den|de|del|della|la|le|da|dos|di|bin|ibn|al|el|zu
 const NAME_LABEL = /(?<![\p{L}\d])((?:my|his|her|their|(?:my )?\p{L}{2,12}['’]s) (?:full |first |last )?name(?: is|['’]s)|my name['’]?s|i(?:['’]?m| am) called|(?:patient|full|last|first)? ?name ?:|ich hei(?:ß|ss)e|mein name ist|je m['’]?appelle|mon nom est|me llamo|mi nombre es)(\s+)([\p{L}'’-]+(?:\s+[\p{L}'’-]+){0,5})/giu;
 /** "I'm Jane Roe", "this is Jane Roe", "my daughter Emma Roe", "Dr. Emma Roe": two capitalised words after a sign of a person. */
 const NAME_AFTER_SIGN = /(?<![\p{L}\d])((?:[Ii]['’]?m|[Ii] am|[Tt]his is|[Ii]ch bin|[Jj]e suis|[Ss]oy|(?:[Mm]y|[Mm]ein|[Mm]eine|[Mm]on|[Mm]a|[Mm]i) (?:daughter|son|wife|husband|mother|father|mom|mum|dad|brother|sister|partner|friend|child|baby|Tochter|Sohn|Frau|Mann|Mutter|Vater|Bruder|Schwester|fille|fils|femme|mari|m[eè]re|p[eè]re|fr[eè]re|s[oœ]eur|hija|hijo|esposa|esposo|madre|padre|hermano|hermana)|(?:Mr|Mrs|Ms|Miss|Dr|Prof|Herr|Frau|Madame|Monsieur|Mme|Se[nñ]ora?)\.?),? )(\p{Lu}[\p{Ll}'’-]+(?: (?:van|von|der|den|de|del|della|la|le|di|al|el))*(?: \p{Lu}[\p{L}'’-]+){1,3})/gu;
+/** After these signs a condition is as likely as a name: "I'm called allergic", "my names tingling". */
+const LOOSE_NAME_SIGN = /names$|called$/i;
 /** Capitalised pairs after such a sign that are not a person. */
 const NOT_A_PERSON = /\b(?:MediConnect|Premium|Plus|English|German|French|Spanish|American|Health|Records|Appointments|Billing|Settings|Type|Covid)\b/;
 /** Words that follow "my name is" without being a name, or that end a name written in lower case. */
@@ -61,11 +63,13 @@ const NOT_A_NAME = new Set(('are back by up out again every wrong incorrect inco
 
 function scrubName(whole: string, label: string, space: string, rest: string): string {
     const parts = rest.split(/(\s+)/);
+    const loose = LOOSE_NAME_SIGN.test(label);
     let kept = 0, names = 0;
     for (let i = 0; i < parts.length; i += 2) {
         const word = parts[i], lower = word.toLowerCase();
         const particle = names > 0 && new RegExp(`^(?:${PARTICLES})$`).test(lower);
         if (!particle && NOT_A_NAME.has(lower)) break;
+        if (!particle && loose && (isMedical(word) || isSymptom(word) || (word === lower && (known(word) || AFTER_I_AM.has(lower) || (!names && /(?:ing|ed|ous|ful|able|less|ness|ment|tion|ic)$/.test(word)))))) break;
         // Capitalised words belong to the name; in lower case only a first and last name are taken.
         if (!particle && !/^\p{Lu}/u.test(word) && names >= 2) break;
         if (!particle && names >= 4) break;
@@ -78,9 +82,13 @@ function scrubName(whole: string, label: string, space: string, rest: string): s
 const EN_CAPITALISED = /(?<![\p{L}\d.,/-])\d{1,5}[A-Za-z]?,? (?:(?:\p{Lu}[\p{L}'’.-]*|\d{1,3}(?:st|nd|rd|th)) ){1,4}(?:[Ss]treet|[Aa]venue|[Bb]oulevard|[Rr]oad|[Ll]ane|[Dd]rive|[Cc]ourt|[Pp]lace|[Ss]quare|[Tt]errace|[Cc]lose|[Cc]rescent|[Ww]ay|[Hh]ighway|St|Ave|Blvd|Rd|Ln|Ct|Pl|Dr(?!\.? \p{Lu}))\b\.?(?:,? (?:[Aa]pt|[Aa]partment|[Ff]lat|[Uu]nit|[Ss]uite|#)\.? ?\w{1,5})?/gu;
 const EN_LOWER = /(?<![\p{L}\d.,/-])\d{1,5}[a-z]? (?!(?:days?|weeks?|months?|years?|hours?|minutes?|times?|mg|ml|tablets?|pills?|km|miles?|people|of|on|in|at|to|and|or|the|a)\b)[\p{L}'’-]+(?: [\p{L}'’-]+)? (?:street|avenue|boulevard|road|lane)\b/giu;
 const DE_ADDRESS = /(?<![\p{L}\d])(?:(?:\p{L}[\p{L}-]{1,40} ){0,2}?(?:\p{L}[\p{L}-]{0,40})?(?:stra(?:ß|ss)e|(?<=\p{L})str\.|(?<= )str\.)) ?\d{1,4} ?(?:[a-z]\b)?/giu;
-const DE_ADDRESS_OTHER = /(?<![\p{L}\d])\p{Lu}[\p{L}-]{2,40}(?:weg|platz|allee|gasse|ring|damm|ufer|stieg|stiege|steig|pfad|chaussee|promenade|twiete|graben|kamp) \d{1,4} ?(?:[a-z]\b)?/gu;
+const DE_ADDRESS_OTHER = /(?<![\p{L}\d])\p{Lu}[\p{L}-]{2,40}(?:weg|platz|allee|gasse|ring|damm|ufer|stieg|stiege|steig|pfad|chaussee|promenade|twiete|graben|kamp) \d{1,4}(?:\/\d{1,4}){0,2}(?!\d) ?(?:[a-z]\b)?/gu;
 /** "Ich wohne Am Alten Markt 9": after such a sign any capitalised words with a number are an address, whatever the street is called. */
-const DE_ADDRESS_AFTER_SIGN = /(?<![\p{L}\d])((?:[Ww]ohn(?:e|en|t|haft)|[Ll]eben?|[Aa]dresse(?: ist)?:?|[Aa]nschrift(?: ist)?:?) (?:(?:im|in der|in den|am|an der|auf der|auf dem|zum|zur|beim|bei) )?)(?:(?:Am|Im|An der|In der|Auf der|Auf dem|Zum|Zur|Beim) )?\p{Lu}[\p{L}-]{2,40}(?: \p{Lu}[\p{L}-]{1,40}){0,2} \d{1,4}(?!\d)(?: ?[a-z](?!\p{L}))?(?! ?(?:Jahre|Monate|Wochen|Tage|Stunden|Minuten|km|Kilometer))/gu;
+const DE_ADDRESS_AFTER_SIGN = /(?<![\p{L}\d])((?:[Ww]ohn(?:e|en|t|haft)|(?:[Ii]ch|[Ww]ir|[Ee]r|[Ss]ie) leb(?:e|en|t)|[Aa]dresse(?: ist)?:?|[Aa]nschrift(?: ist)?:?) (?:(?:im|in der|in den|am|an der|auf der|auf dem|zum|zur|beim|bei) )?)(?:(?:Am|Im|An der|In der|Auf der|Auf dem|Zum|Zur|Beim) )?\p{Lu}[\p{L}-]{2,40}(?: \p{Lu}[\p{L}-]{1,40}){0,2} \d{1,4}(?:\/\d{1,4}){0,2}(?!\d)(?: ?[a-z](?!\p{L}))?/gu;
+/** Words with a number that are no street: "Blutdruckanstieg 180", "Einstieg 25 mg", "Behandlungspfad 2", "Stockwerk 4". Losing a reading or a dose is worse than keeping a street. */
+const NOT_A_STREET = /(?<!\p{L})(?:[\p{L}-]*(?:(?:an|ein|ab|aus|um|auf)stiege?|(?:behandlungs|therapie|versorgungs|diagnose|patienten|leit|klinik)-?pfad|(?:vaginal|verh[uü]tungs|hormon|pessar|becken|zahn)-?ring|(?:infusions|zugangs|atem|harn|luft|gallen|infektions|[uü]bertragungs)-?weg|(?:arbeits|schlaf|sitz|liege|warte|therapie|behandlungs|intensiv)-?platz)|stockwerk|stock|etage|zimmer|raum|station|zeit|stress|di[aä]t|stufe|pflegegrad|pflegestufe|typ|grad|phase|stadium) \d/iu;
+/** After the number: a measure or a scale in German, besides UNIT_AFTER. */
+const GERMAN_MEASURE_AFTER = /^\s*(?:(?:grad|prozent|(?:zu|von|bis) \d+|mal|meter|kilo(?:gramm|meter|kalorien)?|gramm|milligramm|liter|punkte?n?|schl[aä]ge|jahre?n?|monate?n?|wochen?|tage?n?|stunden?|minuten?|sekunden?|std|min|km|cm|mm|m|treppen?|stock)(?![\p{L}\d]))/iu;
 const FR_ADDRESS = /(?<![\p{L}\d.,/-])\d{1,4}(?: ?(?:bis|ter))?,? (?:[Rr]ue|[Aa]venue|[Bb]oulevard|[Bb]d|[Pp]lace|[Cc]hemin|[Aa]ll[eé]e|[Ii]mpasse|[Qq]uai|[Rr]oute) (?:(?:de|du|des|la|le|les) |[ld]['’]){0,3}[\p{L}'’-]+(?: \p{Lu}[\p{L}'’-]+){0,3}/gu;
 const ES_ADDRESS = /(?<![\p{L}\d])(?:calle|avenida|avda\.?|plaza|paseo|carretera|camino) (?:[\p{L}'’-]{1,30} ?){1,5}, ?(?:n[º°.]{1,2} ?)?\d{1,4}\b|(?<![\p{L}\d])(?:calle|avenida|avda\.?|plaza|paseo|carretera|camino) (?:[\p{L}'’-]{1,30} ){1,5}(?:n[º°.]{1,2} ?)?\d{1,4}\b/giu;
 
@@ -109,6 +117,15 @@ function isCardNumber(value: string): boolean {
 }
 const digitsIn = (value: string) => value.replace(/\D/g, '').length;
 const unitFollows = (whole: string, end: number) => UNIT_AFTER.test(whole.slice(end, end + 16));
+/** `address` ends at `end` in `whole`: a street and number, and not a reading, a dose, a duration or a place in a building. */
+const isStreet = (address: string, whole: string, end: number) => {
+    if (NOT_A_STREET.test(address) || isMedical(address) || isSymptom(address)) return false;
+    // "200 m" is a distance, "7 m" can be a house: a single letter belongs to a small number.
+    const [, number, letter] = /(\d+) ?([a-z]?) ?$/i.exec(address) ?? [];
+    if (letter && Number(number) >= 50 && /^[mgl]$/.test(letter) && /\d /.test(address)) return false;
+    const after = whole.slice(end, end + 20);
+    return !(UNIT_AFTER.test(after) && !after.startsWith('/')) && !GERMAN_MEASURE_AFTER.test(after);
+};
 
 /**
  * Patient-doctor chat (D-30). Both sides know each other and the text is stored encrypted; what is removed here is lost for
@@ -143,8 +160,13 @@ export function scrubPII(text: string, maxLength: number | null = MAX_LENGTH): s
         .replace(NUMERIC_DATE, (match, first, _separator, second) => validDay(first, second) ? "[REDACTED_DATE]" : match)
         .replace(WRITTEN_DATE, "[REDACTED_DATE]")
         .replace(NAME_LABEL, scrubName)
-        .replace(NAME_AFTER_SIGN, (match, sign, name) => NOT_A_PERSON.test(name) || isMedical(name) || isMedicineWord(foldWord(name.split(' ')[0])) ? match : `${sign}[REDACTED_NAME]`)
-        .replace(DE_ADDRESS, "[REDACTED_ADDRESS]").replace(DE_ADDRESS_OTHER, "[REDACTED_ADDRESS]").replace(DE_ADDRESS_AFTER_SIGN, "$1[REDACTED_ADDRESS]")
+        .replace(NAME_AFTER_SIGN, (match, sign: string, name: string, _offset: number, whole: string) => NOT_A_PERSON.test(name)
+            // "im" is "I'm" in English and "in the" in German: "Schmerzen im Knie Ellenbogen".
+            || /^(?:i['’]?m|i am|je suis|ich bin|soy),? $/i.test(sign) && isSymptom(name) || /^im $/i.test(sign) && guessLanguage(whole) === 'de' || isMedical(name) || isMedicineWord(foldWord(name.split(' ')[0])) ? match : `${sign}[REDACTED_NAME]`)
+        .replace(DE_ADDRESS, "[REDACTED_ADDRESS]")
+        .replace(DE_ADDRESS_OTHER, (match, offset: number, whole: string) => isStreet(match, whole, offset + match.length) ? "[REDACTED_ADDRESS]" : match)
+        .replace(DE_ADDRESS_AFTER_SIGN, (match, sign: string, offset: number, whole: string) =>
+            isStreet(match.slice(sign.length), whole, offset + match.length) ? `${sign}[REDACTED_ADDRESS]` : match)
         .replace(FR_ADDRESS, "[REDACTED_ADDRESS]").replace(ES_ADDRESS, "[REDACTED_ADDRESS]")
         .replace(EN_CAPITALISED, "[REDACTED_ADDRESS]").replace(EN_LOWER, "[REDACTED_ADDRESS]")
         .replace(IP_ADDR, "[REDACTED_IP]")
@@ -165,10 +187,14 @@ const wordsOf = (text: string) => (text.match(/[\p{L}'’]+/gu) ?? []).map(foldW
 /** Words that are no name although they start with a capital: the listed ones and every word of the approved knowledge. */
 const KNOWN_WORDS = new Set([...capitalised.words.flatMap(wordsOf), ...assistantKnowledge.entries.flatMap(entry => wordsOf([entry.title, entry.text, ...entry.keywords].join(' ')))]);
 const MEDICAL_WORDS = new Set(capitalised.medical.flatMap(wordsOf));
-/** Conditions share endings that names do not. */
+/** Conditions share endings that names do not */
 const MEDICAL_ENDING = /(?:itis|osis|aemia|emia|pathy|algia|plegia|paresis|ectomy|uria|rrhag\w*|rrh(?:o)?ea|penia|trophy|cardial|itide|cardia|spasm|thorax|carcinoma|melanoma|lymphoma|glioma|sarcoma|hematoma|haematoma)$/;
 /** Losing "Aortic Dissection" is worse than keeping a name: a run with a medical word stays as typed (M3). */
 const isMedical = (run: string) => wordsOf(run).some(word => MEDICAL_WORDS.has(word) || (word.length >= 6 && MEDICAL_ENDING.test(word)));
+/** Symptoms and German compounds ("Zwischenblutung"). They keep a run only where nothing says that a person is meant: "Frau Wunde" is a name. */
+const SYMPTOM_WORDS = new Set(capitalised.symptoms.flatMap(wordsOf));
+const SYMPTOM_ENDING = /(?:schmerz(?:en)?|blutung(?:en)?|schwangerschaft|entzundung(?:en)?|infarkt|anfalle?|druck|krampfe?|vergiftung|infektion(?:en)?|krankheit|erkrankung|storung(?:en)?|versagen|schwache|schwindel|fieber|lahmung|schwellung|ausschlag|allergie|tabletten?|wunde|anstiege?)$/;
+const isSymptom = (run: string) => wordsOf(run).some(word => SYMPTOM_WORDS.has(word) || (word.length >= 6 && SYMPTOM_ENDING.test(word)));
 const AFTER_I_AM = new Set(wordsOf(capitalised.afterIAm));
 const known = (word: string) => KNOWN_WORDS.has(foldWord(word)) || KNOWN_WORDS.has(foldWord(word).replace(/s$/, ''));
 /** A lower-case word that is plainly no name: listed, or with the ending of an adverb, adjective or participle. */
@@ -176,10 +202,11 @@ const ordinary = (word: string) => known(word) || AFTER_I_AM.has(foldWord(word))
 
 const CAP = `\\p{Lu}(?:[\\p{Ll}'’-]|\\p{Lu}(?=\\p{Ll}))+`;
 const FULL_NAME = `${CAP}(?: (?:(?:${PARTICLES}) ){0,2}${CAP}){1,3}`;
-const CAP_RUN = new RegExp(`(?<![\\p{L}\\d_[])${CAP}(?: (?:(?:${PARTICLES}) ){0,2}${CAP})+(?![\\p{L}\\d_])`, 'gu');
+// Never from the middle of "Aa-Bb-Cc", but after "d'": trying every part of a long chain would take seconds.
+const CAP_RUN = new RegExp(`(?<![\\p{L}\\d_[]|\\p{L}-|\\p{L}{2}['’])${CAP}(?: (?:(?:${PARTICLES}) ){0,2}${CAP})+(?![\\p{L}\\d_])`, 'gu');
 /** "hier schreibt Hiltrud Eschenbacher", "Guten Tag, Eva Beispiel,", "Mit freundlichen Grüßen Eva Beispiel": also in German. */
 const NAME_INTRODUCED = new RegExp(`(?<![\\p{L}\\d])((?:hier (?:schreibt|ist|spricht)|[Hh]allo|[Gg]uten (?:[Tt]ag|[Mm]orgen|[Aa]bend)|[Gg]r(?:ü|ue)(?:ß|ss)en?|[Gg]ru(?:ß|ss))[,!]?\\s+)(${FULL_NAME})(?![\\p{L}\\d])`, 'gu');
-const NAME_HERE = new RegExp(`(?<![\\p{L}\\d])(${FULL_NAME})( (?:here|hier|speaking|ici|aqu[ií])(?![\\p{L}\\d]))`, 'gu');
+const NAME_HERE = new RegExp(`(?<![\\p{L}\\d]|\\p{L}-|\\p{L}{2}['’])(${FULL_NAME})( (?:here|hier|speaking|ici|aqu[ií])(?![\\p{L}\\d]))`, 'gu');
 const LOWER_NAME_HERE = /(?<=^|[.!?,;\n]\s*)(\p{Ll}{2,} \p{Ll}{2,})( here(?=\s*(?:[,.!?;\n]|$)))/gu;
 const TITLED_NAME = new RegExp(`(?<![\\p{L}\\d])((?:Mr|Mrs|Ms|Miss|Dr|Prof|Doctor|Doktor|Docteur|Doctora|Dra|Herr|Frau|Madame|Monsieur|Mme|Se[nñ]ora?|Sra?)\\.? )((?:(?:${PARTICLES}) ){0,2}${CAP}(?: ${CAP}){0,2})(?![\\p{L}\\d])`, 'gu');
 const DOCTOR_IS = new RegExp(`(?<![\\p{L}\\d])((?:[Dd]octor|[Tt]herapist|[Nn]urse|[Ss]urgeon|[Dd]entist|[Aa]rzt|[ÄäAa]rztin|[Mm][eé]decin|[Mm][eé]dico)(?:['’]s name)? (?:is|named|called|ist|hei(?:ß|ss)t|est|es|se llama) )(${CAP}(?: ${CAP})?)(?![\\p{L}\\d])`, 'gu');
@@ -205,7 +232,7 @@ function scrubRun(run: string): string {
         return [words.slice(0, medicine), words.slice(medicine + 1)].map(rest => rest.length > 1 ? scrubRun(rest.join(' ')) : rest.join(' '))
             .reduce((before, after) => [before, words[medicine], after].filter(Boolean).join(' '));
     }
-    if (isMedical(run)) return run;
+    if (isMedical(run) || isSymptom(run)) return run;
     const parts = run.split(' '), out: string[] = [];
     let name: string[] = [];
     const close = () => {
