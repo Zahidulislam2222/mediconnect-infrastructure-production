@@ -12,7 +12,7 @@ from typing import Dict, Any, Optional
 from fastapi import APIRouter, Depends, Query, HTTPException
 from boto3.dynamodb.conditions import Attr
 
-from middleware.auth import require_admin
+from middleware.auth import admin_region, require_admin
 from utils.dynamo import get_table, TABLE_AUDIT
 from utils.audit import write_audit_log
 
@@ -53,7 +53,7 @@ def _cursor(start_key: str) -> tuple[str, str]:
 
 @router.get("/logs")
 async def get_audit_logs(
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     actor_id: Optional[str] = Query(None, description="Filter by actor ID"),
     action: Optional[str] = Query(None, description="Filter by action type"),
     limit: int = Query(50, ge=1, le=200),
@@ -115,7 +115,7 @@ async def get_audit_action_types(
 @router.get("/logs/user/{user_id}")
 async def get_user_audit_trail(
     user_id: str,
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     limit: int = Query(100, ge=1, le=500),
     admin: Dict[str, Any] = Depends(require_admin),
 ):

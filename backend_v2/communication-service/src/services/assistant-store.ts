@@ -5,7 +5,6 @@ import { getRegionalClient } from '../../../shared/aws-config';
 import { safeError } from '../../../shared/logger';
 import { AssistantSettings, setting } from '../../../shared/settings';
 import { subscriptionsTable } from '../../../shared/subscription';
-import { scrubPII } from '../utils/fhir-mapper';
 
 const TABLE_CHAT_SESSIONS = setting("TABLE_CHAT_SESSIONS");
 const TABLE_CHATBOT_USAGE = setting("TABLE_CHATBOT_USAGE");
@@ -14,7 +13,8 @@ const DAY_SECONDS = 24 * 60 * 60;
 export interface PlanLimits { messages: number; tokens: number }
 export interface Usage { messagesUsed?: number; tokensUsed?: number }
 export interface HistoryMessage { role: string; content: string }
-export interface StoredTurn { sessionId: string; patientId: string; startedAt: number; question: string; answer: string; intent: string; cached: boolean }
+/** `question` is scrubbed by the caller: what a person typed is never stored as typed. Without `answer` the person saw a fixed text. */
+export interface StoredTurn { sessionId: string; patientId: string; startedAt: number; question: string; answer?: string; intent: string; cached: boolean }
 
 export interface AssistantStore {
     /** The patient's effective plan id; anything unknown or unreadable is "free". */
@@ -110,6 +110,7 @@ export function createAssistantStore(region: string, settings: Pick<AssistantSet
                 ScanIndexForward: false,
                 Limit: limit,
             }));
+            // Rows from before 2026-12-23 hold the typed text in `content` and a scrubbed copy.
             return (Items ?? []).map((item: any) => ({ role: item.role, content: item.scrubbedContent || item.content })).reverse();
         },
 
@@ -123,8 +124,8 @@ export function createAssistantStore(region: string, settings: Pick<AssistantSet
                     try {
                         // Both rows or none, and never over an existing row, whoever it belongs to.
                         await db.send(new TransactWriteCommand({ TransactItems: [
-                            put({ ...shared, messageIndex, role: 'user', content: turn.question, scrubbedContent: scrubPII(turn.question) }),
-                            put({ ...shared, messageIndex: messageIndex + 1, role: 'assistant', content: turn.answer, intent: turn.intent, cached: turn.cached }),
+                            put({ ...shared, messageIndex, role: 'user', content: turn.question }),
+                            ...(turn.answer === undefined ? [] : [put({ ...shared, messageIndex: messageIndex + 1, role: 'assistant', content: turn.answer, intent: turn.intent, cached: turn.cached })]),
                         ] }));
                         return;
                     } catch (err: any) {

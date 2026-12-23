@@ -99,11 +99,13 @@ test('Patient profile read: own record before verification, other records still 
       // Review 4 F1: the erasure review records hold the reviewing administrator's id as well.
       erasureApproval: { requestId: 'r1', decision: 'REFUSED', reviewedBy: 'admin-3', reviewedAt: '2026-12-01T00:00:00Z' },
       erasureReviews: [{ requestId: 'r1', decision: 'REFUSED', reviewedBy: 'admin-4' }] },
-    'test-verified': { patientId: 'test-verified', name: 'enc-name', isIdentityVerified: true } };
+    'test-verified': { patientId: 'test-verified', name: 'enc-name', isIdentityVerified: true, suspendReason: 'text of an administrator' } };
   let doctorApproved = false, relationship = false; const reads = []; const audits = [];
   mock.method(aws, 'getRegionalClient', () => ({ send: async command => {
     const { TableName, Key } = command.input;
-    if (command.constructor.name === 'QueryCommand') return { Items: relationship ? [{ appointmentId: 'a1' }] : [] };
+    // Only the care link counts: a former doctor still has a row of the visit that was missed or refunded.
+    if (command.constructor.name === 'QueryCommand') return { Items: [{ appointmentId: 'a1', status: 'CANCELLED_NO_SHOW' }] };
+    if (Key.PK) return { Item: relationship ? { relationship: 'isTreatedBy' } : undefined };
     if (Key.doctorId) return { Item: doctorApproved ? { verificationStatus: 'APPROVED' } : { verificationStatus: 'PENDING' } };
     reads.push(Key.patientId); return { Item: rows[Key.patientId] ? { ...rows[Key.patientId] } : undefined };
   } }));
@@ -150,15 +152,14 @@ test('Patient profile read: own record before verification, other records still 
     user = { region: 'US' };
     assert.equal((await read('undefined')).status, 403, 'a requester without an id never gets the own-record path');
     user = { id: 'test-unverified', region: 'US', isDoctor: true };
-    const doctorOwn = await read('test-unverified'); assert.equal(doctorOwn.status, 403, 'doctor reading its own id still meets the doctor gate');
-    assert.match((await doctorOwn.json()).error, /Doctor not verified/);
+    assert.equal((await read('test-unverified')).status, 200, 'a doctor who is also a patient reads their own patient record');
     user = { id: 'test-doctor', region: 'US', isDoctor: true };
-    const unapproved = await read('test-verified'); assert.equal(unapproved.status, 403);
-    assert.match((await unapproved.json()).error, /Doctor not verified/);
+    relationship = true; assert.equal((await read('test-verified')).status, 403, 'a doctor who is not approved'); relationship = false;
     doctorApproved = true;
-    assert.equal((await read('test-verified')).status, 403, 'approved doctor without a relationship');
+    assert.equal((await read('test-verified')).status, 403, 'an approved doctor without a care link, although a missed visit exists');
     relationship = true;
-    assert.equal((await read('test-verified')).status, 200, 'approved doctor with a relationship');
+    const treated = await read('test-verified'); assert.equal(treated.status, 200, 'approved doctor with a care link');
+    assert.equal('suspendReason' in await treated.json(), false, 'what an administrator wrote stays internal');
   } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
 });
 

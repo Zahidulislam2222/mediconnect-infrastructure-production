@@ -2,7 +2,7 @@ import { createStripeClient } from '../providers/stripe';
 import { Request, Response } from 'express';
 import Stripe from 'stripe';
 import { getRegionalClient, getSSMParameter } from '../../../shared/aws-config';
-import { TransactWriteCommand, GetCommand, PutCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { TransactWriteCommand, DeleteCommand, GetCommand, PutCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { createHash } from 'crypto';
 import { pushRevenueToBigQuery, pushAppointmentToBigQuery } from './billing.controller';
 import { writeAuditLog } from '../../../shared/audit';
@@ -18,7 +18,8 @@ import { TABLE_NAMES, requiredResourceName, setting, getWebhookSettings, STRIPE_
 import { REFUND_NOTICES, REFUND_WEBHOOK_COPY, type RefundStatus } from '../content/cancellation';
 import { MANUAL_REFUND_LEDGER_STATUS, refundBillId } from '../cancellation-policy';
 import { notifyPatient, patientContactEmail } from '../patient-contact';
-import { BOOKING_PAYMENT_PROCESSING, PAYABLE_BILL_STATUSES } from '../../../shared/billing-status';
+import { BOOKING_PAYMENT_PROCESSING, PAYABLE_BILL_STATUSES, isCollectedFee } from '../../../shared/billing-status';
+import { returnUnbookedPayment } from '../unbooked-payment';
 import { DISPENSED_STATUSES, DISPENSE_EVIDENCE, lastHandover, observedPrescriptionCondition } from '../../../shared/prescription-handover';
 import { findPrescriptionBills } from '../../../shared/prescription-ledger';
 
@@ -109,7 +110,9 @@ export const handleStripeWebhook = async (req: Request, res: Response) => {
         if (event.type === 'payment_intent.succeeded') {
             const paymentIntent = event.data.object as Stripe.PaymentIntent;
             safeLog(`Payment Captured: ${paymentIntent.id} in region ${region}`);
-            await handlePaymentSuccess(paymentIntent, regionalDb, region);
+            await handlePaymentSuccess(paymentIntent, regionalDb, region, stripe);
+        } else if (event.type === 'payment_intent.canceled') {
+            await handlePaymentCanceled(event.data.object as Stripe.PaymentIntent, regionalDb);
         } else if (event.type === 'payment_intent.payment_failed') {
             await handlePaymentFailure(event.data.object as Stripe.PaymentIntent, regionalDb, region);
         } else if (event.type === 'charge.refunded') {
@@ -303,7 +306,22 @@ async function handlePaymentFailure(paymentIntent: Stripe.PaymentIntent, regiona
     }
 }
 
-async function handlePaymentSuccess(paymentIntent: Stripe.PaymentIntent, regionalDb: any, region: string) {
+/** A booking hold that ended without taking money (it expired, or its release was not recorded): the open row goes. */
+async function handlePaymentCanceled(paymentIntent: Stripe.PaymentIntent, regionalDb: any) {
+    const { billId } = paymentIntent.metadata || {};
+    if (!billId) return;
+    try {
+        await regionalDb.send(new DeleteCommand({
+            TableName: requiredResourceName('TABLE_TRANSACTIONS'), Key: { billId },
+            ConditionExpression: '#s = :processing AND paymentIntentId = :pid', ExpressionAttributeNames: { '#s': 'status' },
+            ExpressionAttributeValues: { ':processing': BOOKING_PAYMENT_PROCESSING, ':pid': paymentIntent.id },
+        }));
+    } catch (error) {
+        if ((error as { name?: string })?.name !== 'ConditionalCheckFailedException') throw error;
+    }
+}
+
+async function handlePaymentSuccess(paymentIntent: Stripe.PaymentIntent, regionalDb: any, region: string, stripe: Stripe) {
     const { billId, referenceId, type, pharmacyId } = paymentIntent.metadata || {};
 
     if (!billId) {
@@ -325,6 +343,8 @@ async function handlePaymentSuccess(paymentIntent: Stripe.PaymentIntent, regiona
         safeLog(`Idempotency Check: Transaction ${billId} is already PAID. Skipping.`);
         return; // STOP EXECUTION HERE
     }
+
+    if (existingTxItem?.status === BOOKING_PAYMENT_PROCESSING && await returnUnbookedPayment(stripe.refunds, regionalDb, existingTxItem, paymentIntent.id)) return;
 
     const timestamp = new Date().toISOString();
     const transactItems: any[] = [];
@@ -469,6 +489,7 @@ async function handlePaymentSuccess(paymentIntent: Stripe.PaymentIntent, regiona
                             ExpressionAttributeValues: { ':s': 'PAID', ':pid': paymentIntent.id, ':now': timestamp,
                                 ':reason': 'APPOINTMENT_NOT_PAYABLE', ...PAYABLE_BILL_VALUES },
                         }));
+                        safeError(`[WEBHOOK] Payment ${billId} received for a visit that is not awaiting payment; refund review required`);
                     } catch (reviewError: unknown) {
                         if ((reviewError as { name?: string })?.name !== 'ConditionalCheckFailedException') throw reviewError;
                     }
@@ -680,6 +701,8 @@ async function flushRefundAnalytics(regionalDb: any, billId: string, pending: Pe
 }
 
 async function handleChargeRefunded(charge: Stripe.Charge, regionalDb: any, region: string, eventCreated?: number) {
+    // Releasing a hold is reported as a refund of a charge that was never captured: no money moved, nothing to record.
+    if (charge.captured === false) return;
     const billId = charge.metadata?.billId;
     const patientId = charge.metadata?.patientId;
 
@@ -713,7 +736,9 @@ async function handleChargeRefunded(charge: Stripe.Charge, regionalDb: any, regi
     // events for one charge cannot both claim it; the row is recorded on the bill as refundAnalyticsPending in the same
     // write, loaded right after, and cleared. A crash or load failure leaves it pending for the next delivery.
     const newlyRefundedMinor = (charge.amount_refunded || 0) - (typeof previousLedgerAmount === 'number' ? previousLedgerAmount : 0);
-    const pendingAnalytics = billId && newlyRefundedMinor > 0 ? {
+    // A booking fee that never counted as income (no visit) has nothing to take back.
+    const counted = ledger?.type !== 'BOOKING_FEE' || isCollectedFee(ledger);
+    const pendingAnalytics = billId && newlyRefundedMinor > 0 && counted ? {
         ref: `refunded-to:${charge.amount_refunded}`, amountMinor: newlyRefundedMinor,
         status: partial ? 'PARTIALLY_REFUNDED' : 'REFUNDED',
         // Review 4 nit: Stripe's event time (when the refund happened), not when a retry was first processed.

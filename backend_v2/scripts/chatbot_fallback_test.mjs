@@ -7,7 +7,6 @@ import dns from 'node:dns';
 import { createRequire } from 'node:module';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
-import Module from 'node:module';
 import { holds } from './fixtures/dynamodb-conditions.mjs';
 
 for (const line of (await readFile(new URL('../.env.example', import.meta.url), 'utf8')).split(/\r?\n/)) {
@@ -30,11 +29,8 @@ const { modelRouter } = require('./dist/communication-service/src/utils/model-ro
 const { AIUnavailableError } = require('./dist/communication-service/src/utils/clinical-assessment.js');
 const { answerCacheKey } = require('./dist/communication-service/src/services/assistant-turn.js');
 const { markAiReservation } = require('./dist/communication-service/src/utils/ai-provider.js');
-// The answer cache: an in-memory stand-in for the optional Redis client.
+const redis = require('./dist/shared/redis.js');
 const answerCache = new Map();
-const load = Module._load;
-Module._load = (name, ...rest) => name === 'redis' ? { createClient: () => ({ connect: async () => {},
-  get: async key => answerCache.get(key) ?? null, setEx: async (key, _ttl, value) => { answerCache.set(key, value); } }) } : load(name, ...rest);
 const chatbot = require('./dist/communication-service/src/controllers/chatbot.controller.js');
 
 const { app: serviceApp } = require('./dist/communication-service/src/index.js'); // exported without starting it
@@ -135,7 +131,7 @@ for (const [label, reserveFirst] of [['refused before reserving', false], ['rese
       assert.equal(status, 200);
       assert.match(body.message, /temporarily unavailable/);
       assert.equal(world.routed.includes('validation'), false, 'no billed validation of a fallback text');
-      assert.equal(world.writes.some(write => write.table === process.env.TABLE_CHAT_SESSIONS), false, 'fallback text not saved to the session history');
+      assert.deepEqual(world.writes.filter(write => write.table === process.env.TABLE_CHAT_SESSIONS).map(write => [write.item.role, write.item.content]), [['user', 'How do I book an appointment with a doctor?']], 'the question is saved, the fallback text is not');
       assert.equal(world.usageRow('test-patient').messagesUsed, reserveFirst ? 1 : 0, 'claimed before the model call; given back only if nothing reserved');
       if (!reserveFirst) assert.equal(world.usageRow('test-patient').tokensUsed, 0, 'the token reservation is given back too');
       assert.equal(body.remaining, reserveFirst ? 9 : 10);
@@ -164,13 +160,12 @@ test('real local HTTP: 20 concurrent requests of one user (limit 10) -> at most 
   }
 });
 
-test('T8-58: concurrent cached answers are claimed too: 20 requests, limit 10, count exactly 10', async t => {
-  process.env.REDIS_URL = 'redis://cache.example.invalid'; // served by the in-memory stand-in above
-  t.after(() => { process.env.REDIS_URL = ''; });
+test('T8-58: concurrent cached answers are claimed too: 20 requests, limit 10, count exactly 10', async () => {
   const question = 'How do I book an appointment with a doctor?';
   for (const [label, message, intent] of [['cached', question, 'action']]) {
     answerCache.set(`chatbot:${answerCacheKey('US', question)}`, JSON.stringify({ message: 'Cached synthetic answer', sources: [] }));
     const world = await harness({ user: PATIENT, route: async () => assert.fail('no model call') });
+    mock.method(redis, 'isRedisConnected', () => true); mock.method(redis, 'getRedisClient', () => ({ get: async key => answerCache.get(key) ?? null }));
     try {
       const results = await Promise.all(Array.from({ length: 20 }, () => world.send(message, 'test-session')));
       assert.deepEqual(tally(results), { 200: 10, RATE_LIMIT_EXCEEDED: 10 }, label);

@@ -29,7 +29,11 @@ Implemented in `backend_v2/communication-service` and tested locally; [release s
 5. An answer is withheld when it names no approved source, states a dose that the approved entries do not contain, gives advice about a medicine, claims an action in the account (the assistant has no such tool), or when the second check fails or could not run.
 6. Every refusal, failure and withheld answer still says where to turn in an emergency.
 
-Limits: word lists miss some wording, which is why step 6 exists; the emergency texts have no clinician's sign-off yet; use with real patients needs that sign-off and the legal prerequisites below. The assistant is a help tool, not an emergency service.
+## Symptom checker: how a result is made
+
+Same steps 1 to 3 and the same daily allowance. The model then only chooses one of six results: emergency, self-harm, see a doctor today, see a doctor soon, look after yourself for now, or not enough information. Every sentence a person reads, also in the report file, is fixed text in the four languages and carries the emergency line. The model's own words are never shown, so it cannot name an illness or a medicine. What the person wrote is not sent to analytics.
+
+Limits of both: word lists miss some wording, which is why step 6 exists; the emergency texts have no clinician's sign-off yet; use with real patients needs that sign-off and the legal prerequisites below. The assistant is a help tool, not an emergency service.
 
 ## Evaluation and acceptance
 

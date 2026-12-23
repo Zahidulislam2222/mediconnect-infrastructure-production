@@ -15,9 +15,11 @@ export function holds(row, expression, names = {}, values = {}) {
     if (parts) return op === 'OR' ? parts.some(p => holds(row, p, names, values)) : parts.every(p => holds(row, p, names, values));
   }
   if (expression.startsWith('(') && expression.endsWith(')')) return holds(row, expression.slice(1, -1), names, values);
-  const resolve = key => row?.[names[key] ?? key];
+  const resolve = key => key.split('.').reduce((at, step) => at?.[names[step] ?? step], row);
   let m = expression.match(/^attribute_(not_)?exists\(([^)]+)\)$/);
   if (m) return m[1] ? resolve(m[2]) === undefined : resolve(m[2]) !== undefined;
+  m = expression.match(/^(\S+) IN \(([^)]*)\)$/i);
+  if (m) return m[2].split(',').some(value => resolve(m[1]) !== undefined && resolve(m[1]) === values[value.trim()]);
   m = expression.match(/^(\S+)\s*(<>|<=|>=|=|<|>)\s*(:\w+)$/);
   if (!m) throw new Error(`Unsupported DynamoDB condition: ${expression}`);
   const left = resolve(m[1]), right = values[m[3]];

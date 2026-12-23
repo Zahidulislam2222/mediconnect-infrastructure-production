@@ -1,14 +1,18 @@
-fastapi==0.110.0
-uvicorn==0.29.0
-pydantic==2.6.4
-python-multipart==0.0.9
+fastapi==0.135.1
+# Pinned too: fastapi alone would take any later version than the tested one
+starlette==1.0.0
+uvicorn==0.42.0
+pydantic==2.12.5
+python-multipart==0.0.22
 pydicom==2.4.4
 pynetdicom==2.0.2
 numpy==1.26.4
 opencv-python-headless==4.9.0.80
 boto3==1.34.69
 # Security Fix: JWT auth middleware dependencies (matches Node.js aws-jwt-verify pattern)
-python-jose[cryptography]==3.3.0
-httpx==0.27.0
+python-jose[cryptography]==3.5.0
+# Used by python-jose; pinned to the tested version, as in admin-service
+cryptography==46.0.7
+httpx==0.28.1
 # Distributed rate limiting (optional — falls back to in-memory if unavailable)
 redis==5.0.3

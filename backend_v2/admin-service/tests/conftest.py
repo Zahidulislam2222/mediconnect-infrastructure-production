@@ -39,7 +39,7 @@ def no_live_aws(monkeypatch, tmp_path):
 
 @pytest.fixture
 def client():
-    """FastAPI test client. Each test calls from its own address: the service allows 100 requests per address and 15 minutes."""
+    """FastAPI test client. Each test calls from its own address: the service limits the requests per address and 15 minutes."""
     return TestClient(app, client=(f"test-client-{next(_client_numbers)}", 50000))
 
 

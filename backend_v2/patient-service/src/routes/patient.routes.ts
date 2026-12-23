@@ -19,7 +19,7 @@ import multer from 'multer';
 
 // 🟢 BOTH MIDDLEWARES IMPORTED HERE
 import { authMiddleware, requireMFA } from '../middleware/auth.middleware';
-import { requireIdentityVerification } from '../middleware/verification.middleware';
+import { refuseSuspended, requireIdentityVerification } from '../middleware/verification.middleware';
 import { ownExportLimiter, requirePatientAccount } from '../middleware/self-service-privacy';
 import { writeAuditLog } from '../../../shared/audit';
 import { getConsent, updateConsent, withdrawConsent } from '../modules/gdpr/consent.controller';
@@ -265,8 +265,9 @@ router.put('/care-plans/:carePlanId', validate({ body: UpdateCarePlanBody }), up
 // ==========================================
 // 🔵 14. BLUE BUTTON 2.0 (CMS)
 // ==========================================
-router.get('/bluebutton/authorize', startBlueButtonAuth);
-router.get('/bluebutton/callback', handleBlueButtonCallback);
+// Reads by method, but they link a new account.
+router.get('/bluebutton/authorize', refuseSuspended, startBlueButtonAuth);
+router.get('/bluebutton/callback', refuseSuspended, handleBlueButtonCallback);
 router.get('/bluebutton/patient/:patientId', getBlueButtonPatient);
 router.get('/bluebutton/eob/:patientId', getBlueButtonEOB);
 router.get('/bluebutton/coverage/:patientId', getBlueButtonCoverage);

@@ -30,7 +30,9 @@ import axios from 'axios';
 import { publishEvent, EventType } from '../../../shared/event-bus';
 import { TABLE_NAMES, regionalBucket, requiredEnv, requiredResourceName, setting, getPrivacySettings, getPrivacyAnalyticsSettings } from '../../../shared/settings';
 import { PATIENT_ROWS_TABLES, allItems, patientRowsCommand, patientRowsTableName, rowPrimaryKey } from '../../../shared/patient-data-tables';
-import { ERASED_MARKER } from '../../../shared/erasure';
+import { ACCOUNT_CLOSING, ERASED_MARKER, PATIENT_NOT_ERASED, patientErasureConfirmed } from '../../../shared/erasure';
+import { ACCOUNT_SUSPENDED, isPatientSuspended } from '../../../shared/account-status';
+import { requirePatientClinicalAccess } from '../../../shared/patient-access-http';
 import { ageInYears } from '../../../shared/patient-age';
 
 // Shared Clients
@@ -296,8 +298,16 @@ async function decryptOwnFields(row: Record<string, any>, region: string): Promi
     Object.assign(row, await decryptPHI(stored, region));
 }
 
-/** Admin ids the admin service records on a patient row (suspend/reactivate); never returned (Phase 4 review 2 #4). */
+/**
+ * What the admin service records on a patient row (suspend/reactivate): the administrators' ids (Phase 4 review 2 #4) and
+ * their free text about the person (T8-79). Never part of a profile answer; the person's own export keeps the text.
+ */
 const ADMIN_ID_FIELDS = ['suspendedBy', 'reactivatedBy'] as const;
+function forReader<T extends Record<string, any>>(row: T): T {
+    const copy: Record<string, any> = { ...withoutAdminIds(row) };
+    delete copy.suspendReason;
+    return copy as T;
+}
 function withoutAdminIds<T extends Record<string, any> | undefined>(row: T): T {
     if (!row) return row;
     const copy: Record<string, any> = { ...row };
@@ -356,7 +366,7 @@ export const getProfile = catchAsync(async (req: Request, res: Response) => {
         ipAddress: req.ip
     });
 
-    res.json(withoutAdminIds(response.Item));
+    res.json(forReader(response.Item));
 });
 
 /**
@@ -462,10 +472,15 @@ export const updateProfile = catchAsync(async (req: Request, res: Response) => {
         TableName: CONFIG.DYNAMO_TABLE,
         Key: { patientId: requestedId },
         UpdateExpression: "SET " + parts.join(", "),
-        ExpressionAttributeNames: names,
-        ExpressionAttributeValues: values,
+        ConditionExpression: PATIENT_NOT_ERASED.condition,
+        ExpressionAttributeNames: { ...names, ...PATIENT_NOT_ERASED.names },
+        ExpressionAttributeValues: { ...values, ...PATIENT_NOT_ERASED.values },
         ReturnValues: "ALL_NEW"
-    }));
+    })).catch((error: any) => {
+        if (error?.name === 'ConditionalCheckFailedException') return undefined;
+        throw error;
+    });
+    if (!response) return res.status(403).json(ACCOUNT_CLOSING);
 
     await writeAuditLog(requesterId, requestedId, "UPDATE_PROFILE", "Patient profile updated", {
         region, ipAddress: req.ip
@@ -477,7 +492,7 @@ export const updateProfile = catchAsync(async (req: Request, res: Response) => {
     const profile: Record<string, any> = { ...response.Attributes };
     // The change is saved: when the values cannot be read back now, the answer leaves the profile out rather than fail.
     const readable = await decryptOwnFields(profile, region).then(() => true, () => false);
-    res.json({ message: "Profile updated successfully", ...(readable ? { profile: withoutAdminIds(profile) } : {}) });
+    res.json({ message: "Profile updated successfully", ...(readable ? { profile: forReader(profile) } : {}) });
 });
 
 /**
@@ -498,12 +513,16 @@ export const verifyIdentity = catchAsync(async (req: Request, res: Response) => 
 
     const userCheck = await dynamicDb.send(new GetCommand({
         TableName: targetTable,
-        Key: { patientId: userId }
+        Key: { patientId: userId },
+        ConsistentRead: true
     }));
 
     if (!userCheck.Item) {
         return res.status(401).json({ error: "Security Alert: Account no longer exists." });
     }
+    // A sign-in from before an erasure stays valid until it expires; it must not put a photo and an identity back.
+    if (patientErasureConfirmed(userCheck.Item)) return res.status(403).json(ACCOUNT_CLOSING);
+    if (isPatientSuspended(userCheck.Item)) return res.status(403).json(ACCOUNT_SUSPENDED);
 
     // 🟢 HIPAA/GDPR FIX: Strict Pathing & Auto-Delete Tags
     const idCardKey = `patient/${userId}/id_card.jpg`;
@@ -513,14 +532,16 @@ export const verifyIdentity = catchAsync(async (req: Request, res: Response) => 
     const regionalRek = getRegionalRekognitionClient(region);
     const bucketName = regionalBucket(CONFIG.BUCKET_NAME, region);
 
+    const stored: { Key: string; VersionId?: string }[] = [];
     if (idImage) {
-        await regionalS3.send(new PutObjectCommand({
+        const { VersionId } = await regionalS3.send(new PutObjectCommand({
             Bucket: bucketName,
             Key: idCardKey,
             Body: Buffer.from(idImage, 'base64'),
             ContentType: 'image/jpeg',
             Tagging: fileTags
         }));
+        stored.push({ Key: idCardKey, VersionId });
     }
 
     const compareCmd = new CompareFacesCommand({
@@ -535,23 +556,36 @@ export const verifyIdentity = catchAsync(async (req: Request, res: Response) => 
     }
 
     const selfieKey = `patient/${userId}/selfie_verified.jpg`;
-    await regionalS3.send(new PutObjectCommand({
+    const selfie = await regionalS3.send(new PutObjectCommand({
         Bucket: bucketName, Key: selfieKey,
         Body: Buffer.from(selfieImage, 'base64'), ContentType: 'image/jpeg'
     }));
+    stored.push({ Key: selfieKey, VersionId: selfie.VersionId });
 
-    await dynamicDb.send(new UpdateCommand({
+    const kept = await dynamicDb.send(new UpdateCommand({
         TableName: targetTable,
         Key: { patientId: userId },
         UpdateExpression: "set avatar = :a, isIdentityVerified = :v, identityStatus = :s, #g = :g, #res.#gen = :g",
+        ConditionExpression: PATIENT_NOT_ERASED.condition,
     ExpressionAttributeNames: { 
+        ...PATIENT_NOT_ERASED.names,
         "#g": "gender",
         "#res": "resource",
         "#gen": "gender"
     },
     ExpressionAttributeValues: { 
+        ...PATIENT_NOT_ERASED.values,
         ':a': selfieKey, ':v': true, ':s': "VERIFIED", ':g': gender }
-    }));
+    })).then(() => true, (error: any) => {
+        if (error?.name === 'ConditionalCheckFailedException') return false;
+        throw error;
+    });
+    if (!kept) {
+        // The erasure was approved while the photos were being checked, and it may already have passed the files: remove
+        // exactly the versions written here.
+        for (const file of stored) await regionalS3.send(new DeleteObjectCommand({ Bucket: bucketName, ...file }));
+        return res.status(403).json(ACCOUNT_CLOSING);
+    }
 
     await writeAuditLog(userId, userId, "IDENTITY_VERIFIED", "Patient AI facial biometric match successful", {
         region, ipAddress: req.ip
@@ -1424,55 +1458,19 @@ export const getPatientById = catchAsync(async (req: Request, res: Response) => 
     const requesterId = user?.id;
     const isDoctor = user?.isDoctor;
 
-    // A patient reading their own record skips the verified-requester gate (T8-27). A new patient has no row yet
-    // (404 lets the client register them), and an unverified one needs their own profile to reach identity
-    // verification. Every read of another person's record still passes the gate and the relationship check below.
-    const isOwnPatientRead = !isDoctor && Boolean(requesterId) && requestedId === requesterId;
-
-    // 🟢 SECURITY FIX: Manual Verification Gate
-    if (isOwnPatientRead) {
-        // Own record: no gate. The update route keeps requireIdentityVerification.
-    } else if (isDoctor) {
-        const docCheck = await dynamicDb.send(new GetCommand({
-            TableName: setting("DYNAMO_TABLE_DOCTORS"),
-            Key: { doctorId: requesterId }
-        }));
-        if (!docCheck.Item || docCheck.Item.verificationStatus !== 'APPROVED') {
-            return res.status(403).json({ error: "Compliance Block: Doctor not verified." });
-        }
-    } else {
-        const patCheck = await dynamicDb.send(new GetCommand({
-            TableName: CONFIG.DYNAMO_TABLE,
-            Key: { patientId: requesterId }
-        }));
-        if (!patCheck.Item || patCheck.Item.isIdentityVerified !== true) {
-            return res.status(403).json({ error: "Compliance Block: Patient not verified." });
-        }
-    }
-
+    // A patient reads their own record without the identity check (T8-27): a new patient has no row yet (404 lets the
+    // client register them), and an unverified one needs their own profile to reach the check.
     // 🟢 HIPAA ACCESS CONTROL: Only the Owner OR a Doctor with an active relationship
     if (requestedId !== requesterId) {
         if (!isDoctor) {
              return res.status(403).json({ error: "Unauthorized access to patient record." });
         }
 
-        // 🟢 HIPAA "Minimum Necessary" Rule: Check Clinical Relationship
-        const relationshipCheck = await dynamicDb.send(new QueryCommand({
-            TableName: setting("TABLE_APPOINTMENTS"),
-            IndexName: "PatientIndex", 
-            KeyConditionExpression: "patientId = :pid",
-            FilterExpression: "doctorId = :did AND #st <> :cancelled",
-            ExpressionAttributeNames: { "#st": "status" },
-            ExpressionAttributeValues: { 
-                ":pid": requestedId, 
-                ":did": requesterId, 
-                ":cancelled": "CANCELLED" 
-            }
-        }));
-
-        if (!relationshipCheck.Items || relationshipCheck.Items.length === 0) {
-            await writeAuditLog(requesterId, requestedId, "ILLEGAL_ACCESS_ATTEMPT", "Doctor attempted to view unassigned patient.", { region, role: 'doctor', ipAddress: req.ip });
-            return res.status(403).json({ error: "HIPAA Violation: You do not have an active clinical relationship with this patient." });
+        // The rule of the patient's other records: an approved doctor with a care link. Looking for a visit that was not
+        // cancelled let a doctor in whose only visit had been a no-show or was refunded, although the link was gone.
+        if (!await requirePatientClinicalAccess(req as any, res, requestedId)) {
+            await writeAuditLog(requesterId, requestedId, "ILLEGAL_ACCESS_ATTEMPT", "Doctor was refused a patient record.", { region, role: 'doctor', ipAddress: req.ip });
+            return;
         }
     }
 
@@ -1492,7 +1490,7 @@ export const getPatientById = catchAsync(async (req: Request, res: Response) => 
 
     await writeAuditLog(requesterId, requestedId, "READ_PATIENT_BY_ID", "Authorized medical record accessed", { region, role: isDoctor ? 'doctor' : 'patient' });
     // Review 3 #1: the same row as getProfile, so the same admin ids stay internal.
-    res.json(withoutAdminIds(response.Item));
+    res.json(forReader(response.Item));
 });
 
 /**

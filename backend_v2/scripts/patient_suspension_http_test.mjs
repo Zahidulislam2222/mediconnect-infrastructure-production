@@ -14,13 +14,22 @@ process.env.AWS_EC2_METADATA_DISABLED = 'true'; process.env.DYNAMO_TABLE = proce
 delete process.env.REDIS_URL;
 
 const ME = 'suspended-patient', APPOINTMENT = '00000000-0000-4000-8000-000000000001', later = new Date(Date.now() + 86400000).toISOString();
+// What each request then gets from its own handler with these stand-ins (no file, no provider, an empty table). A route that
+// stopped earlier, for whatever reason, would answer something else.
+const REACHED = {
+  booking: { open: [200, 404, 404, 200, 404, 404, 200], active: [404, 400, 404] },
+  patient: { open: [200, 200, 503, 202, 404], active: [503, 400, 201, 500, 200, 400] },
+  doctor: { open: [200, 200, 404, 200], active: [200, 200, 403, 200] },
+  communication: { open: [200, 403, 200], active: [503, 200, 503] },
+};
 const ROUTES = {
   booking: { routers: { '/': 'routes/booking.routes.js', '/subscriptions': 'routes/subscription.routes.js' },
     refused: [['POST', '/appointments', { patientId: ME, doctorId: 'd', timeSlot: later, paymentToken: 'pm_test' }], ['POST', '/subscriptions/create', { planId: 'plus', paymentMethodId: 'pm_test' }], ['POST', '/subscriptions/upgrade', { newPlanId: 'premium' }]],
     open: [['GET', `/appointments?patientId=${ME}`], ['PUT', '/appointments', { appointmentId: APPOINTMENT, patientArrived: true }], ['POST', '/appointments/cancel', { appointmentId: APPOINTMENT }],
       ['GET', `/billing?patientId=${ME}`], ['POST', '/billing/pay', { billId: 'b', patientId: ME, paymentMethodId: 'pm_test' }], ['POST', '/subscriptions/cancel', {}], ['GET', '/subscriptions/status']] },
   patient: { routers: { '/': 'routes/patient.routes.js' },
-    refused: [['PUT', `/patients/${ME}`, { name: 'New Name' }], ['POST', '/upload-scan', {}], ['POST', `/patients/${ME}/allergies`, { substance: 'peanut', patientId: ME }]],
+    refused: [['PUT', `/patients/${ME}`, { name: 'New Name' }], ['POST', '/upload-scan', {}], ['POST', `/patients/${ME}/allergies`, { substance: 'peanut', patientId: ME }],
+      ['POST', `/patients/${ME}/verify-identity`, { selfieImage: 'aGVsbG8=' }], ['GET', '/bluebutton/authorize'], ['GET', '/bluebutton/callback?code=x&state=y']],
     open: [['GET', `/patients/${ME}/allergies`], ['GET', '/me'], ['GET', '/me/export'], ['DELETE', '/me'], ['DELETE', '/me/consent']] },
   doctor: { routers: { '/': 'modules/clinical/clinical.routes.js' }, // the health record page of the website
     refused: ['request_upload', 'save_record_metadata', 'add_clinical_note', 'delete_record'].map(action => ['POST', '/ehr', { action, patientId: ME, fileName: 'x.pdf', fileType: 'application/pdf', fileSize: 10,
@@ -61,9 +70,11 @@ for (const [service, { routers, refused, open }] of Object.entries(ROUTES)) {
         writes = 0; const [code, answer] = await call(request), about = `${request[0]} ${request[1]} ${JSON.stringify(answer)}`;
         assert.deepEqual([code, answer.error], [403, 'ACCOUNT_SUSPENDED'], about); assert.ok(answer.message, about); assert.equal(writes, 0, about);
       }
-      for (const request of open) assert.notEqual((await call(request))[1].error, 'ACCOUNT_SUSPENDED', `${request[0]} ${request[1]}`);
-      status = 'ACTIVE';
-      for (const request of refused) assert.notEqual((await call(request))[1].error, 'ACCOUNT_SUSPENDED', `reactivated: ${request[0]} ${request[1]}`);
+      for (const [wanted, requests, when] of [[REACHED[service].open, open, 'suspended'], [REACHED[service].active, refused, 'reactivated']]) {
+        status = when === 'suspended' ? 'SUSPENDED' : 'ACTIVE';
+        const got = []; for (const request of requests) { const [code, answer] = await call(request); assert.notEqual(answer.error, 'ACCOUNT_SUSPENDED', `${when}: ${request[0]} ${request[1]}`); got.push(code); }
+        assert.deepEqual(got, wanted, when);
+      }
     } finally { await new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }); mock.restoreAll(); }
   });
 }

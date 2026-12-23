@@ -50,11 +50,12 @@ async function recordArrival(db: ReturnType<typeof getRegionalClient>, apt: Reco
 
 /**
  * Completes the visit the call belonged to. COMPLETED opens billing codes and the doctor's payout, so only a visit that is
- * still confirmed (and has started) or in progress gets it. False: it was cancelled, missed, refunded, not started yet or
+ * confirmed or in progress and has started gets it. False: it was cancelled, missed, refunded, not started yet or
  * already completed, and stays as it is. Any other database error is thrown.
  */
 async function completeVisit(db: ReturnType<typeof getRegionalClient>, apt: Record<string, any>): Promise<boolean> {
     const from = completableFrom(apt);
+    if (!from.length) return false; // before its start no status allows it
     try {
         await db.send(new UpdateCommand({
             TableName: appointmentsTable(), Key: { appointmentId: apt.appointmentId },

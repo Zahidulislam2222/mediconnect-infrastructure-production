@@ -22,6 +22,7 @@ const notifications = require('./dist/shared/notifications.js');
 const billing = require('./dist/booking-service/src/controllers/billing.controller.js');
 const logger = require('./dist/shared/logger.js');
 const kms = require('./dist/shared/kms-crypto.js');
+const provider = require('./dist/booking-service/src/providers/stripe.js');
 
 const WEBHOOK_SECRET = 'whsec_test_secret';
 const APPOINTMENTS = process.env.TABLE_APPOINTMENTS, BILLS = process.env.TABLE_TRANSACTIONS, EVENTS = process.env.TABLE_WEBHOOK_EVENTS;
@@ -38,7 +39,7 @@ function apply(item, expression, names = {}, values = {}) {
   }
 }
 
-function harness({ profile = { email: `phi:kms:${PATIENT_EMAIL}` }, failDecrypt = false, bill = null, withoutVisit = false } = {}) {
+function harness({ profile = { email: `phi:kms:${PATIENT_EMAIL}` }, failDecrypt = false, bill = null, withoutVisit = false, refund = async () => ({ status: 'succeeded' }) } = {}) {
   const rows = new Map();
   const put = (table, key, item) => rows.set(rowKey(table, key), structuredClone({ ...item, ...key }));
   const get = (table, key) => rows.get(rowKey(table, key));
@@ -51,7 +52,9 @@ function harness({ profile = { email: `phi:kms:${PATIENT_EMAIL}` }, failDecrypt 
   const errors = mock.method(logger, 'safeError', () => {});
   mock.method(logger, 'safeLog', () => {});
   mock.method(audit, 'writeAuditLog', async () => {});
-  mock.method(billing, 'pushRevenueToBigQuery', async () => {});
+  const revenue = mock.method(billing, 'pushRevenueToBigQuery', async () => {}), refunds = [];
+  const { createStripeClient } = provider;
+  mock.method(provider, 'createStripeClient', key => { const client = createStripeClient(key); mock.method(client.refunds, 'create', async (body, options) => { refunds.push([body.payment_intent, options.idempotencyKey]); return refund(); }); return client; });
   mock.method(billing, 'pushAppointmentToBigQuery', async () => {});
   mock.method(notifications, 'sendNotification', async notice => { notices.push(notice); });
   mock.method(kms, 'decryptPHI', async (fields, keyRegion) => {
@@ -73,14 +76,12 @@ function harness({ profile = { email: `phi:kms:${PATIENT_EMAIL}` }, failDecrypt 
       put(EVENTS, { eventId: input.Item.eventId }, input.Item); return {};
     }
     if (kind === 'TransactWriteCommand') {
-      for (const entry of input.TransactItems) {
-        const spec = entry.ConditionCheck ?? entry.Update;
-        if (entry.ConditionCheck || spec.TableName === SUBS) {
-          if (!holds(get(spec.TableName, spec.Key), spec.ConditionExpression, spec.ExpressionAttributeNames, spec.ExpressionAttributeValues)) throw Object.assign(new Error('test conditional'), { name: 'TransactionCanceledException' });
-        }
-      }
-      const missing = input.TransactItems.map(({ Update: spec }) => spec?.TableName === APPOINTMENTS && spec.ConditionExpression && !get(spec.TableName, spec.Key));
-      if (missing.some(Boolean)) throw Object.assign(new Error('test conditional'), { name: 'TransactionCanceledException', CancellationReasons: missing.map(gone => ({ Code: gone ? 'ConditionalCheckFailed' : 'None' })) });
+      const failed = input.TransactItems.map(entry => { const spec = Object.values(entry)[0]; return !holds(get(spec.TableName, spec.Key), spec.ConditionExpression, spec.ExpressionAttributeNames, spec.ExpressionAttributeValues); });
+      if (failed.some(Boolean)) throw Object.assign(new Error('test conditional'), { name: 'TransactionCanceledException', CancellationReasons: failed.map(no => ({ Code: no ? 'ConditionalCheckFailed' : 'None' })) });
+    }
+    if (kind === 'DeleteCommand' || kind === 'UpdateCommand') {
+      if (!holds(get(input.TableName, input.Key), input.ConditionExpression, input.ExpressionAttributeNames, input.ExpressionAttributeValues)) throw Object.assign(new Error('conditional'), { name: 'ConditionalCheckFailedException' });
+      if (kind === 'DeleteCommand') { rows.delete(rowKey(input.TableName, input.Key)); return {}; }
     }
     const updates = kind === 'TransactWriteCommand' ? input.TransactItems.filter(entry => entry.Update).map(entry => entry.Update)
       : kind === 'UpdateCommand' ? [input] : null;
@@ -106,7 +107,7 @@ function harness({ profile = { email: `phi:kms:${PATIENT_EMAIL}` }, failDecrypt 
     return result;
   }
   const notLogged = () => errors.mock.calls.some(call => /not notified/i.test(String(call.arguments[0])));
-  return { deliver, notices, decryptRegions, notLogged, bill: () => get(BILLS, { billId: 'test-bill' }), visit: () => get(APPOINTMENTS, { appointmentId: 'test-apt' }) };
+  return { deliver, notices, decryptRegions, notLogged, refunds, revenue: () => revenue.mock.calls, errors: () => errors.mock.calls.map(call => String(call.arguments[0])), bill: () => get(BILLS, { billId: 'test-bill' }), visit: () => get(APPOINTMENTS, { appointmentId: 'test-apt' }) };
 }
 
 // EU differs from the default AWS_REGION, so the decrypt region comes from the event's own metadata.
@@ -154,14 +155,59 @@ test('payment_intent.succeeded: the bill\'s own patient is notified, not the pat
   } finally { mock.restoreAll(); }
 });
 
-// Phase 3-4 re-review 2026-12-23 #2: the answer to a booking payment was lost, so the ledger row still says PROCESSING.
-test('a booking payment whose answer was lost is recorded as paid, for review, and its refund creates no visit', async () => {
+// Phase 3-4 reviews 2026-12-23: the provider took a booking payment, but no visit was saved (the answer was lost, or the
+// process stopped). The money goes back by itself, once, and never while the booking may still be being saved.
+const paid = { ...EVENTS_UNDER_TEST[1][2], metadata: (({ referenceId: _none, ...sent }) => sent)(metadata) }; // the booking's payment carries no reference
+const refunded = { id: 'ch_test', object: 'charge', amount: 5000, amount_refunded: 5000, refunded: true, captured: true, currency: 'usd', payment_intent: 'pi_test', metadata: paid.metadata };
+const processing = (minutes, more = {}) => ({ status: 'PROCESSING', paymentIntentId: 'pi_test', createdAt: new Date(Date.now() - minutes * 60_000).toISOString(), ...more });
+for (const [label, bill] of [['the process stopped after the capture', processing(11)], ['the answer of the capture was lost', processing(0, { outcomeUnknownAt: new Date().toISOString() })]]) {
+  test(`a booking payment without a visit is returned: ${label}`, async () => {
+    try {
+      const h = harness({ bill, withoutVisit: true });
+      assert.equal((await h.deliver('payment_intent.succeeded', paid)).status, 200);
+      assert.deepEqual(h.refunds, [['pi_test', 'booking-compensation-refund:pi_test']]);
+      assert.deepEqual([h.bill().status, h.bill().reviewReason], ['PAID', 'BOOKING_NOT_SAVED']);
+      assert.equal((await h.deliver('payment_intent.succeeded', paid)).status, 200); assert.equal(h.refunds.length, 1, 'a second event returns nothing more');
+      assert.equal((await h.deliver('charge.refunded', refunded)).status, 200);
+      assert.equal(h.bill().status, 'REFUNDED'); assert.equal(h.visit(), undefined);
+      assert.equal(h.revenue().length, 0, 'it never counted as income, so nothing is taken back');
+    } finally { mock.restoreAll(); }
+  });
+}
+test('the payment event arriving again after the refund changes nothing', async () => {
   try {
-    const h = harness({ bill: { status: 'PROCESSING', paymentIntentId: 'pi_test' }, withoutVisit: true });
-    const { referenceId: _none, ...sent } = metadata; // the booking's payment carries no reference
-    assert.equal((await h.deliver('payment_intent.succeeded', { ...EVENTS_UNDER_TEST[1][2], metadata: sent })).status, 200);
-    assert.deepEqual([h.bill().status, h.bill().reviewReason, h.bill().paymentIntentId], ['PAID', 'APPOINTMENT_NOT_PAYABLE', 'pi_test']);
-    assert.equal((await h.deliver('charge.refunded', { id: 'ch_test', object: 'charge', amount: 5000, amount_refunded: 5000, refunded: true, currency: 'usd', payment_intent: 'pi_test', metadata: sent })).status, 200);
-    assert.equal(h.bill().status, 'REFUNDED'); assert.equal(h.visit(), undefined);
+    const h = harness({ bill: { status: 'REFUNDED', paymentIntentId: 'pi_test', refundedAmountMinor: 5000 }, withoutVisit: true });
+    assert.equal((await h.deliver('payment_intent.succeeded', paid)).status, 200);
+    assert.deepEqual([h.bill().status, h.refunds, h.visit()], ['REFUNDED', [], undefined]);
+  } finally { mock.restoreAll(); }
+});
+test('a booking that may still be being saved is left alone, and Stripe is asked to come back', async () => {
+  try {
+    const h = harness({ bill: processing(1), withoutVisit: true });
+    assert.equal((await h.deliver('payment_intent.succeeded', paid)).status, 503);
+    assert.deepEqual([h.refunds, h.bill().status], [[], 'PROCESSING']);
+  } finally { mock.restoreAll(); }
+});
+test('a refund the provider refuses or cannot answer: marked for a person, or tried again', async () => {
+  try {
+    const refused = harness({ bill: processing(11), withoutVisit: true, refund: async () => ({ status: 'failed' }) });
+    assert.equal((await refused.deliver('payment_intent.succeeded', paid)).status, 200);
+    assert.deepEqual([refused.bill().status, refused.bill().reviewReason], ['PAID', 'BOOKING_NOT_SAVED']);
+    assert.ok(refused.errors().some(text => /a person must return the money/.test(text)));
+    mock.restoreAll();
+    const down = harness({ bill: processing(11), withoutVisit: true, refund: async () => { throw new Error('test: provider down'); } });
+    assert.equal((await down.deliver('payment_intent.succeeded', paid)).status, 503); assert.equal(down.bill().status, 'PROCESSING');
+  } finally { mock.restoreAll(); }
+});
+test('a hold that ended without taking money closes its row and records no refund', async () => {
+  try {
+    const h = harness({ bill: processing(60), withoutVisit: true });
+    assert.equal((await h.deliver('charge.refunded', { ...refunded, captured: false })).status, 200); assert.equal(h.bill().status, 'PROCESSING');
+    assert.equal((await h.deliver('payment_intent.canceled', { ...paid, id: 'pi_other', status: 'canceled' })).status, 200); assert.ok(h.bill(), 'another payment of the same bill');
+    assert.equal((await h.deliver('payment_intent.canceled', { ...paid, status: 'canceled' })).status, 200); assert.equal(h.bill(), undefined);
+    assert.equal((await h.deliver('charge.refunded', { ...refunded, captured: false })).status, 200, 'the row is already gone');
+    mock.restoreAll();
+    const settled = harness({ bill: { status: 'PAID', paymentIntentId: 'pi_test' } });
+    assert.equal((await settled.deliver('payment_intent.canceled', { ...paid, status: 'canceled' })).status, 200); assert.equal(settled.bill().status, 'PAID');
   } finally { mock.restoreAll(); }
 });

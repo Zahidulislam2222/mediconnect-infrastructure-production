@@ -4,8 +4,9 @@ import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import dotenv from 'dotenv';
-import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
+import rateLimit from 'express-rate-limit';
 import { createRateLimitStore } from '../../shared/rate-limit-store'; // 🟢 FIX #9: Redis distributed rate limiting
+import { createRecordLimiter } from '../../shared/record-limiter';
 
 import { GetParametersCommand } from "@aws-sdk/client-ssm";
 import { safeLog, safeError } from '../../shared/logger';
@@ -41,21 +42,7 @@ const globalLimiter = rateLimit({
 });
 app.use(globalLimiter);
 
-const directoryLimiter = rateLimit({
-    windowMs: 1 * 60 * 1000,
-    max: 20,
-    keyGenerator: (req: any, res: any) => {
-        if (req.user?.sub) {
-            return req.user.sub;
-        }
-
-        return ipKeyGenerator(req.ip);
-    },
-    message: { error: "Security Alert: High-frequency directory scraping detected." },
-    standardHeaders: true,
-    legacyHeaders: false,
-    store: createRateLimitStore('doctor:directory'),
-});
+const directoryLimiter = createRecordLimiter('doctor:directory', 'Too many requests. Please wait a minute and try again.');
 
 const PORT = process.env.PORT || 8082;
 let isAppReady = false;

@@ -9,10 +9,10 @@ import logging
 from typing import Dict, Any
 from datetime import datetime, timezone
 from botocore.exceptions import ClientError
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from middleware.auth import require_admin
+from middleware.auth import admin_region, require_admin
 from utils.dynamo import get_table, TABLE_DOCTORS, TABLE_APPOINTMENTS
 from utils.audit import write_audit_log
 from utils.phi import readable
@@ -33,7 +33,7 @@ class ClosureDecisionRequest(BaseModel):
 
 @router.get("/pending")
 async def list_pending_closures(
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
     """List all doctors with PENDING_CLOSURE status."""
@@ -59,7 +59,7 @@ async def list_pending_closures(
 @router.get("/{doctor_id}")
 async def get_closure_details(
     doctor_id: str,
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
     """Get doctor details and their pending appointments for closure review."""
@@ -99,7 +99,7 @@ async def get_closure_details(
 async def approve_closure(
     doctor_id: str,
     body: ClosureDecisionRequest,
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
     """Approve a doctor's closure request. Doctor can then finalize deletion."""
@@ -146,7 +146,7 @@ async def approve_closure(
 async def reject_closure(
     doctor_id: str,
     body: ClosureDecisionRequest,
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
     """Reject a doctor's closure request. Reactivates the account."""

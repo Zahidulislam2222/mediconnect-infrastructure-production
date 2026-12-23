@@ -162,8 +162,8 @@ const endAgain = async (user = DOCTOR, headers = {}) => {
 };
 const REPORTED = [['appointments_stream', 'COMPLETED'], [bus.EventType.APPOINTMENT_COMPLETED, 'COMPLETED']];
 
-test('the doctor ending the call completes a confirmed visit after its start, or one in progress at any time', async () => {
-  for (const [minutes, extra] of [[-20, {}], [-20, { status: 'IN_PROGRESS' }], [15, { status: 'IN_PROGRESS' }], [-20, { resource: undefined }]]) {
+test('the doctor ending the call completes a confirmed visit or one in progress after its start', async () => {
+  for (const [minutes, extra] of [[-20, {}], [-20, { status: 'IN_PROGRESS' }], [-20, { resource: undefined }]]) {
     apt = visit(minutes, extra);
     assert.equal(await end(), 200); assert.equal(apt.status, 'COMPLETED');
     if (apt.resource) assert.equal(apt.resource.status, 'fulfilled');
@@ -184,13 +184,15 @@ test('ending the call of a cancelled, missed, refunded or completed visit change
   assert.deepEqual([await end(), apt.status, sessions.size, reported], [200, 'CONFIRMED', 0, []]);
 });
 
-test('a confirmed visit whose call ends before its start stays confirmed, as in booking', async () => {
+test('a visit whose call ends before its start stays as it is, as in booking', async () => {
   for (const timeSlot of [fromNow(10), 'not a date', undefined]) {
     apt = visit(0, { timeSlot });
     assert.deepEqual([await end(), apt.status, sessions.size, reported], [200, 'CONFIRMED', 0, []], timeSlot);
   }
-  // The doctor started the visit elsewhere after this request had read it.
-  apt = visit(10); beforeUpdate = () => { apt.status = 'IN_PROGRESS'; };
+  apt = { ...visit(0, { timeSlot: fromNow(10) }), status: 'IN_PROGRESS' };
+  assert.deepEqual([await end(), apt.status, reported], [200, 'IN_PROGRESS', []]);
+  // The doctor started a visit that is due elsewhere after this request had read it.
+  apt = visit(-10); beforeUpdate = () => { apt.status = 'IN_PROGRESS'; };
   assert.deepEqual([await end(), apt.status], [200, 'COMPLETED']);
 });
 

@@ -68,13 +68,23 @@ class RequestSizeLimitMiddleware(BaseHTTPMiddleware):
 
 
 # ─── Rate Limiting Middleware (DDoS Prevention) ──────────────────────────
+def caller_address(request: Request) -> str:
+    """
+    The address a request came from. On Cloud Run every connection comes from its proxy, which appends the caller's
+    address to X-Forwarded-For; without this all callers shared one allowance (found 2026-12-23). Only the last entry
+    counts, the caller can write the earlier ones: the same rule as "trust proxy: 1" in the Node services.
+    """
+    forwarded = ",".join(request.headers.getlist("x-forwarded-for")).split(",")[-1].strip()
+    return forwarded or (request.client.host if request.client else "unknown")
+
+
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """
-    Sliding window rate limiter: 100 requests per 15 minutes per IP.
+    Sliding window rate limiter: MAX_REQUESTS per 15 minutes and caller address.
     Uses Redis for distributed rate limiting when available, falls back to in-memory.
     """
     WINDOW_SECONDS = 15 * 60  # 15 minutes
-    MAX_REQUESTS = 100
+    MAX_REQUESTS = 500  # the general allowance of the Node services; one visit to the admin pages takes about ten
     REDIS_PREFIX = "rl:admin:"
 
     def __init__(self, app):
@@ -107,7 +117,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if request.url.path in ("/health", "/ready"):
             return await call_next(request)
 
-        client_ip = request.client.host if request.client else "unknown"
+        client_ip = caller_address(request)
         now = time.time()
 
         # Try Redis first
@@ -115,7 +125,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if redis_result is True:
             return JSONResponse(
                 status_code=429,
-                content={"error": "Rate limit exceeded. Maximum 100 requests per 15 minutes."}
+                content={"error": f"Rate limit exceeded. Maximum {self.MAX_REQUESTS} requests per 15 minutes."}
             )
         elif redis_result is False:
             return await call_next(request)
@@ -127,7 +137,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if len(self._requests[client_ip]) >= self.MAX_REQUESTS:
             return JSONResponse(
                 status_code=429,
-                content={"error": "Rate limit exceeded. Maximum 100 requests per 15 minutes."}
+                content={"error": f"Rate limit exceeded. Maximum {self.MAX_REQUESTS} requests per 15 minutes."}
             )
 
         self._requests[client_ip].append(now)

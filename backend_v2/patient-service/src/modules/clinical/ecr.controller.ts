@@ -185,7 +185,7 @@ export const createECR = async (req: Request, res: Response) => {
         const db = getRegionalClient(region);
         const { Item: patient } = await db.send(new GetCommand({
             TableName: TABLE_PATIENTS,
-            Key: { id: patientId }
+            Key: { patientId }
         }));
 
         if (!patient) {

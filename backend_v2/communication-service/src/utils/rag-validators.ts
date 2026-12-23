@@ -255,11 +255,14 @@ export async function validateResponse(
     intent: string,
     region: string,
     router: Pick<ModelRouter, 'route'> = modelRouter,
+    /** The question before this one; without it a short follow-up ("price?") cannot be judged. */
+    previousQuestion?: string,
 ): Promise<ValidationResult> {
     try {
         // The circuit breaker scrubs the whole prompt before it leaves the service.
         const prompt = [
             untrusted('approved_information', ragContext || 'None.'),
+            ...(previousQuestion ? [untrusted('earlier_question', previousQuestion)] : []),
             untrusted('question', query),
             untrusted('intent', intent),
             untrusted('answer', aiResponse),

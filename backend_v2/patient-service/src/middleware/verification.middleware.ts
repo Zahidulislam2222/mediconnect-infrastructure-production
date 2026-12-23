@@ -32,3 +32,19 @@ export const requireIdentityVerification = async (req: Request, res: Response, n
         res.status(500).json({ error: "Security validation failed" });
     }
 };
+
+/** For a GET route that starts something new (linking an insurance account). */
+export const refuseSuspended = async (req: Request, res: Response, next: NextFunction) => {
+    const user = (req as any).user;
+    try {
+        const { Item } = await getRegionalClient(user.region).send(new GetCommand({
+            TableName: setting("DYNAMO_TABLE"), Key: { patientId: user.id },
+            ProjectionExpression: "#status", ExpressionAttributeNames: { "#status": "status" }
+        }));
+        if (isPatientSuspended(Item)) return res.status(403).json(ACCOUNT_SUSPENDED);
+        next();
+    } catch (error) {
+        safeError("Suspension check failed:", error);
+        res.status(500).json({ error: "Security validation failed" });
+    }
+};

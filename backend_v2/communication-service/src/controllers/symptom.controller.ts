@@ -1,28 +1,32 @@
+/**
+ * The symptom checker. The model only picks one of the results in SYMPTOM_RESULTS; every word a person reads is fixed text
+ * from content/assistant-copy.json, so a diagnosis, a false all-clear or advice on a medicine cannot reach them.
+ */
 import { requestJurisdiction } from '../../../shared/region-context';
-import { NextFunction, Request, Response } from "express";
-import { ComprehendMedicalClient, DetectEntitiesV2Command } from "@aws-sdk/client-comprehendmedical";
+import { Request, Response } from "express";
 import { AICircuitBreaker } from "../utils/ai-circuit-breaker";
-import { getSSMParameter } from '../../../shared/aws-config';
-import { mapToFHIRDiagnosticReport } from "../utils/fhir-mapper";
 import { scrubUserText } from '../utils/pii-scrubber';
-import { advisesMedicine, claimsAction, statesUnapprovedDose, untrusted } from '../utils/answer-guards';
+import { untrusted } from '../utils/answer-guards';
 import { languageOf, symptomEmergencyBody, withEmergencyLine } from '../middleware/emergency.middleware';
 import { writeAuditLog } from "../../../shared/audit";
-import { safeLog, safeError } from "../../../shared/logger";
+import { safeError } from "../../../shared/logger";
 import { jsPDF } from "jspdf";
 import { v4 as uuidv4 } from "uuid";
 import { loadAnalyticsRow } from '../../../shared/analytics-sink';
 import { createHash, randomUUID } from "crypto";
-import { requiredEnv } from '../../../shared/settings';
-import { SYMPTOM_SYSTEM_PROMPT, assistantCopy } from '../utils/assistant-content';
+import { getAssistantSettings, requiredEnv } from '../../../shared/settings';
+import { createAssistantStore } from '../services/assistant-store';
+import { AiTurnUsage, runAiTurn } from '../utils/ai-provider';
+import { AssistantLanguage, SYMPTOM_SYSTEM_PROMPT, assistantCopy } from '../utils/assistant-content';
 import { AIUnavailableError, parseSymptomResult } from '../utils/clinical-assessment';
 import { EmergencyMatch, detectEmergency } from '../utils/emergency';
 
 const aiService = new AICircuitBreaker();
 
-// 🟢 GDPR FIX: Extract Region Helper
 const extractRegion = (req: Request): string => requestJurisdiction(req);
 
+/** `risk` keeps the values the website and the apps know; it says how soon a doctor should look, nothing about the illness. */
+const RISK = { doctor_today: 'High', doctor_soon: 'Medium', self_care: 'Low' } as const;
 
 /**
  * C1: an emergency gets the fixed guidance at once, before any language service or model. The answer has the normal
@@ -35,142 +39,110 @@ function showEmergency(req: Request, res: Response, emergency: EmergencyMatch) {
     return res.json(symptomEmergencyBody(req, emergency));
 }
 
-/** Runs before the request limit and the identity check, which must not stand between a person and the guidance. */
-export function answerSymptomEmergencyFirst(req: Request, res: Response, next: NextFunction) {
-    const emergency = detectEmergency(req.body?.text);
-    return emergency ? showEmergency(req, res, emergency) : next();
+/**
+ * Takes one of the person's daily assistant messages (M1), so nobody can use up the model calls the whole service shares.
+ * `settle` gives it back when no model call was made. Undefined: today's allowance is used up. Throws when the store fails:
+ * without a claim there is no paid call.
+ */
+async function claimDailyCheck(patientId: string, region: string): Promise<((called: boolean, characters: number) => Promise<void>) | undefined> {
+    const settings = getAssistantSettings(), store = createAssistantStore(region, settings);
+    const limits = settings.limits[await store.plan(patientId)] ?? settings.limits.public;
+    const date = new Date().toISOString().split('T')[0], reserved = Math.ceil(limits.tokens / limits.messages);
+    if (typeof await store.claim(patientId, date, limits, reserved) !== 'number') return undefined;
+    return (called, characters) => store.settle(patientId, date, reserved, called ? { messages: 1, tokens: Math.ceil(characters / 4) } : { messages: 0, tokens: 0 });
 }
 
 export const checkSymptoms = async (req: Request, res: Response) => {
     const user = (req as any).user;
     const { text } = req.body;
-    const sessionId = uuidv4();
+    const reportId = uuidv4();
     const userRegion = extractRegion(req);
     const language = languageOf(req), copy = assistantCopy.symptoms[language];
+    const unavailable = () => res.status(503).json({ success: false, status: 'unavailable', code: 'AI_ASSESSMENT_UNAVAILABLE', message: withEmergencyLine(req, copy.unavailable) });
 
     try {
         const emergency = detectEmergency(text);
         if (emergency) return showEmergency(req, res, emergency);
 
-        // 1. HIPAA: Scrub PII before any processing
-        const cleanText = scrubUserText(text);
-
-        // 2. GATEKEEPER (Region-Aware AWS Comprehend)
-        // 🟢 GDPR FIX: Ensure NLP processing happens in the correct jurisdiction
-        // Note: Use 'eu-west-1' (Ireland) if 'eu-central-1' lacks Medical service, ensuring it stays in EU.
-        const targetAwsRegion = userRegion.toUpperCase() === 'EU' ? 'eu-west-1' : 'us-east-1';
-        const regionalComprehend = new ComprehendMedicalClient({ region: targetAwsRegion });
-
-        // It names the symptoms for the report. It knows English only and can fail, so it never decides whether the
-        // description is looked at: the model below sees every one.
-        let symptoms: string[] = [];
+        let settle;
         try {
-            const compRes = await regionalComprehend.send(new DetectEntitiesV2Command({ Text: cleanText }));
-            symptoms = (compRes.Entities ?? []).filter(e => (e.Category as string) === "MEDICAL_CONDITION" || (e.Category as string) === "SYMPTOM").map(e => e.Text ?? '').filter(Boolean);
+            settle = await claimDailyCheck(user.sub, userRegion);
         } catch (e: any) {
-            safeError("[SYMPTOM] Medical entity detection failed", { error: e?.name });
+            safeError("[SYMPTOM] Daily allowance could not be read", { error: e?.message });
+            return unavailable();
         }
+        if (!settle) return res.status(429).json({ error: 'RATE_LIMIT_EXCEEDED', message: withEmergencyLine(req, copy.limit) });
 
-        // 3. AI (Anthropic -> OpenRouter, daily call cap; ai-provider.ts)
-        const prompt = [untrusted('description', cleanText), untrusted('recognised_terms', symptoms.join(', ') || 'none')].join('\n');
-        const aiResponse = await aiService.generateResponse(prompt, [], userRegion, SYMPTOM_SYSTEM_PROMPT);
+        const prompt = untrusted('description', scrubUserText(text));
+        const usage: AiTurnUsage = { reserved: false };
+        let aiResponse;
+        try {
+            // Anthropic -> OpenRouter, daily call cap; ai-provider.ts
+            aiResponse = await runAiTurn(usage, () => aiService.generateResponse(prompt, [], userRegion, SYMPTOM_SYSTEM_PROMPT));
+        } finally {
+            await settle(usage.reserved, prompt.length + SYMPTOM_SYSTEM_PROMPT.length);
+        }
         const result = parseSymptomResult(aiResponse.text);
-        if (result.situation === 'none') {
-            const message = withEmergencyLine(req, copy.none);
+        if (result === 'not_enough') {
+            const message = withEmergencyLine(req, copy.not_enough);
             return res.status(400).json({ error: message, message });
         }
         // The word lists did not see it, the model did: the same fixed guidance answers.
-        if (result.situation !== 'symptoms') return showEmergency(req, res, { kind: result.situation as EmergencyMatch['kind'], language });
-        const { risk, reason } = result;
-        const unsafe = statesUnapprovedDose(reason, '') || advisesMedicine(reason) || claimsAction(reason);
-        if (unsafe) safeLog('[SYMPTOM] Model text withheld by the fixed checks');
-        const analysis = { risk, reason: unsafe ? copy.withheld : reason };
-        if (!symptoms.length) symptoms = ['As described by the patient'];
+        if (result === 'emergency' || result === 'self_harm') return showEmergency(req, res, { kind: result, language });
 
-        // 4. FHIR R4 MAPPING
-        const fhirReport = mapToFHIRDiagnosticReport(user.sub, symptoms, analysis, aiResponse.provider);
-
-
-        // --- 6. PROFESSIONAL CLINICAL PDF GENERATION ---
-        const doc = new jsPDF();
-        
-        doc.setFillColor(63, 81, 181);
-        doc.rect(0, 0, 210, 25, "F");
-        doc.setTextColor(255, 255, 255);
-        doc.setFontSize(18);
-        doc.text("MediConnect: Clinical AI Assessment", 10, 16);
-
-        doc.setTextColor(0, 0, 0);
-        doc.setFontSize(10);
-        doc.setFont("helvetica", "normal");
-        doc.text(`Patient ID: ${user.sub}`, 10, 35);
-        doc.text(`Report ID: ${sessionId}`, 10, 40);
-        doc.text(`Date Generated: ${new Date().toLocaleString()}`, 10, 45);
-        doc.text(`Provider: ${aiResponse.provider}`, 10, 50);
-
-        const riskColor = analysis.risk === "High" ? [220, 38, 38] : analysis.risk === "Medium" ? [234, 88, 12] : [22, 163, 74];
-        doc.setFillColor(riskColor[0], riskColor[1], riskColor[2]);
-        doc.rect(10, 58, 40, 8, "F");
-        doc.setTextColor(255, 255, 255);
-        doc.text(`RISK: ${analysis.risk.toUpperCase()}`, 15, 64);
-
-        doc.setTextColor(0, 0, 0);
-        doc.setFont("helvetica", "bold");
-        doc.text("Reported Symptoms:", 10, 75);
-        doc.setFont("helvetica", "normal");
-        doc.text(symptoms.join(", "), 10, 80);
-
-        doc.setFont("helvetica", "bold");
-        doc.text("AI Analysis & Reasoning:", 10, 95);
-        doc.setFont("helvetica", "normal");
-
-        const wrappedReason = doc.splitTextToSize(analysis.reason, 185);
-        doc.text(wrappedReason, 10, 101);
-
-        doc.setFontSize(8);
-        doc.setTextColor(150, 150, 150);
-        const disclaimer = "DISCLAIMER: This report is generated by an Artificial Intelligence system for informational purposes only. It does not constitute a professional medical diagnosis. " + withEmergencyLine(req, '').trim();
-        const wrappedDisclaimer = doc.splitTextToSize(disclaimer, 185);
-        doc.text(wrappedDisclaimer, 10, 275);
-
-        const pdfBase64 = Buffer.from(doc.output('arraybuffer')).toString('base64');
-
-        // 7. AUDIT LOG (HIPAA Compliance)
-        // 🟢 HIPAA FIX: Include IP and Region
-        await writeAuditLog(user.sub, "AI_SYSTEM", "SYMPTOM_CHECK", `Risk: ${analysis.risk}`, {
-            region: userRegion,
-            ipAddress: req.ip
-        });
-
-        // 8. BIGQUERY SYNC (Async)
-        pushToBigQuery(user.sub, symptoms, analysis, aiResponse.provider, userRegion).catch(e => safeError("[SYMPTOM] BigQuery sync failed", { error: e.message }));
+        const reason = withEmergencyLine(req, copy[result]);
+        const pdfBase64 = symptomReport(reportId, user.sub, language, reason);
+        await writeAuditLog(user.sub, "AI_SYSTEM", "SYMPTOM_CHECK", `Result: ${result}`, { region: userRegion, ipAddress: req.ip });
+        pushToBigQuery(user.sub, RISK[result], aiResponse.provider, userRegion).catch(e => safeError("[SYMPTOM] BigQuery sync failed", { error: e.message }));
 
         res.json({
             success: true,
             status: 'available',
             provider: aiResponse.provider,
-            analysis: { ...analysis, reason: withEmergencyLine(req, analysis.reason) },
+            analysis: { risk: RISK[result], reason },
             pdfBase64,
-            fhirResourceId: sessionId
+            fhirResourceId: reportId
         });
 
     } catch (error: any) {
-        if (error instanceof AIUnavailableError) {
-            return res.status(503).json({ success: false, status: 'unavailable', code: 'AI_ASSESSMENT_UNAVAILABLE', message: withEmergencyLine(req, copy.unavailable) });
-        }
+        if (error instanceof AIUnavailableError) return unavailable();
         safeError("[SYMPTOM] Symptom check failed", { error: error.message });
         res.status(500).json({ error: "Internal Server Error", message: withEmergencyLine(req, copy.unavailable) });
     }
 };
 
-async function pushToBigQuery(userId: string, symptoms: string[], analysis: any, provider: string, region: string) {
+/** One page with the same fixed text, for the person to keep. */
+function symptomReport(reportId: string, patientId: string, language: AssistantLanguage, reason: string): string {
+    const copy = assistantCopy.symptoms[language], doc = new jsPDF();
+    doc.setFillColor(63, 81, 181);
+    doc.rect(0, 0, 210, 25, "F");
+    doc.setTextColor(255, 255, 255);
+    doc.setFontSize(18);
+    doc.text(copy.reportTitle, 10, 16);
+
+    doc.setTextColor(0, 0, 0);
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(10);
+    doc.text(`ID: ${patientId}`, 10, 35);
+    doc.text(`${copy.reportNumber}: ${reportId}`, 10, 40);
+    doc.text(`${copy.reportDate}: ${new Date().toISOString().slice(0, 10)}`, 10, 45);
+    doc.setFontSize(12);
+    doc.text(doc.splitTextToSize(reason, 185), 10, 60);
+    doc.setFontSize(9);
+    doc.setTextColor(90, 90, 90);
+    doc.text(doc.splitTextToSize(copy.reportNote, 185), 10, 270);
+    return Buffer.from(doc.output('arraybuffer')).toString('base64');
+}
+
+async function pushToBigQuery(userId: string, riskLevel: string, provider: string, region: string) {
     try {
-        // One free load job per assessment (owner plan M4); nothing retries this call, so each gets its own key.
+        // One free load job per check (owner plan M4); nothing retries this call, so each gets its own key. What the person
+        // wrote is not sent; the column `symptoms` stays empty.
         await loadAnalyticsRow('symptom_logs', {
             user_id: createHash('sha256').update(userId + requiredEnv('HIPAA_SALT')).digest('hex'),
             timestamp: new Date().toISOString(),
-            symptoms: symptoms.join(", "),
-            risk_level: typeof analysis?.risk === 'string' ? analysis.risk : undefined,
+            symptoms: '',
+            risk_level: riskLevel,
             provider: provider,
             region: region
         }, region, { eventKey: randomUUID() });

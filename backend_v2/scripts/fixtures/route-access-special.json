@@ -1,29 +1,35 @@
 {
   "patient GET /.well-known/smart-configuration": {
     "reason": "SMART App Launch is not implemented: 501 for everyone",
-    "public": "501 for everyone"
+    "public": "501 for everyone",
+    "empty": "SMART App Launch is not implemented: 501 for everyone"
   },
   "patient GET /fhir/authorize": {
     "reason": "SMART App Launch is not implemented: 501 for everyone",
-    "public": "501 for everyone"
+    "public": "501 for everyone",
+    "empty": "SMART App Launch is not implemented: 501 for everyone"
   },
   "patient POST /fhir/token": {
     "reason": "SMART App Launch is not implemented: 501 for everyone",
     "public": "501 for everyone"
   },
   "patient GET /fhir/launch": {
-    "reason": "SMART App Launch is not implemented: 501 for everyone"
+    "reason": "SMART App Launch is not implemented: 501 for everyone",
+    "empty": "SMART App Launch is not implemented: 501 for everyone"
   },
   "patient GET /bluebutton/callback": {
-    "reason": "needs the provider's code and state; without them nothing is read"
+    "reason": "needs the provider's code and state; without them nothing is read",
+    "empty": "needs the provider's code and state; without them nothing is read"
   },
   "doctor GET /doctors/auth/google/callback": {
     "reason": "needs a signed state; without it nothing is read",
-    "public": "called by the provider; the signed state identifies the doctor"
+    "public": "called by the provider; the signed state identifies the doctor",
+    "empty": "needs a signed state; without it nothing is read"
   },
   "doctor GET /drugs/ndc/lookup/:ndc": {
     "reason": "public medical reference at an outside service, unreachable in this test",
-    "sends": "the product code from the address, no person"
+    "sends": "the product code from the address, no person",
+    "empty": "public medical reference at an outside service, unreachable in this test"
   },
   "doctor POST /upload-scan": {
     "reason": "no file in this request; the handler stores a scan under the caller's own id"
@@ -32,12 +38,14 @@
     "query": {
       "id": "treating-doctor",
       "doctorId": "treating-doctor"
-    }
+    },
+    "shows": "Dr Caller"
   },
   "booking GET /analytics/revenue": {
     "query": {
       "doctorId": "treating-doctor"
-    }
+    },
+    "shows": "\"consultationCount\""
   },
   "doctor PUT /prescription": {
     "body": {
@@ -51,12 +59,14 @@
   },
   "doctor POST /emergency-access": {
     "byDesign": {
-      "an approved doctor who does not treat the patient": "break-glass exists for this caller; scripts/emergency_access_http_test.mjs tests its limits"
+      "an approved doctor who does not treat the patient": "break-glass exists for this caller; scripts/emergency_access_http_test.mjs tests its limits",
+      "a doctor whose only visit with the patient was missed": "break-glass exists for this caller; scripts/emergency_access_http_test.mjs tests its limits"
     }
   },
   "doctor POST /pharmacy/fulfill": {
     "byDesign": {
-      "an approved doctor who does not treat the patient": "any approved clinician may hand out a prescription whose pickup code the patient shows; scripts/pharmacy_access_http_test.mjs"
+      "an approved doctor who does not treat the patient": "any approved clinician may hand out a prescription whose pickup code the patient shows; scripts/pharmacy_access_http_test.mjs",
+      "a doctor whose only visit with the patient was missed": "any approved clinician may hand out a prescription whose pickup code the patient shows; scripts/pharmacy_access_http_test.mjs"
     },
     "states": [
       "READY_FOR_PICKUP",
@@ -66,34 +76,43 @@
     ]
   },
   "doctor GET /doctors/npi/lookup": {
-    "reason": "public medical reference at an outside service, unreachable in this test"
+    "reason": "public medical reference at an outside service, unreachable in this test",
+    "empty": "public medical reference at an outside service, unreachable in this test"
   },
   "doctor GET /drugs/ndc/search": {
-    "reason": "public medical reference at an outside service, unreachable in this test"
+    "reason": "public medical reference at an outside service, unreachable in this test",
+    "empty": "public medical reference at an outside service, unreachable in this test"
   },
   "doctor GET /drugs/rxnorm/:rxcui/info": {
-    "reason": "public medical reference at an outside service, unreachable in this test"
+    "reason": "public medical reference at an outside service, unreachable in this test",
+    "empty": "public medical reference at an outside service, unreachable in this test"
   },
   "doctor GET /drugs/rxnorm/:rxcui/interactions": {
-    "reason": "public medical reference at an outside service, unreachable in this test"
+    "reason": "public medical reference at an outside service, unreachable in this test",
+    "empty": "public medical reference at an outside service, unreachable in this test"
   },
   "doctor GET /drugs/rxnorm/search": {
-    "reason": "public medical reference at an outside service, unreachable in this test"
+    "reason": "public medical reference at an outside service, unreachable in this test",
+    "empty": "public medical reference at an outside service, unreachable in this test"
   },
   "doctor GET /terminology/snomed/:conceptId": {
-    "reason": "public medical reference at an outside service, unreachable in this test"
+    "reason": "public medical reference at an outside service, unreachable in this test",
+    "empty": "public medical reference at an outside service, unreachable in this test"
   },
   "doctor GET /terminology/snomed/:conceptId/children": {
-    "reason": "public medical reference at an outside service, unreachable in this test"
+    "reason": "public medical reference at an outside service, unreachable in this test",
+    "empty": "public medical reference at an outside service, unreachable in this test"
   },
   "doctor GET /terminology/snomed/search": {
-    "reason": "public medical reference at an outside service, unreachable in this test"
+    "reason": "public medical reference at an outside service, unreachable in this test",
+    "empty": "public medical reference at an outside service, unreachable in this test"
   },
   "patient POST /upload-scan": {
     "reason": "no file in this request; the handler stores a scan under the caller's own id"
   },
   "patient GET /me/export": {
-    "reason": "the caller's own export needs more stand-ins than this test has; scripts/privacy_http_test.mjs tests it"
+    "reason": "the caller's own export needs more stand-ins than this test has; scripts/privacy_http_test.mjs tests it",
+    "empty": "the caller's own export needs more stand-ins than this test has; scripts/privacy_http_test.mjs tests it"
   },
   "booking POST /appointments/:appointmentId/reminders": {
     "body": {
@@ -120,13 +139,16 @@
     "reason": "about the caller's own symptoms; the AI provider is unreachable in this test and the answer is refused safely"
   },
   "patient GET /public/knowledge": {
-    "public": "published health articles"
+    "public": "published health articles",
+    "empty": "published health articles"
   },
   "patient GET /public/knowledge/:id": {
-    "public": "published health articles"
+    "public": "published health articles",
+    "empty": "published health articles"
   },
   "patient GET /fhir/metadata": {
-    "public": "the FHIR capability statement holds no data"
+    "public": "the FHIR capability statement holds no data",
+    "empty": "a fixed reference list, the same for everyone"
   },
   "doctor GET /doctors/npi/validate/:npi": {
     "echo": "repeats the number it was asked to check"
@@ -251,5 +273,187 @@
         "description": "x"
       }
     ]
+  },
+  "doctor GET /relationships": {
+    "queries": [
+      {
+        "entityId": "PATIENT#victim-patient"
+      },
+      {
+        "entityId": "DOCTOR#treating-doctor"
+      }
+    ]
+  },
+  "patient GET /hl7/supported": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "patient GET /allergies/common": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "patient GET /public-health/reportable-conditions": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "patient GET /immunizations/cvx/search": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "patient GET /immunizations/cvx/groups": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "patient GET /sdoh/z-codes": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "patient GET /sdoh/screening": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "patient GET /care-plans/categories": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /terminology/snomed/common/findings": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /doctors/dea/schedules": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /terminology/icd11/search": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /terminology/icd11/categories": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /terminology/icd11/crossmap/:icd10code": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /terminology/icd11/:code": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /public-health/elr/tests": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /cds-hooks/services": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /lab/tests": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /referrals/specialties": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /med-reconciliation/drug-classes": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /emergency-access/reasons": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "booking GET /billing/cpt/search": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "booking GET /billing/cpt/categories": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "booking GET /billing/cpt/:code": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "booking GET /prior-auth/categories": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "booking GET /eligibility/payers": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "patient GET /fhir/launch/:patientId": {
+    "empty": "SMART App Launch is not implemented: 501 for everyone who may ask"
+  },
+  "patient GET /stats/demographics": {
+    "empty": "counts per age group, no person"
+  },
+  "patient GET /bluebutton/authorize": {
+    "empty": "the provider's sign-in address for the caller, no data"
+  },
+  "patient GET /bluebutton/patient/:patientId": {
+    "empty": "the provider is unreachable in this test; scripts/blue_button_connection_test.mjs reads it as the patient"
+  },
+  "patient GET /bluebutton/eob/:patientId": {
+    "empty": "the provider is unreachable in this test; scripts/blue_button_connection_test.mjs reads it as the patient"
+  },
+  "patient GET /bluebutton/coverage/:patientId": {
+    "empty": "the provider is unreachable in this test; scripts/blue_button_connection_test.mjs reads it as the patient"
+  },
+  "patient GET /bluebutton/status/:patientId": {
+    "states": [
+      "connected"
+    ]
+  },
+  "doctor GET /doctors/dea/validate/:dea": {
+    "empty": "checks the form of the number it was given"
+  },
+  "doctor GET /doctors/auth/google": {
+    "empty": "the provider's sign-in address for the doctor, no data"
+  },
+  "doctor GET /doctors/credential-reviews": {
+    "empty": "reads the sign-in itself; scripts/credential_review_http_test.mjs asks as the credential officer"
+  },
+  "doctor GET /doctors/credential-reviews/:id": {
+    "empty": "reads the sign-in itself; scripts/credential_review_http_test.mjs asks as the credential officer"
+  },
+  "doctor GET /doctors/erasures/incomplete": {
+    "empty": "reads the sign-in itself; scripts/credential_review_http_test.mjs asks as the credential officer"
+  },
+  "doctor GET /doctors": {
+    "empty": "the public list of doctors"
+  },
+  "doctor GET /doctors/:id/schedule": {
+    "empty": "the public hours of a doctor"
+  },
+  "doctor GET /doctors/:id": {
+    "shows": "Dr Caller"
+  },
+  "doctor GET /doctors/:id/calendar/status": {
+    "shows": "\"connected\""
+  },
+  "doctor GET /doctors/me/tier": {
+    "shows": "\"tier\""
+  },
+  "doctor GET /doctors/me/earnings": {
+    "shows": "\"payouts\""
+  },
+  "booking GET /billing/receipt/:appointmentId": {
+    "empty": "the file store is a stand-in here; scripts/booking_refund_http_test.mjs opens a receipt as the patient"
+  },
+  "booking GET /appointments/:appointmentId/reminders": {
+    "shows": "\"total\":1"
+  },
+  "booking GET /appointments/reminders/pending": {
+    "shows": "\"upcomingInNext24h\":1"
+  },
+  "booking GET /subscriptions/status": {
+    "shows": "\"status\":\"completed\""
+  },
+  "booking GET /subscriptions/portal": {
+    "empty": "the provider's portal address for the caller; scripts/subscription_routes_http_test.mjs"
+  },
+  "communication GET /chat/history": {
+    "queries": [
+      {
+        "recipientId": "treating-doctor"
+      }
+    ]
+  },
+  "communication GET /chatbot/usage": {
+    "empty": "only the caller's own counters"
+  },
+  "staff GET /directory": {
+    "empty": "the names of the doctors, for every signed-in user"
+  },
+  "staff GET /announcements": {
+    "byDesign": {
+      "another patient": "staff notices are readable by every signed-in user (documented in staff.routes.ts; listed as a decision for the owner)",
+      "a doctor who is not approved, with a care link": "staff notices are readable by every signed-in user (documented in staff.routes.ts; listed as a decision for the owner)",
+      "a suspended doctor, with a care link": "staff notices are readable by every signed-in user (documented in staff.routes.ts; listed as a decision for the owner)",
+      "a staff member": "staff notices are readable by every signed-in user (documented in staff.routes.ts; listed as a decision for the owner)",
+      "a doctor whose only visit with the patient was missed": "staff notices are readable by every signed-in user (documented in staff.routes.ts; listed as a decision for the owner)",
+      "an approved doctor who does not treat the patient": "staff notices are readable by every signed-in user (documented in staff.routes.ts; listed as a decision for the owner)"
+    }
+  },
+  "patient GET /fhir/\\$export-poll/:exportId": {
+    "shows": "\"request\":\"$export\""
   }
 }

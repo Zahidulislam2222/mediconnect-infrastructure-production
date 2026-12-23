@@ -122,3 +122,14 @@ test('odd input is safe and the work is bounded', () => {
     const started = performance.now(); scrubPII(text); scrubUserText(text); scrubChatText(text); assert.ok(performance.now() - started < 1500, text.slice(0, 20));
   }
 });
+
+test('round 4 (M3): a run with a medical word is never redacted', () => {
+  for (const text of ['Deep Vein Thrombosis in my leg', 'Possible Aortic Dissection', 'My son has Testicular Torsion', 'I may have an Ectopic Pregnancy', 'Septic Shock since this morning', 'I was told Atrial Fibrillation', 'she has Multiple Sclerosis', 'This is Pulmonary Embolism I think', "I'm septic shock scared", 'could it be Kawasaki Disease', 'He has Guillain Barre Syndrome', 'Necrotizing Fasciitis on my arm', 'Internal Bleeding after the fall', 'Diabetic Ketoacidosis again', 'Acute Pancreatitis', 'my daughter Bacterial Meningitis', 'Embolie Pulmonaire', 'Choque Séptico', 'Compartment Syndrome in my leg', 'Placental Abruption'])
+    assert.equal(scrubUserText(text), text);
+  for (const text of ['My doctor is Maria Garcia', 'Jane Roe has a cough', 'ask John Smith about it']) assert.match(scrubUserText(text), /REDACTED_NAME/, text);
+});
+
+test('round 4 (m3): more personal details are found', () => {
+  for (const [text, secret] of [['write to john.smith at example dot com', 'john.smith'], ['see facebook.com/john.smith', 'john.smith'], ['passport C01X00T47', 'C01X00T47'], ['born 12 03 1985', '12 03 1985'], ['my son Tom has a cough', 'Tom'], ['Smith, John, 3 days of fever', 'Smith'], ['id 3f2b8c1e-9d4a-4f6b-8a21-0c5d7e9f1a2b', '9d4a'], ['MARIA GARCIA needs a refill', 'MARIA']]) assert.ok(!scrubUserText(text).includes(secret), scrubUserText(text));
+  for (const text of ['my son Monday had fever', 'BLOOD PRESSURE is high', 'take the 12 03 bus', 'my mother Tuesday', 'HELP ME PLEASE', 'fever, cough, 3 days']) assert.equal(scrubUserText(text), text);
+});

@@ -19,8 +19,9 @@ import { getRegionalSSMClient } from '../../shared/aws-config';
 import { getSignedIoTUrl } from './utils/iot-signer'; 
 
 import { handleEmergencyDetection } from './modules/iot/emergency';
-import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
+import rateLimit from 'express-rate-limit';
 import { createRateLimitStore } from '../../shared/rate-limit-store'; // 🟢 FIX #9: Redis distributed rate limiting
+import { createRecordLimiter } from '../../shared/record-limiter';
 
 import { recordVitalAnalytics } from './modules/iot/vitals';
 import { mountApiRoutes } from './api-routes';
@@ -54,21 +55,7 @@ const globalLimiter = rateLimit({
 });
 app.use(globalLimiter);
 
-const sensitiveDataLimiter = rateLimit({
-    windowMs: 1 * 60 * 1000,
-    max: 15,
-
-    keyGenerator: (req: any, res: any) => {
-        if (req.user?.id) {
-            return req.user.id;
-        }
-        return ipKeyGenerator(req.ip);
-    },
-    message: { error: "Security Throttling: Too many requests for medical records." },
-    standardHeaders: true,
-    legacyHeaders: false,
-    store: createRateLimitStore('patient:sensitive'),
-});
+const sensitiveDataLimiter = createRecordLimiter('patient:sensitive', 'Too many requests. Please wait a minute and try again.');
 
 const httpServer = createServer(app);
 const PORT = process.env.PORT || 8081;

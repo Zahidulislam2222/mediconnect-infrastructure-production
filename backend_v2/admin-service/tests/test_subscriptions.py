@@ -20,11 +20,12 @@ def test_routes_are_mounted_and_require_admin(client):
 
 @patch("routers.subscriptions.write_audit_log", new_callable=AsyncMock)
 @patch("routers.subscriptions.get_table")
-def test_list_reads_every_scan_page_in_the_requested_region(mock_get_table, mock_audit, client, mock_require_admin):
+def test_list_reads_every_scan_page_in_the_administrators_region(mock_get_table, mock_audit, client, mock_require_admin):
     table = MagicMock()
     table.scan.side_effect = [{"Items": [{"patientId": "p1"}], "LastEvaluatedKey": {"patientId": "p1"}}, {"Items": [{"patientId": "p2"}]}]
     mock_get_table.return_value = table
-    response = client.get("/api/v1/admin/subscriptions?status=active&region=eu-central-1")
+    mock_require_admin["region"] = "eu-central-1"
+    response = client.get("/api/v1/admin/subscriptions?status=active")
     assert response.status_code == 200
     assert response.json()["count"] == 2
     assert mock_get_table.call_args.args[1] == "eu-central-1"

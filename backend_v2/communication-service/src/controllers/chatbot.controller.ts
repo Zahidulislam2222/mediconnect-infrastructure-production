@@ -8,6 +8,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { QueryCommand } from '@aws-sdk/lib-dynamodb';
 import { getRegionalClient } from '../../../shared/aws-config';
+import { getRedisClient, isRedisConnected } from '../../../shared/redis';
 import { writeAuditLog } from '../../../shared/audit';
 import { safeError } from '../../../shared/logger';
 import { publishEvent } from '../../../shared/event-bus';
@@ -18,7 +19,6 @@ import { createAssistantStore } from '../services/assistant-store';
 import { AssistantDependencies, runAssistantTurn } from '../services/assistant-turn';
 import { assistantCopy } from '../utils/assistant-content';
 import { languageOf, withEmergencyLine } from '../middleware/emergency.middleware';
-import { detectEmergency } from '../utils/emergency';
 import { modelRouter } from '../utils/model-router';
 
 const LIGHTRAG_URL = setting("LIGHTRAG_URL");
@@ -45,24 +45,21 @@ function signedInUser(req: Request, res: Response): string | undefined {
 
 // ─── Optional answer cache (the Redis of the rate limiter) ──────────────
 
-let redisClient: any = null;
-async function getRedis() {
-    if (redisClient) return redisClient;
-    const { createClient } = await import(/* webpackIgnore: true */ 'redis' as any);
-    const client = createClient({ url: setting("REDIS_URL") });
-    await client.connect();
-    redisClient = client;
-    return client;
+/** Longest wait for the cache; a fixed limit, a person waits for it. */
+const CACHE_WAIT_MS = 500;
+async function fromCache<T>(use: (client: NonNullable<ReturnType<typeof getRedisClient>>) => Promise<T>): Promise<T | null> {
+    const client = isRedisConnected() ? getRedisClient() : null;
+    if (!client) return null;
+    let timer: NodeJS.Timeout | undefined;
+    try { return await Promise.race([use(client), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), CACHE_WAIT_MS); })]); }
+    catch { return null; }
+    finally { clearTimeout(timer); }
 }
 
 /** Without Redis every question is answered afresh. */
-const cache: AssistantDependencies['cache'] = {
-    async get(key) {
-        try { return await (await getRedis()).get(`chatbot:${key}`); } catch { return null; }
-    },
-    async set(key, value, ttlSeconds) {
-        try { await (await getRedis()).setEx(`chatbot:${key}`, ttlSeconds, value); } catch { /* not cached */ }
-    },
+export const cache: AssistantDependencies['cache'] = {
+    get: key => fromCache(client => client.get(`chatbot:${key}`)),
+    set: async (key, value, ttlSeconds) => { await fromCache(client => client.set(`chatbot:${key}`, value, 'EX', ttlSeconds)); },
 };
 
 /** Optional retrieval service. It returns '' when it has nothing or cannot be reached; the approved entries still answer. */
@@ -100,10 +97,6 @@ const dependencies = (region: 'US' | 'EU'): AssistantDependencies => ({
     event: (type, payload) => { publishEvent(type, payload, region).catch(() => {}); },
     metric: (name, value, unit, dimensions) => { publishMetric(name, value, unit, dimensions, region).catch(() => {}); },
 });
-
-/** An emergency is answered here, before the identity check and the database can refuse or fail (C1). */
-export const answerEmergencyFirst = (req: Request, res: Response, next: NextFunction) =>
-    detectEmergency(req.body?.message) ? sendMessage(req, res, next) : next();
 
 /** POST /chatbot/message: { message: string | null, sessionId? } */
 export const sendMessage = catchAsync(async (req: Request, res: Response) => {

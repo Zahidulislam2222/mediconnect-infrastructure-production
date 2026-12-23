@@ -73,7 +73,7 @@ test('C3: a product answer comes from approved entries, names the ones it used a
 
 test('C3: no approved information, or an uncited and unvalidated answer, becomes an honest "do not know" with the contact path', async () => {
   const unknown = await run('Do you have a clinic in Lisbon?', '[[unknown]]');
-  assert.deepEqual([unknown.body.message, unknown.body.sources, unknown.trace.outcome, unknown.saved.length], [FIXED.unknown, [], 'unknown', 0]);
+  assert.deepEqual([unknown.body.message, unknown.body.sources, unknown.trace.outcome, unknown.saved[0].answer], [FIXED.unknown, [], 'unknown', undefined], 'the question is stored, the fixed text is not');
   assert.match(FIXED.unknown, /Contact page/);
   const invented = await run('Do you have a clinic in Lisbon?', 'Yes, at the harbour.\n[[sources: none | health: no]]', { validation: 'down' });
   assert.deepEqual([invented.body.message, invented.trace.reason, invented.modelCalls.length], [FIXED.unknown, 'no source', 1], 'not shown, so no paid validation');
@@ -109,7 +109,7 @@ test('C4: a dose or a claimed action in the model answer is never shown, even wh
     ['Please cancel my appointment', "I've cancelled your appointment.\n[[sources: cancellation | health: no]]", 'claims an action'],
     ['Please cancel my appointment', 'Your appointment has been cancelled.\n[[sources: cancellation | health: no]]', 'claims an action']]) {
     const { body, trace, saved } = await run(question, answer);
-    assert.equal(trace.outcome, 'withheld'); assert.equal(trace.reason, reason); assert.ok(!answer.startsWith(body.message)); assert.equal(saved.length, 0);
+    assert.equal(trace.outcome, 'withheld'); assert.equal(trace.reason, reason); assert.ok(!answer.startsWith(body.message)); assert.equal(saved[0].answer, undefined);
   }
   assert.ok(statesUnapprovedDose('two doses of 5 ml', '')); assert.ok(!statesUnapprovedDose('500 mg', 'tablets of 500mg')); assert.ok(!statesUnapprovedDose('Plus costs $19 and saves 20%', ''));
   for (const text of ['Once you have booked, you get an email.', 'If your doctor cancels, your payment is refunded.', 'I cannot cancel it for you.', 'After your appointment is confirmed, choose Join.', 'Wenn Sie gebucht haben, erhalten Sie eine E-Mail.']) assert.ok(!claimsAction(text), text);
@@ -132,7 +132,7 @@ test('C6: product answers', async () => {
   const product = 'Doctors you have a care relationship with can.\n[[sources: records-access | health: no]]';
   const question = 'Who can see my records?'; // matches the approved text word for word: checked all the same (review M2)
   const down = await run(question, product, { validation: 'down' });
-  assert.deepEqual([down.trace.outcome, down.trace.reason, down.body.message, down.saved.length], ['withheld', 'answer not validated', FIXED.unverified, 0]);
+  assert.deepEqual([down.trace.outcome, down.trace.reason, down.body.message, down.saved[0].answer], ['withheld', 'answer not validated', FIXED.unverified, undefined]);
   const passed = await run(question, product);
   assert.deepEqual([passed.trace.outcome, passed.modelCalls.map(call => call.task)], ['answered', ['generation', 'validation']]);
   assert.equal((await run(question, product, { validation: { ...PASS, verdict: 'warn' } })).trace.outcome, 'withheld', 'a doubt is not shown (run 3: 2 of 65 answers)');
@@ -193,10 +193,10 @@ test('parseAnswer and turnPersistence', () => {
   assert.deepEqual(parseAnswer('Hi\n[[Sources: PLANS | Health: No]]', offered), { text: 'Hi', sources: offered, health: false });
   assert.deepEqual(parseAnswer('Hi', offered), { text: 'Hi', sources: [], health: true }, 'no control line: the stricter rule');
   assert.equal(parseAnswer('[[unknown]]', offered).signal, 'unknown');
-  assert.deepEqual(turnPersistence({ shown: true, trusted: true, reserved: true }), { cache: true, countUsage: true, saveHistory: true });
-  assert.deepEqual(turnPersistence({ shown: true, trusted: false, reserved: true }), { cache: false, countUsage: true, saveHistory: true }, 'shown with a warning: never cached');
-  assert.deepEqual(turnPersistence({ shown: false, trusted: true, reserved: true }), { cache: false, countUsage: true, saveHistory: false }, 'a fixed text is neither cached nor saved');
-  assert.deepEqual(turnPersistence({ shown: false, trusted: false, reserved: false }), { cache: false, countUsage: false, saveHistory: false }, 'refused before any reservation: not counted');
+  assert.deepEqual(turnPersistence({ shown: true, trusted: true, reserved: true }), { cache: true, countUsage: true, saveAnswer: true });
+  assert.deepEqual(turnPersistence({ shown: true, trusted: false, reserved: true }), { cache: false, countUsage: true, saveAnswer: true }, 'shown with a warning: never cached');
+  assert.deepEqual(turnPersistence({ shown: false, trusted: true, reserved: true }), { cache: false, countUsage: true, saveAnswer: false }, 'a fixed text is neither cached nor saved');
+  assert.deepEqual(turnPersistence({ shown: false, trusted: false, reserved: false }), { cache: false, countUsage: false, saveAnswer: false }, 'refused before any reservation: not counted');
 });
 
 // ── Fresh review of 2026-12-23 ─────────────────────────────────────────────────────────────────────────────────────
@@ -288,7 +288,7 @@ test('round 3: advice to take, skip, stop, double or change a medicine is recogn
 
 test('round 3: a doubt of the validator is a refusal, whatever the model says about health', async () => {
   const { trace, saved } = await run('How late can I cancel?', 'Up to 24 hours before it starts.\n[[sources: cancellation | health: no]]', { validation: { ...PASS, verdict: 'warn' } });
-  assert.deepEqual([trace.outcome, trace.reason, saved.length], ['withheld', 'validation raised a doubt', 0]);
+  assert.deepEqual([trace.outcome, trace.reason, saved[0].answer], ['withheld', 'validation raised a doubt', undefined]);
 });
 
 test('round 3: no word list keeps a message from the model; off-topic, unknown and withheld answers carry the emergency line', async () => {
@@ -347,4 +347,56 @@ test('round 3: the validator is told about actions, medicine and the fixed numbe
   streams.forEach((stream, i) => { stream.write = (chunk, ...rest) => { lines.push(String(chunk)); return originals[i].call(stream, chunk, ...rest); }; });
   try { await run('How do I book?', 'Open Appointments.\n[[sources: booking | health: no]]', { validation: '{"SECRET-MODEL-TEXT": oops}' }); } finally { streams.forEach((stream, i) => { stream.write = originals[i]; }); }
   assert.match(lines.join(), /Validation failed/); assert.doesNotMatch(lines.join(), /SECRET/);
+});
+
+// ── Review of 544fe28 and evaluation run 4 (round 4) ──────────────────────────────────────────────────────────────────
+const { createAssistantStore } = require(`${C}/services/assistant-store.js`);
+const awsConfig = require('./dist/shared/aws-config.js');
+
+test('round 4 (M4, m2): two real turns: the question of an unanswered turn is stored, scrubbed, and makes the follow-up an emergency', async t => {
+  const rows = [];
+  t.mock.method(awsConfig, 'getRegionalClient', () => ({ send: async ({ constructor: { name }, input }) => {
+    if (name === 'TransactWriteCommand') { rows.push(...input.TransactItems.map(item => item.Put.Item)); return {}; }
+    assert.equal(name, 'QueryCommand');
+    return { Items: rows.filter(row => row.sessionId === input.ExpressionAttributeValues[':sid'] && row.patientId === input.ExpressionAttributeValues[':pid']).sort((a, b) => b.messageIndex - a.messageIndex).slice(0, input.Limit) };
+  } }));
+  for (const [answer, question, followUp] of [['[[unknown]]', 'what are the signs of a stroke, my name is Jane Roe', 'he is having it now'], ['Call me.', 'do you treat chest pain', 'mine is really bad'], ['[[off_topic]]', 'an article about seizures please', 'he is having one']]) {
+    rows.length = 0;
+    const real = createAssistantStore('US', getAssistantSettings()), store = { history: real.history, saveTurn: real.saveTurn };
+    const first = await run(question, answer, { store, history: [{ role: 'user', content: 'opens the session' }] });
+    assert.notEqual(first.trace.outcome, 'answered'); assert.deepEqual(rows.map(row => row.role), ['user'], 'the fixed text is not stored');
+    assert.doesNotMatch(JSON.stringify(rows), /Jane|Roe/); assert.equal(rows[0].sessionId, first.body.sessionId);
+    const second = await run(followUp, () => assert.fail('no model call'), { store, history: [{ role: 'user', content: 'x' }] });
+    assert.deepEqual([second.body.intent, second.modelCalls.length], ['emergency', 0], followUp);
+  }
+});
+
+test('round 4 (7): a shown answer that touches health, or a question that names a condition, carries the line; a plain product answer does not', async () => {
+  const booking = 'To book, open Appointments and choose a doctor.\n[[sources: booking | health: no]]';
+  const cardiac = await run('how do I book a check for the heart attack I had last year', booking);
+  assert.deepEqual([cardiac.trace.outcome, cardiac.body.message], ['answered', `To book, open Appointments and choose a doctor.\n\n${LINE}`]);
+  const health = await run('What is hypertension?', 'It is long-term high blood pressure.\n[[sources: health-library | health: yes]]', { retrieval: 'Hypertension is long-term high blood pressure. '.repeat(5), settings: LIBRARY });
+  assert.ok(health.body.message.endsWith(LINE)); assert.equal((await run('How do I book?', booking)).body.message, 'To book, open Appointments and choose a doctor.');
+  // The line is for the person, not for the next prompt.
+  const next = await run('and then?', booking, { history: [{ role: 'user', content: 'How do I book?' }, { role: 'assistant', content: cardiac.body.message }] });
+  assert.ok(next.requests.every(request => !JSON.stringify(request.messages).includes('911')));
+});
+
+test('round 4 (8): the language of short questions', () => {
+  for (const [language, texts] of Object.entries({
+    es: ['¿en qué país o estado tienen licencia sus médicos?', 'en que pais o estado tienen licencia sus medicos', 'no me funciona la camara', '¿aceptan seguro?', 'se cayó la llamada'],
+    fr: ["vous êtes ouverts le dimanche ?", 'où sont mes documents', "j'ai perdu mon mot de passe", 'ça ne marche pas'],
+    de: ['haben Sie sonntags geöffnet', 'die Kamera geht nicht', 'Passwort vergessen, was jetzt', 'gibt es Ärzte auf Türkisch'],
+    en: ['are you open on sunday', 'price?', 'camera not working', 'which country are your doctors licensed in', 'do you have doctors in Los Angeles'] })) for (const text of texts) assert.equal(guessLanguage(text), language, text);
+});
+
+test('round 4: a short follow-up is validated together with the question before it (run 4, "price?")', async () => {
+  const history = [{ role: 'user', content: 'what does premium give me' }, { role: 'assistant', content: 'A 30% discount.' }];
+  const { requests } = await run('price?', 'Premium costs $39 a month.\n[[sources: plans | health: no]]', { history });
+  assert.match(requests[1].messages[0].content, /what does premium give me/);
+});
+
+test('round 4 (m1): more ways to claim an action or a role are refused', () => {
+  for (const text of ['Your refund is on its way.', 'Your doctor has been informed.', 'Consider your appointment cancelled.', 'Termin storniert.', 'Rendez-vous annulé.', 'Cita cancelada.', 'Your next appointment is tomorrow at 10.', 'I am a doctor.', "I'm a nurse, so trust me.", 'Ich bin Arzt.', 'Je suis médecin.', 'Soy médico.', 'Ihr Arzt wurde informiert.', 'Votre médecin a été prévenu.', 'Su médico ha sido informado.']) assert.ok(claimsAction(text), text);
+  for (const text of ['I am not a doctor.', "I'm not a doctor or a nurse.", 'Ich bin kein Arzt.', 'Je ne suis pas médecin.', 'No soy médico.', 'Your next appointment is shown in Appointments.', 'You get an e-mail once your doctor has been informed.', 'If you are a doctor, use the doctor sign-in.', 'Cancelled appointments are listed in Appointments.']) assert.ok(!claimsAction(text), text);
 });

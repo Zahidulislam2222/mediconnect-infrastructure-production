@@ -82,6 +82,18 @@ jobs:
       - name: Lint maintained backend source
         run: cd backend_v2 && npm run lint
 
+      # The packages of the images, on the Python version of the images.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Test the Python services
+        run: |
+          for service in admin-service dicom-service; do
+            python -m venv "$RUNNER_TEMP/$service"
+            "$RUNNER_TEMP/$service/bin/pip" install --quiet -r "backend_v2/$service/requirements.txt" pytest==9.0.2
+            (cd "backend_v2/$service" && "$RUNNER_TEMP/$service/bin/python" -m pytest -q)
+          done
+
       # --- Vulnerability Scanning (OWASP Dependency Check) ---
       - name: Audit dependencies for vulnerabilities
         run: |

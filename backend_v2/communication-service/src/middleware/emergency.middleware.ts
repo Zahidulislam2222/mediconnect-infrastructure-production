@@ -3,16 +3,16 @@
  * the texts they write; carryEmergencyLine covers what comes from elsewhere on the way (sign-in, identity check, request
  * limits, form checks, faults), so no refusal leaves a person without it. Both read the language from the message itself.
  */
-import express, { NextFunction, Request, Response } from 'express';
+import express, { ErrorRequestHandler, NextFunction, Request, Response, Router } from 'express';
 import { randomUUID } from 'crypto';
-import { safeLog } from '../../../shared/logger';
+import { writeAuditLog } from '../../../shared/audit';
+import { safeError } from '../../../shared/logger';
 import { assistantCopy, guessLanguage } from '../utils/assistant-content';
 import { EmergencyMatch, detectEmergency, emergencyGuidance, emergencyLine } from '../utils/emergency';
 import { authMiddleware } from './auth.middleware';
 
 /** The two routes a person may describe an emergency to. */
-export const EMERGENCY_ROUTES = ['/chatbot/message', '/ai/symptoms'];
-const isEmergencyRoute = (req: Request) => req.method === 'POST' && EMERGENCY_ROUTES.includes(req.path.toLowerCase().replace(/\/+$/, ''));
+const EMERGENCY_ROUTES = ['/chatbot/message', '/ai/symptoms'];
 
 const typedText = (req: Request): string => [req.body?.message, req.body?.text].find((value): value is string => typeof value === 'string') ?? '';
 const regionOf = (req: Request): 'US' | 'EU' => /^eu/i.test(String((req as any).user?.region ?? req.headers['x-user-region'] ?? '').trim()) ? 'EU' : 'US';
@@ -34,7 +34,7 @@ function refusalText(req: Request, status: number, error: unknown): string {
 }
 
 /** Must run after the body is parsed and before anything on these routes can answer. */
-export function carryEmergencyLine(req: Request, res: Response, next: NextFunction) {
+function carryEmergencyLine(req: Request, res: Response, next: NextFunction) {
     const send = res.json.bind(res);
     res.json = (body: any) => {
         if (res.statusCode < 400 || !body || typeof body !== 'object') return send(body);
@@ -53,20 +53,39 @@ export function carryEmergencyLine(req: Request, res: Response, next: NextFuncti
 export const symptomEmergencyBody = (req: Request, emergency: EmergencyMatch) =>
     ({ success: true, status: 'available', intent: 'emergency', analysis: { risk: 'Critical', reason: emergencyGuidance(regionOf(req), emergency) } });
 
-const smallJson = express.json({ limit: '64kb' });
-/**
- * The answer once an address used up its requests. People behind one clinic share an address, so a signed-in person who
- * describes an emergency still gets the guidance; it needs no database, model or audit write, so repeating it costs nothing.
- */
-export function overLimit(req: Request, res: Response, _next: NextFunction, options: { statusCode: number; message: unknown }) {
-    const refuse = () => res.status(options.statusCode).json(options.message);
-    if (!isEmergencyRoute(req)) return refuse();
-    // The limit runs before the body is read; a body that cannot be read is simply refused.
-    smallJson(req, res, () => carryEmergencyLine(req, res, () => { void authMiddleware(req, res, () => {
-        const emergency = detectEmergency(typedText(req));
-        if (!emergency) return refuse();
-        safeLog('[RATE] Emergency guidance shown over the request limit');
-        return res.json('text' in req.body && !('message' in req.body) ? symptomEmergencyBody(req, emergency)
-            : { sessionId: typeof req.body.sessionId === 'string' && req.body.sessionId ? req.body.sessionId : randomUUID(), message: emergencyGuidance(regionOf(req), emergency), intent: 'emergency', cached: false, sources: [] });
-    }); }));
+/** At most this many emergencies of one person in this time are written to the audit log, so repeating one costs nothing. */
+const AUDITED = { count: 20, windowMs: 15 * 60 * 1000 };
+const audited = new Map<string, { count: number; until: number }>();
+function mayAudit(userId: string): boolean {
+    const now = Date.now();
+    if (audited.size > 10_000) for (const [id, { until }] of audited) if (until < now) audited.delete(id);
+    const entry = audited.get(userId);
+    if (!entry || entry.until < now) { audited.set(userId, { count: 1, until: now + AUDITED.windowMs }); return true; }
+    return ++entry.count <= AUDITED.count;
 }
+
+/**
+ * C1: answers a signed-in person who describes an emergency before any request limit, identity check, setting or database
+ * can delay or refuse it. Nothing here waits for a store: the audit entry is written behind the answer.
+ */
+function answerEmergency(req: Request, res: Response, next: NextFunction) {
+    const emergency = detectEmergency(typedText(req));
+    if (!emergency) return next();
+    const userId = String((req as any).user.sub), isSymptomCheck = typeof req.body.message !== 'string', region = regionOf(req);
+    if (mayAudit(userId)) {
+        writeAuditLog(userId, isSymptomCheck ? 'AI_SYSTEM' : userId, isSymptomCheck ? 'SYMPTOM_CHECK' : 'CHATBOT_MESSAGE', 'Intent: emergency, fixed guidance shown', { region, ipAddress: req.ip })
+            .catch((err: any) => safeError('[EMERGENCY] Audit write failed', { error: err?.message }));
+    }
+    return res.json(isSymptomCheck ? symptomEmergencyBody(req, emergency)
+        : { sessionId: typeof req.body.sessionId === 'string' && req.body.sessionId ? req.body.sessionId : randomUUID(), message: emergencyGuidance(region, emergency), intent: 'emergency', cached: false, sources: [] });
+}
+
+/** A body that is no JSON or far too long: an answer in the usual form instead of the framework's error page. */
+const unreadable: ErrorRequestHandler = (err, _req, res, next) =>
+    err?.status >= 400 && err.status < 500 ? res.status(err.status).json({ error: 'INVALID_MESSAGE', message: 'This message could not be read.' }) : next(err);
+
+/** For the two routes a person may describe an emergency to; mount it before every request limit. */
+export const emergencyFirst = Router();
+emergencyFirst.use(EMERGENCY_ROUTES, carryEmergencyLine);
+emergencyFirst.post(EMERGENCY_ROUTES, express.json({ limit: '64kb' }), authMiddleware, answerEmergency);
+emergencyFirst.use(EMERGENCY_ROUTES, unreadable);

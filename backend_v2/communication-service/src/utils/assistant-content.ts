@@ -8,13 +8,16 @@ export type AssistantLanguage = 'en' | 'de' | 'fr' | 'es';
 const text = z.string().trim().min(1);
 const fixed = z.object({ unknown: text, medical: text, unverified: text, unavailable: text, offTopic: text }).strict();
 const errors = z.object({ disabled: text, unavailable: text, identity: text, suspended: text, invalid: text, tooLong: text, messages: text, messagesFree: z.string(), tokens: text, tooMany: text }).strict();
-const symptoms = z.object({ withheld: text, none: text, unavailable: text }).strict();
+const symptoms = z.object({
+    doctor_today: text, doctor_soon: text, self_care: text, not_enough: text, unavailable: text, limit: text,
+    reportTitle: text, reportDate: text, reportNumber: text, reportNote: text,
+}).strict();
 const hints = z.array(text).nonempty();
 const copySchema = z.object({
     system: z.array(z.string()).nonempty(), symptomSystem: z.array(z.string()).nonempty(), greeting: text,
     fixed: z.object({ en: fixed, de: fixed, fr: fixed, es: fixed }).strict(),
     errors: z.object({ en: errors, de: errors, fr: errors, es: errors }).strict(),
-    /** The symptom checker: shown in place of a model text that failed the fixed checks, and when nothing could be assessed. */
+    /** The symptom checker: every text a person reads there. The model only chooses which one. */
     symptoms: z.object({ en: symptoms, de: symptoms, fr: symptoms, es: symptoms }).strict(),
     languageHints: z.object({ en: hints, de: hints, fr: hints, es: hints }).strict(),
 }).strict();
@@ -89,14 +92,17 @@ export function findEntries(question: string, previous: string | undefined, limi
         : [...merged, ...assistantKnowledge.entries.filter(entry => assistantKnowledge.general.includes(entry.id))].slice(0, limit);
 }
 
+const OWN_LETTERS = { de: /[äöüß]/, fr: /[çœèêàùîûëï]/, es: /[¿¡ñ]/ };
 /** Enough text to tell the language; longer text costs no more. */
 const LANGUAGE_SAMPLE = 2000;
 /** The language of the fixed answer: the one whose everyday words occur most; English when nothing decides. */
 export function guessLanguage(message: string): AssistantLanguage {
-    const words = message.slice(0, LANGUAGE_SAMPLE).normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().match(/\p{L}+/gu) ?? [];
+    const sample = message.slice(0, LANGUAGE_SAMPLE).normalize('NFC').toLowerCase();
+    const words = sample.normalize('NFKD').replace(/\p{M}/gu, '').match(/\p{L}+/gu) ?? [];
     let best: AssistantLanguage = 'en', most = words.filter(word => assistantCopy.languageHints.en.includes(word)).length;
     for (const language of ['de', 'fr', 'es'] as const) {
-        const count = words.filter(word => assistantCopy.languageHints[language].includes(word)).length;
+        // A letter or sign that only this language of the four uses counts as much as two words.
+        const count = words.filter(word => assistantCopy.languageHints[language].includes(word)).length + (OWN_LETTERS[language].test(sample) ? 2 : 0);
         if (count > most) { best = language; most = count; }
     }
     return best;

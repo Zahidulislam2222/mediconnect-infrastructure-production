@@ -44,3 +44,20 @@ for (const [service, path, list] of [['doctor', 'modules/clinical/elr.controller
     } finally { mock.restoreAll(); }
   });
 }
+
+test('filing a case report finds the patient by the key of the live table', async () => {
+  const require = createRequire(new URL('../patient-service/package.json', import.meta.url));
+  const aws = require('./dist/shared/aws-config.js'); mock.method(require('./dist/shared/audit.js'), 'writeAuditLog', async () => {});
+  const { createECR, getReportableConditions } = require('./dist/patient-service/src/modules/clinical/ecr.controller.js'), saved = [];
+  mock.method(aws, 'getRegionalClient', () => ({ send: async ({ input }) => {
+    if (input.Item) { saved.push(input.Item); return {}; }
+    assert.deepEqual(Object.keys(input.Key), ['patientId']); return { Item: { patientId: 'the-patient' } };
+  } }));
+  const answer = {}, res = { set() { return this; }, status(code) { answer.status = code; return this; }, json(body) { answer.body = body; return this; } };
+  try {
+    await getReportableConditions({ user: { region: 'US' }, query: {}, headers: {} }, res);
+    const conditionCode = JSON.stringify(answer.body).match(/"code":"([^"]+)"/)[1];
+    await createECR({ user: { id: 'the-doctor', region: 'US', isDoctor: true }, body: { patientId: 'the-patient', conditionCode }, query: {}, headers: { 'x-user-region': 'US' } }, res);
+    assert.equal(answer.status, 201, JSON.stringify(answer.body)); assert.equal(saved[0].patientId, 'the-patient');
+  } finally { mock.restoreAll(); }
+});

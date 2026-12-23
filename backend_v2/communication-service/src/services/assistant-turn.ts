@@ -11,8 +11,8 @@
  *   C3 an answer names the approved entries it used; without approved information the answer is an honest "don't know";
  *   C4 system rules travel as the system prompt; knowledge, history and the message are marked as untrusted data;
  *   C6 a model answer is shown only when the fixed checks and its validation passed; a doubt is a refusal;
- *   and every text that is not such an answer (refused, unavailable, unknown, off-topic, withheld) says where to turn in an
- *   emergency.
+ *   and every text that is not such an answer (refused, unavailable, unknown, off-topic, withheld), and every answer that
+ *   touches health, says where to turn in an emergency: the word lists will always miss some wording.
  */
 import { createHash, randomUUID } from 'crypto';
 import { AssistantSettings } from '../../../shared/settings';
@@ -22,7 +22,7 @@ import { safeError, safeLog } from '../../../shared/logger';
 import { AiTurnUsage, runAiTurn } from '../utils/ai-provider';
 import { Intent, advisesMedicine, claimsAction, detectIntent, isAbuse, statesUnapprovedDose, untrusted } from '../utils/answer-guards';
 import { KnowledgeEntry, SYSTEM_PROMPT, assistantCopy, assistantKnowledge, findEntries, guessLanguage } from '../utils/assistant-content';
-import { EmergencyMatch, detectEmergency, detectEmergencyInContext, emergencyGuidance, emergencyLine } from '../utils/emergency';
+import { EmergencyMatch, detectEmergency, detectEmergencyInContext, emergencyGuidance, emergencyLine, mentionsEmergency, withoutEmergencyLine } from '../utils/emergency';
 import { ModelRouter } from '../utils/model-router';
 import { scrubUserText } from '../utils/pii-scrubber';
 import { executeQueryPlan, planQuery } from '../utils/query-planner';
@@ -78,10 +78,11 @@ const today = () => new Date().toISOString().split('T')[0];
 /**
  * What a generated turn may persist. Only an answer the user was shown and that passed validation is cached. A turn counts against the daily messages whenever a model attempt reserved on the AI ledger,
  * even if no answer came back, so one client cannot drain the global cap for free; it is given back only when every call
- * was refused before reserving. Fixed texts are not saved to the history, so they never come back in later prompts.
+ * was refused before reserving. The person's question is saved in every case, because a follow-up ("he is having it now") only makes
+ * sense with it; a fixed text is not saved as an answer, so it never comes back in later prompts.
  */
-export function turnPersistence(turn: { shown: boolean; trusted: boolean; reserved: boolean }): { cache: boolean; countUsage: boolean; saveHistory: boolean } {
-    return { cache: turn.shown && turn.trusted, countUsage: turn.reserved || turn.shown, saveHistory: turn.shown };
+export function turnPersistence(turn: { shown: boolean; trusted: boolean; reserved: boolean }): { cache: boolean; countUsage: boolean; saveAnswer: boolean } {
+    return { cache: turn.shown && turn.trusted, countUsage: turn.reserved || turn.shown, saveAnswer: turn.shown };
 }
 
 type ModelSignal = 'unknown' | 'off_topic' | 'emergency' | 'self_harm';
@@ -229,7 +230,7 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
     // "He is having it now" is an emergency only together with the question before it.
     const inContext = detectEmergencyInContext(message, history.filter(item => item.role === 'user').map(item => String(item.content)));
     if (inContext) return answerEmergency(inContext);
-    history = history.map(item => item.role === 'user' ? { ...item, content: scrubUserText(String(item.content)) } : item);
+    history = history.map(item => ({ ...item, content: item.role === 'user' ? scrubUserText(String(item.content)) : withoutEmergencyLine(String(item.content)) }));
 
     // ── Shared answers: never for a follow-up, a health question or a message with something personal in it
     const cacheKey = !history.length && intent !== 'medical' && !scrubbedMessage.includes('[REDACTED') ? answerCacheKey(region, scrubbedMessage) : undefined;
@@ -237,7 +238,7 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
     if (cached) {
         const claimed = await claim(FIXED_ANSWER_TOKENS);
         if (typeof claimed !== 'number') return claimed;
-        await store.saveTurn({ sessionId, patientId, startedAt, question: message, answer: cached.message, intent, cached: true });
+        await store.saveTurn({ sessionId, patientId, startedAt, question: scrubbedMessage, answer: cached.message, intent, cached: true });
         return { status: 200, trace: { outcome: 'cached' },
             body: { sessionId, message: cached.message, intent, cached: true, sources: cached.sources, remaining: limits.messages - claimed } };
     }
@@ -290,6 +291,7 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
         if (answer.signal === 'emergency' || answer.signal === 'self_harm') {
             // The word lists did not see it, the model did: the same fixed guidance answers.
             await settle(true, '');
+            await store.saveTurn({ sessionId, patientId, startedAt, question: scrubbedMessage, intent, cached: false });
             return answerEmergency({ kind: answer.signal, language }, trace);
         }
         if (answer.signal === 'unknown') {
@@ -302,13 +304,13 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
             // An answer the free checks already refuse is not worth a paid validation.
             const refused = judgeAnswer(answer, reviewed, { ...skippedValidation(''), skipped: false, trusted: true });
             validation = refused.show
-                ? await validateResponse(scrubbedMessage, approved, answer.text, intent, region, deps.models)
+                ? await validateResponse(scrubbedMessage, approved, answer.text, intent, region, deps.models, previous)
                 : skippedValidation(refused.reason!);
             const verdict = refused.show ? judgeAnswer(answer, reviewed, validation) : refused;
             trace.reason = verdict.reason;
             shown = verdict.show;
             trace.outcome = shown ? 'answered' : 'withheld';
-            answerText = shown ? answer.text : safe(health && (intent === 'medical' || answer.sources.length) ? fixed.medical : answer.sources.length ? fixed.unverified : fixed.unknown);
+            answerText = shown ? (health || mentionsEmergency(message) ? safe(answer.text) : answer.text) : safe(health && (intent === 'medical' || answer.sources.length) ? fixed.medical : answer.sources.length ? fixed.unverified : fixed.unknown);
             sources = shown ? answer.sources : [];
             if (trace.reason) safeLog(`Assistant answer ${trace.outcome}: ${trace.reason}`);
         }
@@ -319,7 +321,7 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
     const persist = turnPersistence({ shown, trusted: validation.trusted, reserved: aiUsage.reserved });
     if (persist.cache && cacheKey) await deps.cache.set(cacheKey, JSON.stringify({ message: answerText, sources }), settings.cacheTtlSeconds);
     await settle(persist.countUsage, answerText);
-    if (persist.saveHistory) await store.saveTurn({ sessionId, patientId, startedAt, question: message, answer: answerText, intent, cached: false });
+    await store.saveTurn({ sessionId, patientId, startedAt, question: scrubbedMessage, ...(persist.saveAnswer ? { answer: answerText } : {}), intent, cached: false });
 
     const responseTimeMs = Date.now() - startedAt;
     await deps.audit(patientId, 'CHATBOT_MESSAGE',

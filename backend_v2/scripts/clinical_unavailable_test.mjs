@@ -12,15 +12,15 @@ process.env.AWS_EC2_METADATA_DISABLED = 'true';
 process.env.NODE_ENV = 'test';
 process.env.REDIS_URL = '';
 const require = createRequire(new URL('../communication-service/package.json', import.meta.url));
-const { parseClinicalAssessment, AIUnavailableError } = require('./dist/communication-service/src/utils/clinical-assessment.js');
+const { parseSymptomResult, AIUnavailableError } = require('./dist/communication-service/src/utils/clinical-assessment.js');
 const { AICircuitBreaker } = require('./dist/communication-service/src/utils/ai-circuit-breaker.js');
 const { AIProvider } = require('./dist/communication-service/src/utils/ai-provider.js');
 
-test('malformed assessments fail closed rather than inventing Medium', () => {
-  for (const text of ['invalid', '{}', '{"risk":"Medium"}', '{"risk":"Low","reason":""}', '{"risk":"Error","reason":"test"}']) {
-    assert.throws(() => parseClinicalAssessment(text), AIUnavailableError);
+test('malformed results fail closed rather than inventing one', () => {
+  for (const text of ['invalid', '{}', '{"risk":"Medium"}', '{"risk":"Low","reason":"test"}', '{"result":"fine"}', '{"result":""}']) {
+    assert.throws(() => parseSymptomResult(text), AIUnavailableError);
   }
-  assert.equal(parseClinicalAssessment('{"risk":"High","reason":"Synthetic response"}').risk, 'High');
+  assert.equal(parseSymptomResult('{"result":"doctor_soon"}'), 'doctor_soon');
 });
 
 for (const mode of ['generateResponse', 'generateWithConfig']) {
@@ -43,9 +43,8 @@ for (const mode of ['generateResponse', 'generateWithConfig']) {
 // assessment cannot persist anything; this checks the 503 contract.
 test('real local HTTP controller returns503 with no report or persistence on unavailable/invalid AI', async () => {
   const express = require('express');
-  const { ComprehendMedicalClient } = require('@aws-sdk/client-comprehendmedical');
+  mock.method(require('./dist/shared/aws-config.js'), 'getRegionalClient', () => ({ send: async () => ({ Attributes: { messagesUsed: 1 } }) }));
   const { checkSymptoms } = require('./dist/communication-service/src/controllers/symptom.controller.js');
-  mock.method(ComprehendMedicalClient.prototype, 'send', async () => ({ Entities: [{ Category: 'MEDICAL_CONDITION', Text: 'Synthetic symptoms' }] }));
   let outcome = 'unavailable';
   mock.method(AICircuitBreaker.prototype, 'generateResponse', async () => {
     if (outcome === 'unavailable') throw new AIUnavailableError();

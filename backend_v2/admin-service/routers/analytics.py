@@ -11,7 +11,7 @@ from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, Query
 from boto3.dynamodb.conditions import Attr
 
-from middleware.auth import require_admin
+from middleware.auth import admin_region, require_admin
 from utils.dynamo import get_table, TABLE_PATIENTS, TABLE_DOCTORS, TABLE_APPOINTMENTS, TABLE_TRANSACTIONS
 from utils.audit import write_audit_log
 from utils.doctor_status import SUSPENDED_DOCTOR_STATUS
@@ -43,7 +43,7 @@ def _count(table, condition=None) -> int:
 
 @router.get("/overview")
 async def platform_overview(
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
     """
@@ -89,7 +89,7 @@ async def platform_overview(
 
 @router.get("/revenue")
 async def revenue_summary(
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     period: str = Query("30d", regex="^(7d|30d|90d|1y|all)$"),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
@@ -143,7 +143,7 @@ async def revenue_summary(
 
 @router.get("/appointments")
 async def appointment_stats(
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
     """Appointment status breakdown."""

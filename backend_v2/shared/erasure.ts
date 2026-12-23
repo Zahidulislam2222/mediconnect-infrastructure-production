@@ -25,6 +25,16 @@ export const patientErasureConfirmed = (row: Record<string, any> | undefined): b
     const requested = row.erasure?.requestId;
     return requested === undefined || approval.requestId === requested;
 };
+/** The same rule for a write: it fails once the erasure is approved, running or done, so the account cannot come back. */
+export const PATIENT_NOT_ERASED = {
+    condition: 'attribute_exists(patientId) AND attribute_not_exists(erasureOwner)'
+        + ' AND (attribute_not_exists(#accountStatus) OR (#accountStatus <> :erasedStatus AND #accountStatus <> :deletedStatus))'
+        + ' AND (attribute_not_exists(erasureApproval) OR erasureApproval.decision <> :erasureApproved)',
+    names: { '#accountStatus': 'status' },
+    values: { ':erasedStatus': PATIENT_ERASED_STATUS, ':deletedStatus': 'DELETED', ':erasureApproved': 'APPROVED' },
+} as const;
+/** Answer to someone who still changes an account that is being erased. */
+export const ACCOUNT_CLOSING = { code: 'ACCOUNT_CLOSING', error: 'This account is being closed and can no longer be changed.' } as const;
 /** A doctor row that was erased (status DELETED, or the erasure marker that is never removed). */
 export const doctorErasureConfirmed = (row: Record<string, any> | undefined): boolean =>
     !!row && (row.verificationStatus === DOCTOR_ERASED_STATUS || row.erasureStartedAt !== undefined);

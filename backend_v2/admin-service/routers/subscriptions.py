@@ -17,7 +17,7 @@ from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from middleware.auth import require_admin
+from middleware.auth import admin_region, require_admin
 from utils.dynamo import get_table, TABLE_SUBSCRIPTIONS, TABLE_APPOINTMENTS, TABLE_DOCTORS
 from utils.audit import write_audit_log
 from utils.doctor_status import is_condition_failure, is_erased
@@ -55,7 +55,7 @@ def _scan_all(table, **kwargs) -> List[Dict[str, Any]]:
 async def list_subscriptions(
     status: Optional[str] = Query(None, description="Filter by status: active, past_due, cancelled, incomplete"),
     plan: Optional[str] = Query(None, description="Filter by plan: plus, premium"),
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
     """List the region's subscriptions with optional filters (all pages)."""
@@ -83,7 +83,7 @@ async def list_subscriptions(
 # ─── SUBSCRIPTION METRICS ────────────────────────────────────────────────
 
 @router.get("/subscriptions/metrics")
-async def get_subscription_metrics(region: str = Query("us-east-1"), admin: Dict[str, Any] = Depends(require_admin)):
+async def get_subscription_metrics(region: str = Depends(admin_region), admin: Dict[str, Any] = Depends(require_admin)):
     """Plan and status counts for the region. Revenue comes from Stripe and the revenue analytics, not from here."""
     items = _scan_all(get_table(TABLE_SUBSCRIPTIONS, region))
     by_status: Dict[str, int] = {}
@@ -102,7 +102,7 @@ async def get_subscription_metrics(region: str = Query("us-east-1"), admin: Dict
 # ─── SINGLE SUBSCRIPTION DETAIL ─────────────────────────────────────────
 
 @router.get("/subscriptions/{patient_id}")
-async def get_subscription_detail(patient_id: str, region: str = Query("us-east-1"), admin: Dict[str, Any] = Depends(require_admin)):
+async def get_subscription_detail(patient_id: str, region: str = Depends(admin_region), admin: Dict[str, Any] = Depends(require_admin)):
     """One patient's subscription."""
     item = get_table(TABLE_SUBSCRIPTIONS, region).get_item(Key={"patientId": patient_id}).get("Item")
     if not item:
@@ -114,7 +114,7 @@ async def get_subscription_detail(patient_id: str, region: str = Query("us-east-
 # ─── FREEZE / UNFREEZE ──────────────────────────────────────────────────
 
 @router.post("/subscriptions/{patient_id}/freeze")
-async def freeze_subscription(patient_id: str, body: FreezeRequest, region: str = Query("us-east-1"),
+async def freeze_subscription(patient_id: str, body: FreezeRequest, region: str = Depends(admin_region),
                               admin: Dict[str, Any] = Depends(require_admin)):
     """Freeze a subscription's benefits (fraud or dispute follow-up)."""
     now = datetime.now(timezone.utc).isoformat()
@@ -136,7 +136,7 @@ async def freeze_subscription(patient_id: str, body: FreezeRequest, region: str 
 
 
 @router.post("/subscriptions/{patient_id}/unfreeze")
-async def unfreeze_subscription(patient_id: str, region: str = Query("us-east-1"), admin: Dict[str, Any] = Depends(require_admin)):
+async def unfreeze_subscription(patient_id: str, region: str = Depends(admin_region), admin: Dict[str, Any] = Depends(require_admin)):
     """Remove the admin freeze; benefits return only when no Stripe dispute still blocks them.
 
     Phase 4 review #9: only an admin freeze can be removed here. A row without ADMIN_FREEZE in its blocking set (a
@@ -177,7 +177,7 @@ async def unfreeze_subscription(patient_id: str, region: str = Query("us-east-1"
 # ─── FRAUD MONITORING ────────────────────────────────────────────────────
 
 @router.get("/fraud/alerts")
-async def get_fraud_alerts(region: str = Query("us-east-1"), admin: Dict[str, Any] = Depends(require_admin)):
+async def get_fraud_alerts(region: str = Depends(admin_region), admin: Dict[str, Any] = Depends(require_admin)):
     """Suspicious subscription patterns: quick cancellations, frozen subscriptions, and frequent same doctor-patient
     pairs among a sample of confirmed appointments (the pair check reads at most APPOINTMENT_SAMPLE_LIMIT rows)."""
     alerts: List[Dict[str, Any]] = []
@@ -216,7 +216,7 @@ async def get_fraud_alerts(region: str = Query("us-east-1"), admin: Dict[str, An
 # ─── DOCTOR RATE CHANGE REVIEW ──────────────────────────────────────────
 
 @router.get("/doctors/rate-changes")
-async def get_rate_changes(region: str = Query("us-east-1"), admin: Dict[str, Any] = Depends(require_admin)):
+async def get_rate_changes(region: str = Depends(admin_region), admin: Dict[str, Any] = Depends(require_admin)):
     """Doctors whose consultation fee changed (rateHistory, written by doctor-service tier.controller).
     Erased doctors are left out; the stored (encrypted) name is not returned."""
     changes = []

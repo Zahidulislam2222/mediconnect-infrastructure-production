@@ -61,6 +61,16 @@ class RequestSizeLimitMiddleware(BaseHTTPMiddleware):
 
 
 # ─── Rate Limiting Middleware (DDoS Prevention) ──────────────────────────
+def caller_address(request: Request) -> str:
+    """
+    The address a request came from. On Cloud Run every connection comes from its proxy, which appends the caller's
+    address to X-Forwarded-For; without this all callers shared one allowance (found 2026-12-23). Only the last entry
+    counts, the caller can write the earlier ones: the same rule as "trust proxy: 1" in the Node services.
+    """
+    forwarded = ",".join(request.headers.getlist("x-forwarded-for")).split(",")[-1].strip()
+    return forwarded or (request.client.host if request.client else "unknown")
+
+
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """
     Sliding window rate limiter: 30 requests per 15 minutes per IP.
@@ -100,7 +110,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if request.url.path in ("/health", "/dicomweb/metadata"):
             return await call_next(request)
 
-        client_ip = request.client.host if request.client else "unknown"
+        client_ip = caller_address(request)
         now = time.time()
 
         # Try Redis first

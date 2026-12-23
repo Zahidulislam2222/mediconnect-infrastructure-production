@@ -12,7 +12,7 @@ from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
-from middleware.auth import require_admin
+from middleware.auth import admin_region, require_admin
 from utils.dynamo import get_table, TABLE_PATIENTS, TABLE_DOCTORS, TABLE_APPOINTMENTS
 from utils.audit import write_audit_log
 from utils.phi import readable
@@ -51,7 +51,7 @@ def _change_patient(table, patient_id: str, item: Dict[str, Any], **change) -> N
 
 @router.get("/patients")
 async def list_patients(
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     limit: int = Query(50, ge=1, le=100),
     start_key: Optional[str] = None,
     admin: Dict[str, Any] = Depends(require_admin),
@@ -85,7 +85,7 @@ async def list_patients(
 @router.get("/patients/{patient_id}")
 async def get_patient(
     patient_id: str,
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
     """Get detailed patient profile."""
@@ -107,7 +107,7 @@ async def get_patient(
 async def suspend_patient(
     patient_id: str,
     body: SuspendRequest,
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
     """Suspend a patient account: nothing new can be started (shared/account-status.ts). An erased patient stays erased."""
@@ -140,7 +140,7 @@ async def suspend_patient(
 async def reactivate_patient(
     patient_id: str,
     body: ReactivateRequest,
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
     """Reactivate a suspended patient account."""
@@ -170,7 +170,7 @@ async def reactivate_patient(
 
 @router.get("/doctors")
 async def list_doctors(
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     limit: int = Query(50, ge=1, le=100),
     start_key: Optional[str] = None,
     admin: Dict[str, Any] = Depends(require_admin),
@@ -204,7 +204,7 @@ async def list_doctors(
 @router.get("/doctors/{doctor_id}")
 async def get_doctor(
     doctor_id: str,
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
     """Get detailed doctor profile."""
@@ -226,7 +226,7 @@ async def get_doctor(
 async def suspend_doctor(
     doctor_id: str,
     body: SuspendRequest,
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
     """Suspend a doctor account. An erased doctor is never suspended (T8-62: suspend then reactivate would undo it).
@@ -287,7 +287,7 @@ async def suspend_doctor(
 async def reactivate_doctor(
     doctor_id: str,
     body: ReactivateRequest,
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
     """Reactivate a suspended doctor account, restoring the status recorded at suspension (T8-66).

@@ -112,7 +112,7 @@ const appointment = (overrides = {}) => ({
 
 function harness({ region = 'US', appointments = [appointment()], refund = 'succeeded', stripeKey = true, failFinalize = 0,
   bills = [], beforeFinalize = null, providerRefunds = [], commitThenFail = 0, afterStatusQuery = null, failDecrypt = false,
-  subscription = null, doctorSpecialty = undefined, failDobDecrypt = false, failNameDecrypt = false, beforeClaim = null, visitConflicts = 0, payment = {}, failLedgerPut = false } = {}) {
+  subscription = null, doctorSpecialty = undefined, failDobDecrypt = false, failNameDecrypt = false, beforeClaim = null, visitConflicts = 0, ledgerConflicts = 0, payment = {}, failLedgerPut = false } = {}) {
   const rows = new Map();
   const key = (table, item) => `${table}|${KEYS[table].map(k => item[k]).join('|')}`;
   const put = (table, item) => rows.set(key(table, item), structuredClone(item));
@@ -224,8 +224,10 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
     if (kind === 'TransactWriteCommand') {
       const writesAppointment = input.TransactItems.some(entry => Object.values(entry)[0].TableName === APPOINTMENTS);
       if (writesAppointment && finalizeFailures > 0) { finalizeFailures--; throw new Error('test database failure'); }
+      // The payment webhook touches the ledger row while the booking is saved.
+      if (writesAppointment && ledgerConflicts > 0) { ledgerConflicts--; throw cancelled(input.TransactItems.map(entry => Object.values(entry)[0].TableName === BILLS ? 'TransactionConflict' : 'None')); }
       // Runs once, between the claim and the final save, to model a competing writer.
-      if (writesAppointment && beforeFinalize) { const hook = beforeFinalize; beforeFinalize = null; hook({ apt: id => get(APPOINTMENTS, { appointmentId: id }), sub }); }
+      if (writesAppointment && beforeFinalize) { const hook = beforeFinalize; beforeFinalize = null; hook({ apt: id => get(APPOINTMENTS, { appointmentId: id }), sub, bill: ({ billId }) => get(BILLS, { billId }), bills: () => table(BILLS) }); }
       // Another request writes the subscription row at the same moment: DynamoDB cancels with TransactionConflict on that item.
       if (visitConflicts > 0 && input.TransactItems.some(entry => Object.values(entry)[0].TableName === SUBS)) {
         visitConflicts--; throw cancelled(input.TransactItems.map(entry => Object.values(entry)[0].TableName === SUBS ? 'TransactionConflict' : 'None'));
@@ -1359,6 +1361,23 @@ test('booking payment: money taken without a booking keeps its record, marked fo
     assert.deepEqual(h.billRows().map(bill => [bill.status, bill.reviewReason]), [['PAID', 'BOOKING_NOT_SAVED']]);
   } finally { mock.restoreAll(); }
 });
+test('booking payment: a write conflict during the save is tried again instead of giving the visit up', async () => {
+  for (const [ledgerConflicts, status, bill] of [[1, 200, ['PAID', undefined]], [2, 200, ['PAID', undefined]], [3, 500, ['PAID', 'BOOKING_NOT_SAVED']]]) {
+    try {
+      const h = harness({ appointments: [], ledgerConflicts });
+      assert.equal((await h.book()).status, status, `${ledgerConflicts} conflicts`);
+      assert.deepEqual([h.bookedAppointments().length, h.stripe.refundCalls.length], status === 200 ? [1, 0] : [0, 1]);
+      assert.deepEqual(h.billRows().map(row => [row.status, row.reviewReason]), [bill]);
+    } finally { mock.restoreAll(); }
+  }
+});
+test('booking payment: a payment already returned as one without a visit is not booked any more', async () => {
+  try {
+    const h = harness({ appointments: [], beforeFinalize: ({ bill, bills }) => { bill(bills()[0]).status = 'REFUNDED'; } });
+    assert.equal((await h.book()).status, 500);
+    assert.deepEqual([h.bookedAppointments().length, h.billRows().map(row => row.status)], [0, ['REFUNDED']]);
+  } finally { mock.restoreAll(); }
+});
 test('a doctor completes a visit only once it has begun, and never one that was cancelled or missed', async () => {
   const MINUTE = 60_000;
   for (const [label, row, status, expected] of [
@@ -1367,7 +1386,7 @@ test('a doctor completes a visit only once it has begun, and never one that was 
     ['refunded', { status: 'REFUNDED', timeSlot: slot(-HOUR) }, 'COMPLETED', 409], ['completed back to confirmed', { status: 'COMPLETED', timeSlot: slot(-HOUR) }, 'CONFIRMED', 409],
     ['completed back to running', { status: 'COMPLETED', timeSlot: slot(-HOUR) }, 'IN_PROGRESS', 409], ['no valid start', { timeSlot: 'later' }, 'COMPLETED', 409],
     ['ten minutes early, not started', { timeSlot: slot(10 * MINUTE) }, 'COMPLETED', 409],
-    ['started ten minutes early', { timeSlot: slot(10 * MINUTE) }, 'IN_PROGRESS', 200], ['running, finished early', { status: 'IN_PROGRESS', timeSlot: slot(5 * MINUTE) }, 'COMPLETED', 200],
+    ['started ten minutes early', { timeSlot: slot(10 * MINUTE) }, 'IN_PROGRESS', 200], ['running, before its start time', { status: 'IN_PROGRESS', timeSlot: slot(5 * MINUTE) }, 'COMPLETED', 409], ['running, after its start time', { status: 'IN_PROGRESS', timeSlot: slot(-5 * MINUTE) }, 'COMPLETED', 200],
     ['after the start', { timeSlot: slot(-20 * MINUTE) }, 'COMPLETED', 200], ['sent twice', { status: 'COMPLETED', timeSlot: slot(-HOUR) }, 'COMPLETED', 200],
   ]) {
     try {

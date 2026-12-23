@@ -36,7 +36,8 @@ MediConnect acts as a **Business Associate** processing PHI on behalf of Covered
 | Subprocessor | Purpose | PHI Access | BAA Required |
 |-------------|---------|-----------|-------------|
 | AWS | Infrastructure, DynamoDB, S3, KMS, Cognito, Lambda | Yes | Yes (AWS BAA) |
-| GCP | BigQuery analytics, Vertex AI (symptom checker), Cloud Run | Pseudonymized only | Yes (GCP BAA) |
+| GCP | BigQuery analytics, Cloud Run | Pseudonymized only | Yes (GCP BAA) |
+| Anthropic (first choice), OpenRouter (backup) | Answers of the assistant, result of the symptom checker | Text a person typed, after pattern-based removal of personal details; details can remain | Yes. Not in place: synthetic data only until it is |
 | Azure | Backup infrastructure (AKS) | During failover only | Yes (Azure BAA) |
 | Stripe | Payment processing | No PHI (billing only) | No (PCI DSS instead) |
 | Orthanc (self-hosted) | DICOM PACS | Yes (medical images) | Self-hosted, no BAA needed |

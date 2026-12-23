@@ -36,43 +36,7 @@ export const mapToFHIRCommunication = (
 };
 
 /**
- * 2. DiagnosticReport: Symptom Analysis (Category: GE - General)
- */
-export const mapToFHIRDiagnosticReport = (
-    patientId: string,
-    symptoms: string[],
-    analysis: any,
-    provider: string
-) => {
-    return {
-        resourceType: "DiagnosticReport",
-        status: "final",
-        category: [{
-            coding: [{ system: "http://terminology.hl7.org/CodeSystem/v2-0074", code: "GE" }]
-        }],
-        code: {
-            coding: [{ system: "http://loinc.org", code: "11450-4", display: "Problem list - Reported" }],
-            text: "AI Symptom Analysis"
-        },
-        subject: { reference: `Patient/${patientId}` },
-        effectiveDateTime: new Date().toISOString(),
-        issued: new Date().toISOString(),
-        performer: [{ display: provider }],
-        conclusion: `${analysis.risk}: ${analysis.reason}`,
-        contained: [{
-            resourceType: "Observation",
-            id: "reported-symptoms",
-            status: "preliminary",
-            code: { text: "Patient-reported symptoms" },
-            subject: { reference: `Patient/${patientId}` },
-            valueString: symptoms.join(", ")
-        }],
-        result: [{ reference: "#reported-symptoms" }]
-    };
-};
-
-/**
- * 3. DiagnosticReport: Imaging (Category: IMG - Imaging)
+ * 2. DiagnosticReport: Imaging (Category: IMG - Imaging)
  */
 export const mapToFHIRImagingReport = (
     patientId: string,

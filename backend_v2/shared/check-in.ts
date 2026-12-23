@@ -24,12 +24,12 @@ export const CHECK_IN_STATUSES: readonly string[] = ["CONFIRMED", "IN_PROGRESS"]
 export const VISIT_PROGRESS: Record<string, readonly string[]> = { IN_PROGRESS: ["CONFIRMED"], COMPLETED: ["CONFIRMED", "IN_PROGRESS"] };
 
 /**
- * The statuses from which ending the video call completes the visit: one in progress at any time, a confirmed one only from
- * its start. This is the rule PUT /appointments applies to COMPLETED (visitProgressRefusal in the booking service).
+ * The statuses from which ending the video call completes the visit; none before its start time. This is the rule
+ * PUT /appointments applies to COMPLETED (visitProgressRefusal in the booking service).
  */
 export function completableFrom(apt: Record<string, any>, now = Date.now()): string[] {
     const started = now >= Date.parse(apt.timeSlot); // false for a missing or unreadable time
-    return VISIT_PROGRESS.COMPLETED.filter(status => status !== "CONFIRMED" || started);
+    return started ? [...VISIT_PROGRESS.COMPLETED] : [];
 }
 
 /** Answers to a check-in that is refused. */

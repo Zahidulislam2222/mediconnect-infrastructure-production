@@ -9,12 +9,11 @@ import { GetParametersCommand } from "@aws-sdk/client-ssm";
 
 import { communicationRoutes } from "./routes/communication.routes";
 import { aiRoutes } from "./routes/ai.routes";
-import { answerSymptomEmergencyFirst } from './controllers/symptom.controller';
-import { EMERGENCY_ROUTES, carryEmergencyLine, overLimit } from './middleware/emergency.middleware';
+import { emergencyFirst } from './middleware/emergency.middleware';
+import { createRateLimitStore } from '../../shared/rate-limit-store';
 import chatbotRoutes from "./routes/chatbot.routes";
 import { authMiddleware } from './middleware/auth.middleware';
 import { getRegionalSSMClient } from '../../shared/aws-config';
-import { createRateLimitStore } from '../../shared/rate-limit-store'; // 🟢 FIX #9: Redis distributed rate limiting
 import { safeLog, safeError } from '../../shared/logger';
 
 import { setting, getCancellationSettings, getCryptoStartupSettings } from '../../shared/settings';
@@ -47,14 +46,15 @@ app.use(helmet(browserPolicy.helmet));
 app.use(cors(corsOptions)); // 🟢 Apply strict options
 app.options('*', cors(corsOptions));
 
+// An emergency is answered before any limit, and every other answer of those two routes says where to turn (C1).
+app.use(emergencyFirst);
+
 // After CORS, so that a browser can read the refusal.
 // ─── FIX #9: Redis-backed distributed rate limiting ──────────────────────
 const globalLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 100,
     message: { error: "Too many requests. Please try again later." },
-    // An emergency is answered even now, and every refusal of those routes says where to turn (C1).
-    handler: overLimit,
     store: createRateLimitStore('global:comm'),
 });
 app.use(globalLimiter);
@@ -66,7 +66,6 @@ app.use(globalLimiter);
 // Full DICOM files should use the dedicated DICOM service, not this endpoint.
 // ─────────────────────────────────────────────────────────────────────────
 app.use(express.json({ limit: '10mb' }));
-app.use(EMERGENCY_ROUTES, carryEmergencyLine);
 
 // 🟢 HIPAA AUDIT FIX: Secure Identity Logging
 morgan.token('verified-user', (req: any) => {
@@ -103,9 +102,6 @@ const aiLimiter = rateLimit({
     store: createRateLimitStore('comm:ai'),
 });
 
-// Before communicationRoutes, whose identity check covers every path that reaches it: an emergency must be answered for
-// someone without a verified photo ID too, and before any request limit. The routes below keep their own checks.
-app.post("/ai/symptoms", authMiddleware, answerSymptomEmergencyFirst);
 // Auth runs first so aiLimiter can key by req.user.id (not just IP)
 app.use("/ai", authMiddleware, aiLimiter, aiRoutes);
 

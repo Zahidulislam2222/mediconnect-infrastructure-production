@@ -10,13 +10,16 @@ import { requestJurisdiction } from '../../../../shared/region-context';
 import { Request, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { createHmac } from 'crypto';
-import { PutCommand, GetCommand, UpdateCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
+import { PutCommand, GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { getRegionalClient } from '../../../../shared/aws-config';
 import { writeAuditLog } from '../../../../shared/audit';
 import { encryptToken, decryptToken } from '../../../../shared/kms-crypto';
 import { setting } from '../../../../shared/settings';
 
 const TABLE_BB_CONNECTIONS = setting("TABLE_BB_CONNECTIONS");
+
+/** One connection per patient: the table is keyed by connection and patient, so it cannot be asked by patient alone. */
+const connectionKey = (patientId: string) => ({ connectionId: patientId, patientId });
 
 const extractRegion = (req: Request): string => requestJurisdiction(req);
 
@@ -174,8 +177,7 @@ export const handleBlueButtonCallback = async (req: Request, res: Response) => {
         await db.send(new PutCommand({
             TableName: TABLE_BB_CONNECTIONS,
             Item: {
-                patientId: stateData.userId,
-                connectionId: uuidv4(),
+                ...connectionKey(stateData.userId),
                 status: 'connected',
                 accessToken: encryptedAccess,
                 refreshToken: encryptedRefresh,
@@ -203,14 +205,8 @@ export const handleBlueButtonCallback = async (req: Request, res: Response) => {
 // ─── Helper: Get active connection for patient ──────────────────────────────
 
 async function getConnection(db: any, patientId: string, region: string): Promise<any | null> {
-    const { Items } = await db.send(new QueryCommand({
-        TableName: TABLE_BB_CONNECTIONS,
-        KeyConditionExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': patientId },
-    }));
-
-    const active = (Items || []).find((c: any) => c.status === 'connected');
-    if (!active) return null;
+    const { Item: active } = await db.send(new GetCommand({ TableName: TABLE_BB_CONNECTIONS, Key: connectionKey(patientId) }));
+    if (active?.status !== 'connected') return null;
 
     // Decrypt tokens from KMS before use
     active.accessToken = await decryptToken(active.accessToken, region);
@@ -373,7 +369,7 @@ export const disconnectBlueButton = async (req: Request, res: Response) => {
 
         await db.send(new UpdateCommand({
             TableName: TABLE_BB_CONNECTIONS,
-            Key: { patientId },
+            Key: connectionKey(patientId),
             UpdateExpression: 'SET #s = :s, updatedAt = :u, accessToken = :null, refreshToken = :null',
             ExpressionAttributeNames: { '#s': 'status' },
             ExpressionAttributeValues: {

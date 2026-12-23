@@ -128,7 +128,7 @@ export function scrubPII(text: string, maxLength: number | null = MAX_LENGTH): s
         .replace(NUMERIC_DATE, (match, first, _separator, second) => validDay(first, second) ? "[REDACTED_DATE]" : match)
         .replace(WRITTEN_DATE, "[REDACTED_DATE]")
         .replace(NAME_LABEL, scrubName)
-        .replace(NAME_AFTER_SIGN, (match, sign, name) => NOT_A_PERSON.test(name) ? match : `${sign}[REDACTED_NAME]`)
+        .replace(NAME_AFTER_SIGN, (match, sign, name) => NOT_A_PERSON.test(name) || isMedical(name) ? match : `${sign}[REDACTED_NAME]`)
         .replace(DE_ADDRESS, "[REDACTED_ADDRESS]").replace(DE_ADDRESS_OTHER, "[REDACTED_ADDRESS]")
         .replace(FR_ADDRESS, "[REDACTED_ADDRESS]").replace(ES_ADDRESS, "[REDACTED_ADDRESS]")
         .replace(EN_CAPITALISED, "[REDACTED_ADDRESS]").replace(EN_LOWER, "[REDACTED_ADDRESS]")
@@ -149,6 +149,11 @@ const foldWord = (word: string) => word.normalize('NFKD').replace(/\p{M}/gu, '')
 const wordsOf = (text: string) => (text.match(/[\p{L}'’]+/gu) ?? []).map(foldWord);
 /** Words that are no name although they start with a capital: the listed ones and every word of the approved knowledge. */
 const KNOWN_WORDS = new Set([...capitalised.words.flatMap(wordsOf), ...assistantKnowledge.entries.flatMap(entry => wordsOf([entry.title, entry.text, ...entry.keywords].join(' ')))]);
+const MEDICAL_WORDS = new Set(capitalised.medical.flatMap(wordsOf));
+/** Conditions share endings that names do not. */
+const MEDICAL_ENDING = /(?:itis|osis|aemia|emia|pathy|algia|plegia|paresis|ectomy|uria|rrhag\w*|rrh(?:o)?ea|penia|trophy|cardial|itide|cardia|spasm|thorax|carcinoma|melanoma|lymphoma|glioma|sarcoma|hematoma|haematoma)$/;
+/** Losing "Aortic Dissection" is worse than keeping a name: a run with a medical word stays as typed (M3). */
+const isMedical = (run: string) => wordsOf(run).some(word => MEDICAL_WORDS.has(word) || (word.length >= 6 && MEDICAL_ENDING.test(word)));
 const AFTER_I_AM = new Set(wordsOf(capitalised.afterIAm));
 const known = (word: string) => KNOWN_WORDS.has(foldWord(word)) || KNOWN_WORDS.has(foldWord(word).replace(/s$/, ''));
 /** A lower-case word that is plainly no name: listed, or with the ending of an adverb, adjective or participle. */
@@ -165,8 +170,21 @@ const TITLED_NAME = new RegExp(`(?<![\\p{L}\\d])((?:Mr|Mrs|Ms|Miss|Dr|Prof|Docto
 const DOCTOR_IS = new RegExp(`(?<![\\p{L}\\d])((?:[Dd]octor|[Tt]herapist|[Nn]urse|[Ss]urgeon|[Dd]entist|[Aa]rzt|[ÄäAa]rztin|[Mm][eé]decin|[Mm][eé]dico)(?:['’]s name)? (?:is|named|called|ist|hei(?:ß|ss)t|est|es|se llama) )(${CAP}(?: ${CAP})?)(?![\\p{L}\\d])`, 'gu');
 const I_AM_LOWER = /(?<![\p{L}\d])(i(?:['’]?m| am) )(\p{Ll}{2,}) (\p{Ll}{2,})(?=\s*(?:[,.!?;\n]|$|and\b))/giu;
 
+const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const DOCUMENT_ID = /(?<![\p{L}\d])((?:passport|driving licen[cs]e|id card|reisepass|personalausweis|passeport|carte d['’]identit[eé]|pasaporte|dni|nie)(?: (?:number|no\.?|nummer|nr\.?|num[eé]ro|n[uú]mero|is|ist|est|es|:))*[ :#]+)(?=[A-Z]*\d)[A-Z0-9]{6,12}(?![\p{L}\d])/giu;
+const BORN = /(?<![\p{L}\d])((?:born|dob|date of birth|geboren|geburtsdatum|n[eé]e?|date de naissance|nacid[oa]|fecha de nacimiento)(?: (?:on|am|le|el|is|:))*[ :]+)\d{1,2} \d{1,2} (?:19|20)?\d{2}(?!\d)/giu;
+const SPOKEN_EMAIL = /(?<![\p{L}\d])[\w.+-]{2,64} (?:at|\(at\)|\[at\]) [\w-]{2,40} (?:dot|\(dot\)|\[dot\]) (?:com|org|net|de|fr|es|edu|io|co)(?![\p{L}\d])/giu;
+const PROFILE_LINK = /(?<![\p{L}\d/])(?:www\.)?(?:facebook|instagram|linkedin|twitter|x|tiktok)\.com\/[\w./-]{2,80}/giu;
+/** "my son Tom": one capitalised word after a relative. */
+const RELATIVE_NAMED = /(?<![\p{L}\d])((?:[Mm]y|[Oo]ur|[Mm]on|[Mm]a|[Mm]i) (?:daughter|son|wife|husband|mother|father|mom|mum|dad|brother|sister|partner|friend|child|baby|fille|fils|femme|mari|m[eè]re|p[eè]re|fr[eè]re|s[oœ]eur|hija|hijo|esposa|esposo|madre|padre|hermano|hermana),? )(\p{Lu}\p{Ll}{2,})(?![\p{L}\d])/gu;
+/** "Smith, John" at the start of a text or line. */
+const LAST_FIRST = /(?<=^|\n)(\p{Lu}\p{Ll}{2,}), (\p{Lu}\p{Ll}{2,})(?=[,.;\n]|$)/gu;
+/** Two or three words in capitals inside a text that is otherwise not in capitals. */
+const ALL_CAPS_NAME = /(?<![\p{L}\d_[])\p{Lu}{3,}(?: \p{Lu}{3,}){1,2}(?= \p{Ll}|[,.])/gu;
+
 /** Removes the parts of a run of capitalised words that are two or more words not known otherwise. */
 function scrubRun(run: string): string {
+    if (isMedical(run)) return run;
     const parts = run.split(' '), out: string[] = [];
     let name: string[] = [];
     const close = () => {
@@ -184,15 +202,21 @@ function scrubRun(run: string): string {
  * What a person typed to the assistant or the symptom checker, before a language service or model sees it: scrubPII, plus
  * names. A name is found after or before an introducing word or a title, and outside German (where every noun has a capital)
  * as two or more capitalised words in a row that are not known words. What stays: a single first name, a name in lower case
- * or all capitals without an introducing word, a name made of ordinary words ("Will May"), and a German name without a sign.
+ * without an introducing word, a name made of ordinary words ("Will May") or next to a medical word, a German name without a sign,
+ * an identity document number without its word, and an address written without a street word.
  */
 export function scrubUserText(text: string): string {
-    const unlessKnown = (_match: string, sign: string, name: string) => name.split(' ').filter(word => /^\p{Lu}/u.test(word)).every(known) ? `${sign}${name}` : `${sign}[REDACTED_NAME]`;
-    const scrubbed = scrubPII(text)
+    const unlessKnown = (_match: string, sign: string, name: string) => name.split(' ').filter(word => /^\p{Lu}/u.test(word)).every(known) || isMedical(name) ? `${sign}${name}` : `${sign}[REDACTED_NAME]`;
+    const scrubbed = scrubPII(text
+        .replace(UUID, "[REDACTED_ID]").replace(DOCUMENT_ID, "$1[REDACTED_ID]").replace(BORN, "$1[REDACTED_DATE]")
+        .replace(SPOKEN_EMAIL, "[REDACTED_EMAIL]").replace(PROFILE_LINK, "[REDACTED_URL]"))
+        .replace(RELATIVE_NAMED, (match, sign, name) => known(name) || isMedical(name) ? match : `${sign}[REDACTED_NAME]`)
+        .replace(LAST_FIRST, (match, last, first) => known(last) || known(first) || isMedical(match) ? match : "[REDACTED_NAME]")
+        .replace(ALL_CAPS_NAME, match => match.split(' ').some(word => ordinary(word) || word.length < 3) || isMedical(match) ? match : "[REDACTED_NAME]")
         .replace(TITLED_NAME, unlessKnown).replace(DOCTOR_IS, unlessKnown).replace(NAME_INTRODUCED, unlessKnown)
         .replace(NAME_HERE, (match, name, sign) => scrubRun(name) === name ? match : `${scrubRun(name)}${sign}`)
-        .replace(LOWER_NAME_HERE, (match, name: string, sign) => name.split(' ').some(ordinary) ? match : `[REDACTED_NAME]${sign}`)
-        .replace(I_AM_LOWER, (match, sign, first, second) => ordinary(first) || ordinary(second) ? match : `${sign}[REDACTED_NAME]`);
+        .replace(LOWER_NAME_HERE, (match, name: string, sign) => name.split(' ').some(ordinary) || isMedical(name) ? match : `[REDACTED_NAME]${sign}`)
+        .replace(I_AM_LOWER, (match, sign, first, second) => ordinary(first) || ordinary(second) || isMedical(`${first} ${second}`) ? match : `${sign}[REDACTED_NAME]`);
     const words = scrubbed.replace(/\[REDACTED_[A-Z]+\]/g, '').match(/[\p{L}'’-]+/gu) ?? [];
     const titleCase = words.length >= 5 && words.filter(word => /^\p{Lu}/u.test(word)).length > words.length * 0.6;
     return titleCase || guessLanguage(scrubbed) === 'de' ? scrubbed : scrubbed.replace(CAP_RUN, scrubRun);

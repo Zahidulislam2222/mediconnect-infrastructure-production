@@ -30,6 +30,7 @@ import { captureBookingPayment, isCardDecline } from '../booking-payment';
 import { SLOT_MINUTES, canonicalStart, isBookableStart, overlapBounds } from '../slot-rules';
 import { BOOKING_COPY, BOOKING_PAYMENT_COPY, VISIT_PROGRESS_COPY } from '../content/booking';
 import { BOOKING_PAYMENT_PROCESSING } from '../../../shared/billing-status';
+import { compensationRefundKey } from '../unbooked-payment';
 import {
     PLANS,
     PlanId,
@@ -81,6 +82,22 @@ async function overlapsAnotherVisit(docClient: ReturnType<typeof getRegionalClie
         ExclusiveStartKey = page.LastEvaluatedKey;
     } while (ExclusiveStartKey);
     return false;
+}
+
+/**
+ * Saves the booking. A transaction cancelled only because another write touched one of its rows at that moment has written
+ * nothing and is tried again: the money is already taken, and giving it back would cost the patient the visit.
+ */
+async function saveBooking(docClient: ReturnType<typeof getRegionalClient>, command: TransactWriteCommand): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+        try { await docClient.send(command); return; }
+        catch (error: any) {
+            const codes = (error?.CancellationReasons ?? []).map((reason: { Code?: string }) => reason?.Code ?? 'None');
+            const onlyConflicts = codes.includes('TransactionConflict') && codes.every((code: string) => ['None', 'TransactionConflict'].includes(code));
+            if (!onlyConflicts || attempt === 3) throw error;
+            await new Promise(resolve => setTimeout(resolve, 100 * attempt));
+        }
+    }
 }
 
 /** A booking this recent may be missing from the index still. */
@@ -420,7 +437,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
     }
 
     try {
-        await docClient.send(new TransactWriteCommand({
+        await saveBooking(docClient, new TransactWriteCommand({
         TransactItems: [
             {
                 Put: {
@@ -441,7 +458,10 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
             {
                 Put: {
                     TableName: requiredResourceName("TABLE_TRANSACTIONS"),
-                    Item: { ...ledgerRow, status: "PAID" }
+                    Item: { ...ledgerRow, status: "PAID" },
+                    // Not over a payment that was meanwhile returned as one without a visit (unbooked-payment.ts).
+                    ConditionExpression: "attribute_not_exists(billId) OR #s = :processing",
+                    ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":processing": BOOKING_PAYMENT_PROCESSING }
                 }
             },
             {
@@ -590,7 +610,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
                 // A retried compensation must never refund twice; Stripe replays the first result for this key.
                 const refund = await stripeInstance.refunds.create(
                     { payment_intent: paymentIntentId },
-                    { idempotencyKey: `booking-compensation-refund:${paymentIntentId}` }
+                    { idempotencyKey: compensationRefundKey(paymentIntentId) }
                 );
                 compensationRefund = PROVIDER_REFUND_STATUS[refund.status ?? ''] ?? "REQUIRES_MANUAL_REFUND";
                 if (compensationRefund === "REQUIRES_MANUAL_REFUND") logger.error("CRITICAL ESCALATION: Booking compensation refund was not issued. Manual intervention required.", { appointmentId, paymentIntentId, refundStatus: refund.status });
@@ -1055,8 +1075,8 @@ export const updateAppointment = catchAsync(async (req: Request, res: Response) 
 function visitProgressRefusal(apt: Record<string, any>, status: string): { code: string; message: string } | undefined {
     if (!(VISIT_PROGRESS[status] ?? []).includes(apt.status)) return { code: 'STATUS_NOT_ALLOWED', message: VISIT_PROGRESS_COPY.notAllowed };
     const startMs = Date.parse(apt.timeSlot);
-    // A visit may begin as early as the patient may check in; one in progress may end at any time.
-    const from = status === 'COMPLETED' && apt.status !== 'IN_PROGRESS' ? startMs : startMs - CHECK_IN_OPENS_BEFORE_START_MINUTES * 60_000;
+    // A visit may begin as early as the patient may check in, but it is completed (and billed) only from its start time.
+    const from = status === 'COMPLETED' ? startMs : startMs - CHECK_IN_OPENS_BEFORE_START_MINUTES * 60_000;
     if (!(Date.now() >= from)) return { code: 'VISIT_NOT_STARTED', message: VISIT_PROGRESS_COPY.tooEarly };
     return undefined;
 }

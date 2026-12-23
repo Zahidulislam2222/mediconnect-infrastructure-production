@@ -95,11 +95,13 @@ test('round 3: an address that used up its requests still gets the guidance for 
   for (let i = 0; i < 101; i++) ({ status } = await from('/chatbot/message', { message: 'How do I book?' }));
   assert.equal(status, 429);
   audits = [];
-  const chat = await from('/chatbot/message', { message: 'my dad has chest pain', sessionId: 's-1' }, { region: 'EU' });
+  const chat = await from('/chatbot/message', { message: 'my dad has chest pain', sessionId: 's-1' }, { region: 'EU', user: 'patient-over' });
   assert.deepEqual([chat.status, chat.body.intent, chat.body.sessionId], [200, 'emergency', 's-1']); assert.match(chat.body.message, /112/);
-  const symptoms = await from('/ai/symptoms', { text: 'I cannot breathe' });
+  const symptoms = await from('/ai/symptoms', { text: 'I cannot breathe' }, { user: 'patient-over' });
   assert.deepEqual([symptoms.status, symptoms.body.success, symptoms.body.analysis.risk], [200, true, 'Critical']); assert.match(symptoms.body.analysis.reason, /911/);
-  assert.deepEqual([audits, models], [[], []], 'nothing is written or paid for over the limit');
+  assert.deepEqual([[...audits].sort(), models], [['CHATBOT_MESSAGE', 'SYMPTOM_CHECK'], []], 'written down, not paid for');
+  audits = []; for (let i = 0; i < 40; i++) assert.equal((await from('/chatbot/message', { message: 'my dad has chest pain' }, { user: 'patient-repeats' })).status, 200);
+  assert.equal(audits.length, 20, 'repeating it does not write without end');
   const other = await from('/chatbot/message', { message: 'something feels odd with my mother' });
   assert.equal(other.status, 429); assert.match(other.body.message, /911/);
   assert.equal((await from('/chatbot/message', { message: 'I have chest pain' }, { user: '' })).status, 401);
@@ -111,5 +113,12 @@ test('round 3: an address that used up its requests still gets the guidance for 
 test('without a sign-in nothing is answered, also not on the moved routes', async () => {
   for (const user of ['', 'forged']) for (const [path, body] of [['/chatbot/message', { message: 'I have chest pain' }], ['/ai/symptoms', { text: 'I have chest pain' }], ['/ai/predict', {}], ['/video/session', {}]]) {
     assert.equal((await post(path, body, { user })).status, 401, `${user} ${path}`);
+  }
+});
+
+test('round 4 (m5): a body that cannot be read gets a JSON answer with the line, on both routes', async () => {
+  for (const path of ['/chatbot/message', '/ai/symptoms']) for (const [body, status] of [['{"message": "chest', 400], [JSON.stringify({ message: 'x'.repeat(100_000) }), 413]]) {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-user-region': 'EU', authorization: 'Bearer patient-1' }, body });
+    assert.equal(response.status, status, path); const answer = await response.json(); assert.match(answer.message, /112/); assert.doesNotMatch(JSON.stringify(answer), /SyntaxError|node_modules/);
   }
 });

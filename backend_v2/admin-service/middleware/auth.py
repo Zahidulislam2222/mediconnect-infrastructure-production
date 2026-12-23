@@ -12,7 +12,7 @@ import time
 import logging
 from typing import Optional, Dict, Any
 from jose import jwt, JWTError
-from fastapi import Request, HTTPException
+from fastapi import Depends, HTTPException, Query, Request
 
 logger = logging.getLogger("admin-auth")
 
@@ -151,7 +151,8 @@ async def verify_cognito_token(token: str, user_region: str) -> Dict[str, Any]:
         "id": payload.get("sub"),
         "sub": payload.get("sub"),
         "email": payload.get("email"),
-        "region": user_region,
+        # The region whose user pool signed this token, not the text of the header.
+        "region": aws_region,
         "is_doctor": is_doctor,
         "is_patient": not is_doctor,
         "groups": groups,
@@ -191,3 +192,15 @@ async def require_admin(request: Request) -> Dict[str, Any]:
 
     logger.info(f"Admin access GRANTED: user={user['id'][:8]}...")
     return user
+
+
+async def admin_region(admin: Dict[str, Any] = Depends(require_admin), region: Optional[str] = Query(None)) -> str:
+    """
+    The region an administrator works in: the one whose user pool signed them in. A request that names the other
+    region is refused, so no administrator reads or changes accounts of the other region (D-44, 2026-12-23).
+    """
+    own = admin["region"]
+    if region is not None and _normalize_region(region) != _normalize_region(own):
+        logger.warning(f"Refused admin={admin['id'][:8]}...: asked for another region")
+        raise HTTPException(status_code=403, detail="Forbidden: administrators work in their own region only")
+    return own

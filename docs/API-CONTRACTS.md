@@ -59,14 +59,17 @@ These hold for the current source; an older live version may not send all of the
 | Request | Answer | Meaning for the client |
 |---|---|---|
 | `POST /appointments` | 402 `CARD_DECLINED`, `PAYMENT_NOT_TAKEN` | Nothing was charged; the slot is free again |
-| | 502 `PAYMENT_OUTCOME_UNKNOWN` | Do not pay again. A ledger entry with status `PROCESSING` appears in Billing and is settled by the payment webhook or by support |
+| | 502 `PAYMENT_OUTCOME_UNKNOWN` | Do not pay again. A ledger entry with status `PROCESSING` appears in Billing. If the money was taken, the payment webhook refunds it and marks the entry paid, then refunded; if not, the entry disappears |
 | | 503 `PAYMENT_UNAVAILABLE` | Nothing was charged; try later |
 | | 409 `SLOT_NOT_AVAILABLE` | Offer the current free times |
-| `PUT /appointments` by a doctor | 409 `STATUS_NOT_ALLOWED`, `VISIT_NOT_STARTED` | A visit goes from confirmed to in progress to completed, and is completed only after its start |
+| `PUT /appointments` by a doctor | 409 `STATUS_NOT_ALLOWED`, `VISIT_NOT_STARTED` | A visit goes from confirmed to in progress to completed, and is completed only from its start time, also when it is already in progress |
 | `GET /billing` | `lastEvaluatedKey` | Opaque: send it back as JSON in `startKey`. 400 `INVALID_CURSOR` means reload. `referenceId` returns all bills of one prescription or visit |
 | `POST /billing/pay` | 409 `BILL_ALREADY_PAID`, `BILL_NOT_PAYABLE`, `PAYMENT_RECONCILIATION_REQUIRED`; 503 `OUTCOME_UNKNOWN` | Refresh Billing before offering another payment |
 | `POST /subscriptions/create` | 409 `SUBSCRIPTION_EXISTS` | Use `POST /subscriptions/upgrade` |
 | Any change by a suspended patient | 403 `ACCOUNT_SUSPENDED` | Show the message. Reading, export, erasure, existing visits and bills, and refills stay available |
+| `POST /patients/:id/verify-identity`, `PUT /patients/:id` | 403 `ACCOUNT_CLOSING` | The account is being erased or is erased; sign the person out |
+| `/api/v1/admin/*` | 403 for a `region` other than the administrator's own | Leave the parameter out: the region comes from the sign-in |
+| `GET /relationships` | 400 | `entityId` must be `PATIENT` (the caller) or `PATIENT#<id>`; a doctor sees only patients they treat |
 | `GET /api/v1/admin/audit/logs` | `complete: false` | The log is larger than one request may read, or a person's trail was cut |
 
 ## Uploads and imaging
