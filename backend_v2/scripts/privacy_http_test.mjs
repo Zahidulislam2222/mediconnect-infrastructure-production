@@ -181,7 +181,7 @@ test('HTTP partial failure persists the failed stage and never claims deletion; 
     assert.equal(h.row().erasure.failedStage, 'analytics'); assert.deepEqual(h.row().erasure.completed, ['subscription', 'appointments']);
     const previousReads = h.commands.filter(command => command.constructor.name === 'QueryCommand').length;
     const retry = await fetch(`${h.base}/me`, { method: 'DELETE' }); assert.equal(retry.status, 503);
-    assert.equal(h.commands.filter(command => command.constructor.name === 'QueryCommand').length, previousReads);
+    assert.equal(h.commands.filter(command => command.constructor.name === 'QueryCommand').length, previousReads + 1, 'only the bills are read again');
     assert.equal(h.row().name, 'Synthetic Person'); assert.equal(h.cognito.mock.callCount(), 0); assert.equal(h.ses.mock.callCount(), 0);
   }, { approved: true });
 });
@@ -500,11 +500,20 @@ test('HTTP erasure returns what is still unreturned of a visit ahead, and nothin
   }, { approved: true, analyticsAvailable: true, tableRows: { 'test-appointments': [visit('full', 'paid'), visit('part', 'partially_refunded'), visit('returned', 'refunded')] } });
 });
 
-// Review of c8a501d: the contact data went while a failed refund was still owed.
-test('HTTP erasure waits while a failed refund is still owed to the person', async t => {
+// Reviews of c8a501d and 602512f: the contact data went while a failed refund was still owed; an erasure that had got further did
+// not ask again, the subscription went on, and nobody could find the reason.
+test('HTTP erasure stops while a failed refund is still owed, on every run, and says why', async t => {
   withSettings(t, { TABLE_TRANSACTIONS: 'test-transactions' });
+  const bill = { billId: 'b1', patientId: 'test-patient', type: 'BOOKING_FEE', status: 'PAID', amount: 50, refundOwedMinor: 5000 }, tableRows = { 'test-transactions': [bill] };
   await scenario(async h => {
-    const answer = await fetch(`${h.base}/me`, { method: 'DELETE' }); assert.notEqual(answer.status, 200);
-    assert.deepEqual([h.row().erasure.failedStage, h.row().erasure.completed, h.row().name], ['subscription', [], 'Synthetic Person']);
-  }, { approved: true, analyticsAvailable: true, tableRows: { 'test-transactions': [{ billId: 'b1', patientId: 'test-patient', type: 'BOOKING_FEE', status: 'PAID', amount: 50, refundOwedMinor: 5000 }] } });
+    const lines = []; t.mock.method(require('./dist/shared/logger.js'), 'safeError', (...parts) => { lines.push(JSON.stringify(parts)); });
+    const erase = () => fetch(`${h.base}/me`, { method: 'DELETE' });
+    assert.equal((await erase()).status, 503);
+    assert.deepEqual([h.row().erasure.failedStage, h.row().erasure.completed, h.row().name], ['refund-owed', ['subscription'], 'Synthetic Person'], 'no more is charged, nothing else is gone');
+    assert.match(lines.join(''), /Erasure stopped[^]*PRIVACY_REFUND_OWED/); assert.doesNotMatch(lines.join(''), /test-patient|Synthetic/);
+    h.row().erasure.completed = ['subscription', 'appointments']; assert.equal((await erase()).status, 503, 'its own refund failed later');
+    assert.deepEqual(h.row().erasure.completed, ['subscription', 'appointments']);
+    delete bill.refundOwedMinor; assert.equal((await erase()).status, 200, `stopped at ${h.row().erasure.failedStage}`);
+    assert.equal(h.row().erasure.completed.includes('refund-owed'), false);
+  }, { approved: true, analyticsAvailable: true, tableRows });
 });

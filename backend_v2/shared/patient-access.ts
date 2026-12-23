@@ -49,15 +49,24 @@ export async function canReadPatientClinicalData(req: PatientAccessContext, pati
 }
 
 /**
- * The patient's records may be used: identity verified and no erasure approved, started or done. From the approval on nothing
- * may be added, or a file whose upload link was given out meanwhile would outlive the erasure.
+ * The patient's records may be used: identity verified and no erasure started or done. An approval alone does not close them:
+ * nothing starts an erasure by itself, and until it runs the doctors still treat this person.
  */
 export async function isPatientRecordOpen(db: { send(command: GetCommand): Promise<{ Item?: Record<string, any> }> }, patientId: string): Promise<boolean> {
   const profile = await db.send(new GetCommand({
     // TABLE_PATIENTS is the patients table in every service; DYNAMO_TABLE is the doctors table in doctor-service.
     TableName: setting('TABLE_PATIENTS'), Key: { patientId },
-    ProjectionExpression: 'isIdentityVerified, erasure, erasureApproval, #status', ExpressionAttributeNames: { '#status': 'status' }, ConsistentRead: true,
+    ProjectionExpression: 'isIdentityVerified, erasure', ConsistentRead: true,
   }));
-  return profile.Item?.isIdentityVerified === true && !patientErasureConfirmed(profile.Item) &&
+  return profile.Item?.isIdentityVerified === true &&
     !['IN_PROGRESS', 'RETRY_REQUIRED', 'COMPLETED'].includes(profile.Item.erasure?.state);
+}
+
+/** No file may be added from the approval of an erasure on: its upload link could still work after the files were deleted. */
+export async function acceptsPatientFiles(region: string, patientId: string): Promise<boolean> {
+  const { Item } = await getRegionalClient(region).send(new GetCommand({
+    TableName: setting('TABLE_PATIENTS'), Key: { patientId },
+    ProjectionExpression: 'erasure, erasureApproval, #status', ExpressionAttributeNames: { '#status': 'status' }, ConsistentRead: true,
+  }));
+  return Item !== undefined && !patientErasureConfirmed(Item);
 }

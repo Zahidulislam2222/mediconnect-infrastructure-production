@@ -75,3 +75,13 @@ for (const [what, service, load, sortKey, date, size] of [
     assert.deepEqual((body.messages ?? body.payouts).map(row => row[date]), rows.map(row => row[date]).reverse().slice(0, size));
   } finally { mock.restoreAll(); }
 });
+
+test('payouts with and without a creation time are sorted together', async () => {
+  const from = createRequire(new URL('../booking-service/package.json', import.meta.url));
+  const read = table([{ payoutId: 'a', periodEnd: '2026-11-30' }, { payoutId: 'b', periodEnd: '2026-12-10', createdAt: '2026-12-12T08:00:00.000Z' }, { payoutId: 'c', periodEnd: '2026-12-11' }], 'payoutId');
+  mock.method(from('./dist/shared/aws-config.js'), 'getRegionalClient', () => ({ send: async ({ input }) => read(input) }));
+  try {
+    const { body } = await call(from('./dist/booking-service/src/controllers/payout.controller.js').getPayoutHistory, { user: { id: 'test-admin', isAdmin: true, region: 'US' } });
+    assert.deepEqual(body.payouts.map(row => row.payoutId), ['b', 'c', 'a']);
+  } finally { mock.restoreAll(); }
+});

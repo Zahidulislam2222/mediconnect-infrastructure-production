@@ -12,6 +12,8 @@ import { safeError } from '../../../../shared/logger';
 import { validateUSCore } from '../../../../shared/us-core-profiles';
 import { TABLE_NAMES, setting, getEhrUploadSettings } from '../../../../shared/settings';
 import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
+import { acceptsPatientFiles } from '../../../../shared/patient-access';
+import { ACCOUNT_CLOSING } from '../../../../shared/erasure';
 
 const TABLE_EHR = TABLE_NAMES.ehr;
 
@@ -59,6 +61,7 @@ export const getUploadUrl = async (req: Request, res: Response) => {
     const s3Key = `${patientId}/${objectId}`;
 
     try {
+        if (!await acceptsPatientFiles(userRegion, patientId)) return res.status(403).json(ACCOUNT_CLOSING);
         const command = new PutObjectCommand({
             Bucket: bucketName,
             Key: s3Key,

@@ -80,9 +80,9 @@ test('Vitals enforce patient relationship, record state, real measurements, boun
     user = { id: 'test-patient', region: 'EU' };
     assert.equal((await request()).status, 200);
     for (erasureState of ['IN_PROGRESS', 'RETRY_REQUIRED', 'COMPLETED']) assert.equal((await request()).status, 403);
-    // From the approval on, not only once it runs: an upload link given out before the start would outlive the erasure.
+    // An approval alone keeps nobody out: nothing starts the erasure by itself, and the doctors still treat this person.
     erasureState = 'REVIEW_REQUIRED'; assert.equal((await request()).status, 200, 'asked for, not decided');
-    decision = 'REFUSED'; assert.equal((await request()).status, 200); decision = 'APPROVED'; assert.equal((await request()).status, 403);
+    decision = 'REFUSED'; assert.equal((await request()).status, 200); decision = 'APPROVED'; assert.equal((await request()).status, 200);
     erasureState = undefined; decision = undefined;
     for (const limit of ['-1', '0', 'NaN', '1.5', '999999']) assert.equal((await request(limit)).status, 400);
     auditFails = true;

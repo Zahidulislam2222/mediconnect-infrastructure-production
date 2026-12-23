@@ -30,9 +30,11 @@ export async function refundTotals(refunds: Pick<Stripe.RefundsResource, 'list'>
     }
     const failed = (one: Stripe.Refund) => one.status === 'failed' || one.status === 'canceled';
     // A refund can fail days after it was made. The provider books the money back at that moment, so only a refund made
-    // after it repays the customer; one that was already there does not. Without that booking the moment is unknown: the money stays
-    // owed until the whole payment is back, so that a person looks at it.
-    const failedAt = (one: Stripe.Refund) => typeof one.failure_balance_transaction === 'object' && one.failure_balance_transaction?.created || Infinity;
+    // after it repays the customer; one that was already there does not. Without that booking the moment is unknown: then
+    // a later refund of the same amount counts as the new try, and any other one leaves the money owed, so that a person looks.
+    const retried = (one: Stripe.Refund) => all.slice(0, all.indexOf(one)).some(later => later.amount === one.amount);
+    const failedAt = (one: Stripe.Refund) => typeof one.failure_balance_transaction === 'object' && one.failure_balance_transaction?.created
+        || (retried(one) ? one.created ?? 0 : Infinity);
     const steps = [...all].reverse().flatMap(one => [{ at: one.created ?? 0, owed: -one.amount }, ...(failed(one) ? [{ at: failedAt(one), owed: one.amount }] : [])]).sort((x, y) => x.at - y.at);
     const owedMinor = steps.reduce((owed, step) => Math.max(0, owed + step.owed), 0);
     return { refundedMinor: all.filter(one => !failed(one)).reduce((sum, one) => sum + one.amount, 0), owedMinor, anyFailed: all.some(failed) };

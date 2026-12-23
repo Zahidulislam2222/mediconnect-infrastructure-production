@@ -117,7 +117,8 @@ test('visit note: names and contact data of the people in the room are not sent'
 test('during an outage one person can cause only a share of the shared calls; answers and other people are not affected', async () => {
   const most = Number(process.env.AI_DAILY_CALL_CAP) * Number(process.env.ASSISTANT_MAX_DAILY_SHARE);
   reply = new (service('utils/clinical-assessment').AIUnavailableError)(); calls = [];
-  for (let n = 0; n < most + 10; n++) assert.equal((await post('/summarize', 'doctor:d', visit)).status, 503);
+  for (let n = 0; n < most; n++) assert.equal((await post('/summarize', 'doctor:d', visit)).status, 503);
+  const refused = await post('/summarize', 'doctor:d', visit); assert.equal(refused.status, 429); assert.match(JSON.stringify(refused.body ?? await refused.json?.()), /tomorrow/);
   assert.deepEqual([calls.length, usage.d.messagesUsed, usage.d.unansweredCalls], [most, 0, most]);
   reply = 'x'; assert.equal((await post('/summarize', 'doctor:e', visit)).status, 200, 'somebody else'); assert.equal(usage.e.unansweredCalls, 0);
 });

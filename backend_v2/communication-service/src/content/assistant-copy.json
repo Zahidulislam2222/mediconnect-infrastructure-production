@@ -81,6 +81,7 @@
       "messages": "You've used all {max} messages today.",
       "messagesFree": " Upgrade to Plus for {plus} messages/day.",
       "tokens": "Daily token limit reached. Try again tomorrow.",
+      "unanswered": "The assistant could not answer you several times today, and your tries for today are used up. Please try again tomorrow.",
       "tooMany": "Too many requests in a short time. Please wait a few minutes and try again."
     },
     "de": {
@@ -93,6 +94,7 @@
       "messages": "Sie haben heute alle {max} Nachrichten verbraucht.",
       "messagesFree": " Mit Plus sind es {plus} Nachrichten am Tag.",
       "tokens": "Das Tageslimit ist erreicht. Bitte versuchen Sie es morgen erneut.",
+      "unanswered": "Der Assistent konnte Ihnen heute mehrmals nicht antworten, und Ihre Versuche für heute sind aufgebraucht. Bitte versuchen Sie es morgen erneut.",
       "tooMany": "Zu viele Anfragen in kurzer Zeit. Bitte warten Sie einige Minuten und versuchen Sie es erneut."
     },
     "fr": {
@@ -105,6 +107,7 @@
       "messages": "Vous avez utilisé vos {max} messages aujourd'hui.",
       "messagesFree": " Avec Plus, vous en avez {plus} par jour.",
       "tokens": "La limite du jour est atteinte. Réessayez demain.",
+      "unanswered": "L'assistant n'a pas pu vous répondre plusieurs fois aujourd'hui et vos essais du jour sont épuisés. Réessayez demain.",
       "tooMany": "Trop de demandes en peu de temps. Patientez quelques minutes, puis réessayez."
     },
     "es": {
@@ -117,6 +120,7 @@
       "messages": "Hoy ya usó sus {max} mensajes.",
       "messagesFree": " Con Plus tiene {plus} mensajes al día.",
       "tokens": "Se alcanzó el límite diario. Inténtelo mañana.",
+      "unanswered": "El asistente no pudo responderle varias veces hoy y sus intentos de hoy se han agotado. Inténtelo mañana.",
       "tooMany": "Demasiadas solicitudes en poco tiempo. Espere unos minutos e inténtelo de nuevo."
     }
   },

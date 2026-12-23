@@ -699,15 +699,18 @@ const erasureStripe = async (parameterPath: string) => {
     return new Stripe(key);
 };
 await workflow.stage('subscription', async () => {
-    // Money that a failed refund still owes this person: without the account nobody could reach them (docs/OPERATIONS.md).
-    const bills = await allItems(dynamicDb, startKey => new QueryCommand({ TableName: setting('TABLE_TRANSACTIONS'), IndexName: 'PatientIndex',
-        KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId }, ExclusiveStartKey: startKey }));
-    if (bills.some(bill => Number(bill.refundOwedMinor) > 0)) throw new Error('PRIVACY_REFUND_OWED');
     const stored = (await rawDb.send(new GetCommand({ TableName: setting('TABLE_SUBSCRIPTIONS'), Key: { patientId: userId }, ConsistentRead: true }))).Item;
     // Asked even without a stored row: a subscription on an unknown price is acknowledged without one.
     const stripe = await erasureStripe(setting('SUBSCRIPTION_STRIPE_PARAMETER_PATH'));
     const ended = await endErasedPatientSubscriptions(stripe, userId, stored?.stripeCustomerId, config.maxPages);
     if (ended > 0) await writeAuditLog(userId, userId, 'ERASURE_SUBSCRIPTION_ENDED', `Subscriptions ended at the provider: ${ended}`, { region });
+});
+// Money that a failed refund still owes this person: without the account nobody could reach them (docs/OPERATIONS.md). After the
+// subscription, so that no more is charged meanwhile, and on every run: a refund made by an earlier run can fail days later.
+await workflow.check('refund-owed', async () => {
+    const bills = await allItems(dynamicDb, startKey => new QueryCommand({ TableName: setting('TABLE_TRANSACTIONS'), IndexName: 'PatientIndex',
+        KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId }, ExclusiveStartKey: startKey }));
+    if (bills.some(bill => Number(bill.refundOwedMinor) > 0)) throw new Error('PRIVACY_REFUND_OWED');
 });
 await workflow.stage('appointments', async () => {
 
@@ -1337,8 +1340,9 @@ await workflow.stage('ehr-objects', async () => {
         });
         await persist({ ...workflow.progress, state: 'COMPLETED' });
         completed = true;
-    } catch {
-        // The failed stage is recorded by the workflow; the answer below asks for a retry.
+    } catch (error: any) {
+        // The failed stage is recorded by the workflow; the answer below asks for a retry. Only our own codes are logged as text.
+        safeError('[GDPR] Erasure stopped', { requestId, stage: workflow.progress.failedStage, reason: /^PRIVACY_[A-Z_]+$/.test(error?.message) ? error.message : error?.name });
     } finally {
         // Released before the answer: an instance can be paused once it has answered, and a claim left behind would
         // refuse the retry until the lease ends.

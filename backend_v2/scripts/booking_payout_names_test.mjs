@@ -134,6 +134,7 @@ test('a payout claims its appointments, transfers once with a deterministic key 
     const { params, options } = h.transfers[0];
     assert.equal(params.amount, 8000, '80% of $100'); assert.match(options.idempotencyKey, /^doctor-payout:[0-9a-f]{32}$/);
     assert.deepEqual(h.records().map(r => [r.status, r.stripeTransferId, r.totalVisits]), [['paid', 'tr_test', 2]]);
+    assert.ok(Math.abs(Date.now() - Date.parse(h.records()[0].createdAt)) < 60_000, 'the history sorts by it');
     assert.deepEqual((await h.execute()).body.results, []); assert.equal(h.transfers.length, 1);
     mock.restoreAll();
     const again = payoutHarness({ appointments: [...appointments].reverse() });

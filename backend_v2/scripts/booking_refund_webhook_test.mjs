@@ -703,14 +703,18 @@ test('two refunds, and one fails days later: it is owed, whichever of the two it
   } finally { mock.restoreAll(); }
 });
 
-test('a failure without a known moment stays owed until the whole payment is back', async () => {
+test('a failure without a known moment: only a new try of the same amount, or the whole payment, clears it', async () => {
   try {
-    const h = harness({ chargeBill: { amount: 50 } }); h.payment.follow = false;
-    const charge = amount => ({ id: 'ch_test', amount: 5000, amount_refunded: amount, refunded: amount === 5000, metadata: { patientId: 'test-patient', billId: 'test-bill', region: 'EU' } });
-    h.payment.refunds = [{ id: 're_a', amount: 2000, status: 'canceled', created: 1 }, { id: 're_b', amount: 1000, status: 'succeeded', created: 9 }];
-    await h.deliver('charge.refunded', charge(1000)); assert.equal(h.chargeBill().refundOwedMinor, 2000, 'an unrelated later refund does not repay it');
-    h.payment.refunds.push({ id: 're_c', amount: 4000, status: 'succeeded', created: 20 }); await h.deliver('charge.refunded', charge(5000));
-    assert.deepEqual([h.chargeBill().status, h.chargeBill().refundOwedMinor], ['REFUNDED', undefined]);
+    const refund = (id, amount, created, status = 'succeeded') => ({ id, amount, status, created }), lost = refund('re_a', 2000, 1, 'canceled');
+    for (const [refunds, owed] of [
+      [[lost], 2000], [[lost, refund('re_b', 1000, 9)], 2000], [[lost, refund('re_b', 2000, 9)], undefined], [[refund('re_b', 2000, 0), lost], 2000],
+      [[lost, refund('re_a2', 2000, 2, 'canceled'), refund('re_b', 2000, 9)], undefined], [[lost, refund('re_a2', 2000, 2, 'canceled')], 2000], [[lost, refund('re_b', 5000, 9)], undefined],
+    ]) {
+      const h = harness({ chargeBill: { amount: 50 } }); h.payment.follow = false; h.payment.refunds = structuredClone(refunds);
+      const back = refunds.filter(one => one.status === 'succeeded').reduce((sum, one) => sum + one.amount, 0);
+      await h.deliver('charge.refunded', { id: 'ch_test', amount: 5000, amount_refunded: back, refunded: back === 5000, metadata: { patientId: 'test-patient', billId: 'test-bill', region: 'EU' } });
+      assert.equal(h.chargeBill().refundOwedMinor, owed, JSON.stringify(refunds)); mock.restoreAll();
+    }
   } finally { mock.restoreAll(); }
 });
 

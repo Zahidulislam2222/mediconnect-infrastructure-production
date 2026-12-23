@@ -356,7 +356,7 @@ export interface AssistantSettings {
     enabled: boolean;
     /** Messages and tokens per UTC day by plan; "public" (the strictest) and "free" always exist. */
     limits: Record<string, { messages: number; tokens: number }>;
-    /** Model calls without an answer one person may cause per UTC day; after that the assistant is unavailable to them. */
+    /** Model calls without an answer one person may cause per UTC day; after that their allowance is used up. */
     maxUnansweredCalls: number;
     messageMaxLength: number;
     historyMessages: number;

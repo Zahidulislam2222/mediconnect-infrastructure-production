@@ -129,7 +129,8 @@ test('during an outage one person uses at most their share of the calls everybod
   const world = await harness({ user: { sub: 'test-patient' }, usage: { messagesUsed: 0, tokensUsed: 0, unansweredCalls: most - 3 }, route: async () => { calls += 3; for (let n = 0; n < 3; n++) addAiCall(); throw new AIUnavailableError(); } });
   try {
     assert.equal((await world.send('How do I book an appointment with a doctor?')).status, 200);
-    const refused = await world.send('How do I change an appointment?'); assert.deepEqual([refused.status, refused.body.error, calls], [503, 'ASSISTANT_UNAVAILABLE', 3]);
+    const refused = await world.send('How do I change an appointment?'); assert.deepEqual([refused.status, refused.body.error, calls], [429, 'RATE_LIMIT_EXCEEDED', 3]);
+    assert.match(refused.body.message, /tomorrow/);
     const emergency = await world.send('I have chest pain and cannot breathe'); assert.equal(emergency.status, 200); assert.match(emergency.body.message, /911/);
   } finally { await world.close(); }
 });

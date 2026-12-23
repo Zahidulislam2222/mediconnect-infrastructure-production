@@ -75,7 +75,7 @@ Look in the transactions table of the region (`TABLE_TRANSACTIONS`), then search
 | `PROCESSING`, older than ten minutes | It is not known whether the money was taken | Look at the payment at Stripe. The next event of that payment repairs the bill; send it again from the Stripe dashboard if none came |
 | `PAID` with a `reviewReason` | Money was taken, and a visit or prescription could not follow | Check the visit or prescription; refund if there is none |
 | `FAILED_REQUIRES_MANUAL_REFUND` | A refund could not be made | Refund at Stripe; the bill follows the refund event |
-| `refundOwedMinor` | A refund failed at the bank; this amount is still owed | Refund again at Stripe; the value goes when it succeeds. If the money went back another way, note it at the payment at Stripe and remove the value from the bill (`aws dynamodb update-item … --update-expression "REMOVE refundOwedMinor"`). An account erasure waits for this (`PRIVACY_REFUND_OWED`), because nobody could reach the person afterwards |
+| `refundOwedMinor` | A refund failed at the bank; this amount is still owed | Refund the same amount again at Stripe, in one refund; the value goes when it succeeds. If it stays, or the money went back another way, note that at the payment at Stripe and remove the value from the bill (`aws dynamodb update-item … --update-expression "REMOVE refundOwedMinor"`); a later refund event of that payment can set it again. An account erasure waits for this, because nobody could reach the person afterwards: the log says `Erasure stopped` with `PRIVACY_REFUND_OWED`, and the patient row `erasure.failedStage` `refund-owed` |
 
 The log says `CRITICAL` or `manual refund` for the same cases. No alert is sent for them yet.
 

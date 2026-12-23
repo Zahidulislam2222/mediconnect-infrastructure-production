@@ -7,7 +7,7 @@ export type AssistantLanguage = 'en' | 'de' | 'fr' | 'es';
 
 const text = z.string().trim().min(1);
 const fixed = z.object({ unknown: text, medical: text, unverified: text, unavailable: text, offTopic: text }).strict();
-const errors = z.object({ disabled: text, unavailable: text, identity: text, suspended: text, invalid: text, tooLong: text, messages: text, messagesFree: z.string(), tokens: text, tooMany: text }).strict();
+const errors = z.object({ disabled: text, unavailable: text, identity: text, suspended: text, invalid: text, tooLong: text, messages: text, messagesFree: z.string(), tokens: text, unanswered: text, tooMany: text }).strict();
 const symptoms = z.object({
     doctor_today: text, doctor_soon: text, self_care: text, not_enough: text, unavailable: text, limit: text,
     reportTitle: text, reportDate: text, reportNumber: text, reportNote: text,

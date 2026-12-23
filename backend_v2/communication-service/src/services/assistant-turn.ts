@@ -195,7 +195,7 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
     const claim = async (tokens: number): Promise<number | AssistantResult> => {
         try {
             const claimed = await store.claim(patientId, date, limits, tokens);
-            if (claimed === 'unanswered') return refuse(503, { error: 'ASSISTANT_UNAVAILABLE', message: errors.unavailable });
+            if (claimed === 'unanswered') return refuse(429, { error: 'RATE_LIMIT_EXCEEDED', message: errors.unanswered, remaining: 0, resetsAt: `${date}T23:59:59Z` });
             return typeof claimed === 'number' ? claimed : claimed === 'messages' ? refuseMessages() : refuseTokens();
         } catch (err: any) {
             safeError(`Chatbot message claim failed: ${err.message}`);

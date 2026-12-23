@@ -28,7 +28,6 @@ export async function withDailyAllowance<T>(person: Person, region: string, inpu
         safeError('Daily AI allowance could not be claimed', { error: error?.name });
         throw new AIUnavailableError();
     });
-    if (claimed === 'unanswered') throw new AIUnavailableError();
     if (typeof claimed !== 'number') throw new DailyAllowanceUsed();
     const usage = newTurnUsage();
     try {

@@ -18,7 +18,10 @@ const access = require('./dist/shared/patient-access-http.js');
 const audit = require('./dist/shared/audit.js');
 const { getUploadUrl } = require('./dist/doctor-service/src/modules/clinical/ehr.controller.js');
 
+let patient = {}, patientReads = [];
+const patientRow = () => mock.method(aws, 'getRegionalClient', () => ({ send: async ({ input }) => { patientReads.push(input); return { Item: patient }; } }));
 function invoke(body) {
+  patientRow();
   mock.method(aws, 'getRegionalS3Client', () => new S3Client({ region: 'us-east-1', credentials: { accessKeyId: 'test-access-key', secretAccessKey: 'test-secret' } }));
   mock.method(access, 'requirePatientClinicalAccess', async () => true);
   const audits = [];
@@ -39,6 +42,19 @@ test('an allowlisted type with its size gets a link that signs both', async () =
   assert.doesNotMatch(JSON.stringify(audits), /lab|result/);
   assert.deepEqual(signed(body.uploadUrl).sort(), ['content-length', 'content-type', 'host']);
   assert.match(body.s3Key, /^test-patient\/[0-9a-f-]{36}$/, 'the key holds nothing from the file name');
+});
+
+// Reviews of c8a501d and 602512f: a link given out after the approval could be used after the files were deleted.
+test('from the approval of an erasure on, no upload link is given out; asked for or refused, it still is', async () => {
+  const ask = () => invoke({ patientId: 'test-patient', fileName: 'x.pdf', fileType: 'application/pdf' }), erasure = { requestId: 'r1', state: 'REVIEW_REQUIRED' };
+  try {
+    for (const [row, status] of [[{ erasure }, 200], [{ erasure, erasureApproval: { requestId: 'r1', decision: 'REFUSED' } }, 200],
+      [{ erasure, erasureApproval: { requestId: 'r1', decision: 'APPROVED' } }, 403], [{ status: 'ERASED_WITH_RETENTION' }, 403], [undefined, 403]]) {
+      patient = row; const answer = await ask();
+      assert.deepEqual([answer.status, Boolean(answer.body.uploadUrl), answer.audits.length], [status, status === 200, status === 200 ? 1 : 0], JSON.stringify(row));
+    }
+    assert.ok(patientReads.every(read => read.ConsistentRead === true));
+  } finally { patient = {}; }
 });
 
 test('without a size (current hub) the type is still signed', async () => {
@@ -65,7 +81,7 @@ test('the limit also holds through the real route: its body check passes the siz
   const signIn = (req, _res, next) => { req.user = { id: 'test-patient', sub: 'test-patient', region: 'US', isPatient: true }; next(); };
   for (const guard of ['authMiddleware', 'patientRecordsAuthMiddleware', 'patientOwnedPharmacyAuthMiddleware']) mock.method(auth, guard, signIn);
   mock.method(aws, 'getRegionalS3Client', () => new S3Client({ region: 'us-east-1', credentials: { accessKeyId: 'test-access-key', secretAccessKey: 'test-secret' } }));
-  mock.method(access, 'requirePatientClinicalAccess', async () => true);
+  mock.method(access, 'requirePatientClinicalAccess', async () => true); patientRow();
   mock.method(audit, 'writeAuditLog', async () => {});
   const routes = require('./dist/doctor-service/src/modules/clinical/clinical.routes.js');
   const app = express(); app.use(express.json()); app.use(routes.clinicalRoutes ?? routes.default);
