@@ -293,7 +293,8 @@ test('emergency alert: the patient and the doctor who treats them; nobody else',
   let user, linked, doctor, stored; const audits = [];
   mock.method(audit, 'writeAuditLog', async (_actor, _subject, action) => { audits.push(action); });
   mock.method(require('./dist/shared/event-bus.js'), 'publishEvent', async () => {});
-  mock.method(aws, 'getRegionalSNSClient', () => ({ send: async () => ({}) }));
+  let refused = false;
+  mock.method(aws, 'getRegionalSNSClient', () => ({ send: async () => { if (refused) throw new Error('test: not allowed'); return {}; } }));
   mock.method(aws, 'getRegionalClient', () => ({ send: async ({ input }) => {
     if (input.Item) { stored.push(input.Item); return {}; }
     if (input.TableName === process.env.DYNAMO_TABLE_DOCTORS) return { Item: doctor };
@@ -309,6 +310,8 @@ test('emergency alert: the patient and the doctor who treats them; nobody else',
   try {
     user = { id: 'test-patient', region: 'EU', isPatient: true }; assert.deepEqual(await press(), [201, 1], 'also when the account is suspended');
     process.env.SNS_TOPIC_ARN_EU = ''; assert.deepEqual([...await press(), audits.includes('EMERGENCY_NOT_DISPATCHED')], [503, 1, true], 'recorded, but nobody was told');
+    process.env.SNS_TOPIC_ARN_EU = 'test-topic'; refused = true;
+    assert.deepEqual([...await press(), audits.includes('EMERGENCY_NOT_DISPATCHED'), audits.includes('EMERGENCY_DISPATCH')], [503, 1, true, false], 'the channel refused the message'); refused = false;
     process.env.SNS_TOPIC_ARN_EU = 'test-topic';
     for (const [who, link, state, expected] of [[treating, true, 'APPROVED', [201, 1]], [treating, false, 'APPROVED', [403, 0]], [treating, true, 'SUSPENDED', [403, 0]],
       [treating, true, 'PENDING_OFFICER_APPROVAL', [403, 0]], [{ id: 'test-other-patient', region: 'EU', isPatient: true }, false, 'APPROVED', [403, 0]]]) {
@@ -317,4 +320,29 @@ test('emergency alert: the patient and the doctor who treats them; nobody else',
       assert.equal(audits.includes('UNAUTHORIZED_EMERGENCY'), expected[0] === 403);
     }
   } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
+});
+
+// D-47, 2026-12-23: the file went to the wrong address, under a wrong field name and without the caller's sign-in, so no scan
+// was ever stored. The real handler of both services against a stand-in imaging service that checks all three.
+for (const service of ['patient', 'doctor']) test(`${service}-service: a scan reaches the imaging service with the caller's own sign-in and lands in their record`, async () => {
+  const from = createRequire(new URL(`../${service}-service/package.json`, import.meta.url)), multer = from('multer'), web = from('express');
+  const awsOf = from('./dist/shared/aws-config.js'), auditOf = from('./dist/shared/audit.js'), stored = [];
+  const { uploadDicom } = from(`./dist/${service}-service/src/modules/clinical/imaging.controller.js`);
+  mock.method(auditOf, 'writeAuditLog', async () => {});
+  mock.method(awsOf, 'getRegionalClient', region => ({ send: async ({ input }) => { stored.push([region, input.Item]); return {}; } }));
+  let answer = [200, { success: true, fhirResource: { resourceType: 'ImagingStudy' } }]; const seen = [];
+  const imaging = web(); imaging.post('/api/v1/upload', multer().single('file'), (req, res) => { seen.push([req.headers.authorization, req.headers['x-user-region'], req.file?.buffer.toString(), req.file?.originalname]); res.status(answer[0]).json(answer[1]); });
+  const app = web(); app.post('/upload-scan', (req, _res, next) => { req.user = { sub: 'test-patient', id: 'test-patient', region: 'EU' }; next(); }, multer().single('dicom'), uploadDicom);
+  const servers = await Promise.all([imaging, app].map(async one => { const server = one.listen(0, '127.0.0.1'); await once(server, 'listening'); return server; }));
+  process.env.DICOM_SERVICE_URL = `http://127.0.0.1:${servers[0].address().port}`;
+  const send = async (withFile = true) => { const form = new FormData(); if (withFile) form.append('dicom', new Blob(['scan']), 'ct.dcm');
+    const response = await fetch(`http://127.0.0.1:${servers[1].address().port}/upload-scan`, { method: 'POST', body: form, headers: { authorization: 'Bearer test-token' } }); return [response.status, await response.json()]; };
+  try {
+    assert.equal((await send())[0], 200); assert.deepEqual(seen, [['Bearer test-token', 'EU', 'scan', 'ct.dcm']]);
+    assert.deepEqual([stored.length, stored[0][0], stored[0][1].patientId, stored[0][1].type, stored[0][1].resource.resourceType], [1, 'EU', 'test-patient', 'IMAGING_STUDY', 'ImagingStudy']);
+    answer = [403, { detail: 'ACCOUNT_CLOSING' }]; assert.deepEqual(await send(), [403, { error: 'ACCOUNT_CLOSING' }]);
+    answer = [400, { detail: 'This is not a DICOM file.' }]; assert.equal((await send())[0], 400);
+    for (answer of [[500, { detail: 'secret detail' }], [200, {}]]) { const [status, body] = await send(); assert.deepEqual([status, body], [500, { error: 'Failed to process DICOM' }]); }
+    assert.equal((await send(false))[0], 400); assert.equal(stored.length, 1, 'only the accepted scan is recorded');
+  } finally { for (const server of servers) { server.closeAllConnections(); server.close(); } mock.restoreAll(); }
 });

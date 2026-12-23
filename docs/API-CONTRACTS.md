@@ -71,7 +71,7 @@ These hold for the current source; an older live version may not send all of the
 | | 429 `RATE_LIMIT_EXCEEDED` | Today's messages are used up. An answer with `cached: true` does not count, so `remaining` stays the same |
 | | 200 `message` | Plain text: show it as text, never as HTML. Links are already removed unless approved |
 | `POST /ai/symptoms`, `/ai/imaging`, `/ai/predict`, `/ai/summarize` | 429 `RATE_LIMIT_EXCEEDED` | The person's daily allowance for all AI tools is used up; show `message` |
-| `POST /ai/imaging` | 200 `analysis` | A description written by software, ending with that note. The service asks its own question; a `prompt` is ignored. 503 also when the answer was withheld |
+| `POST /ai/imaging` | 200 `analysis` | A description written by software, ending with that note and the emergency number; for a patient it can be the emergency guidance instead. The service asks its own question; a `prompt` is ignored. 503 also when the answer was withheld; its `message` carries the emergency number |
 | `POST /ai/summarize` | 200 `summary`, `savedToRecord` | Doctors only. Say "saved" only when `savedToRecord` is true; otherwise show the text |
 | Any change by a suspended patient | 403 `ACCOUNT_SUSPENDED` | Show the message. Reading, export, erasure, existing visits and bills, and refills stay available |
 | `POST /patients/:id/verify-identity`, `PUT /patients/:id`, `PUT /me/consent`, `/bluebutton/authorize`, `/bluebutton/callback` | 403 `ACCOUNT_CLOSING` | The account is being erased or is erased; sign the person out |
@@ -79,6 +79,7 @@ These hold for the current source; an older live version may not send all of the
 | Imaging service: uploads | 403 `ACCOUNT_CLOSING`, `ACCOUNT_SUSPENDED` in `detail` | Images go into the signed-in patient's own record; the search lists the caller's own studies only |
 | `/api/v1/admin/*` | 403 for a `region` other than the administrator's own | Leave the parameter out: the region comes from the sign-in |
 | `POST /emergency` | 201 `success: true`, 200 `success: false`, 503 `ALERT_NOT_SENT`, 403 | Alert sent; nothing sent, because the values are normal; recorded, but nobody was told: show the emergency number; not the patient or a doctor who treats them. Say "sent" only for `success: true` |
+| `POST /upload-scan` | 200 `resource`, 400, 403 `ACCOUNT_CLOSING`, `ACCOUNT_SUSPENDED` | The scan is in the signed-in patient's own record; no file, or no DICOM file; closed account, or not a patient: a doctor cannot upload for somebody else here |
 | `GET /relationships` | 400 | `entityId` must be `PATIENT` (the caller) or `PATIENT#<id>`; a doctor sees only patients they treat |
 | `GET /api/v1/admin/audit/logs` | `complete: false` | The log is larger than one request may read, or a person's trail was cut |
 
@@ -86,7 +87,7 @@ These hold for the current source; an older live version may not send all of the
 
 Authorize the intended object and purpose before issuing bounded upload access. Validate size, content type and file structure; scan files before release to readers. Bind object keys to the authorized subject/region and reject path traversal and arbitrary remote URLs. Large media belongs on the approved object/media path rather than unbounded API buffering.
 
-DICOM de-identification, metadata handling and malware scanning each need their own acceptance. Removing a filename or a subset of tags does not establish complete de-identification.
+DICOM de-identification, metadata handling and malware scanning each need their own acceptance. Removing a filename or a subset of tags does not establish complete de-identification. A copy goes to a PACS only when `PACS_HOST` is set; an account erasure does not reach a PACS yet, so leave it unset for real patients.
 
 ## Real-time and consultation access
 

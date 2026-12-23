@@ -14,6 +14,7 @@
  *   and every text that is not such an answer (refused, unavailable, unknown, off-topic, withheld), and every answer that
  *   touches health, says where to turn in an emergency: the word lists will always miss some wording.
  */
+import { planOf } from './daily-allowance';
 import { createHash, randomUUID } from 'crypto';
 import { AssistantSettings } from '../../../shared/settings';
 import { EventType } from '../../../shared/event-bus';
@@ -22,7 +23,7 @@ import { safeError, safeLog } from '../../../shared/logger';
 import { AiTurnUsage, runAiTurn } from '../utils/ai-provider';
 import { Intent, advisesMedicine, claimsAction, detectIntent, givesMedicalAdvice, isAbuse, statesUnapprovedDose, touchesHealth, untrusted } from '../utils/answer-guards';
 import { KnowledgeEntry, SYSTEM_PROMPT, assistantCopy, assistantKnowledge, findEntries, guessLanguage } from '../utils/assistant-content';
-import { EmergencyMatch, detectEmergency, detectEmergencyInContext, emergencyGuidance, emergencyLine, mentionsEmergency, withoutEmergencyLine } from '../utils/emergency';
+import { EmergencyMatch, detectEmergency, detectEmergencyInContext, emergencyGuidance, emergencyLine, withoutEmergencyLine } from '../utils/emergency';
 import { ModelRouter } from '../utils/model-router';
 import { scrubUserText } from '../utils/pii-scrubber';
 import { toPlainText } from '../utils/plain-text';
@@ -38,6 +39,7 @@ export interface AssistantInput {
     /** The message as sent; null opens a conversation. */
     message: unknown;
     sessionId?: string;
+    isDoctor?: boolean;
 }
 
 export interface AssistantDependencies {
@@ -167,7 +169,7 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
 
     // The word lists can miss an emergency; whatever keeps the model from seeing the message must still say where to turn.
     const language = guessLanguage(typeof message === 'string' ? message : '');
-    const safe = (text: string) => `${text}\n\n${emergencyLine(region, language)}`;
+    const line = emergencyLine(region, language), safe = (text: string) => text.includes(line) ? text : `${text}\n\n${line}`;
     const refuse = (status: number, body: Record<string, unknown>): AssistantResult => ({ status, body: { ...body, message: safe(String(body.message)) }, trace: { outcome: 'refused', reason: String(body.error) } });
     const errors = assistantCopy.errors[language];
     let settings: AssistantSettings;
@@ -182,7 +184,7 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
     // ── Limits: an early refusal from a plain read. What enforces both is the claim below (T8-58).
     const store = deps.store(settings);
     const date = today();
-    const plan = await store.plan(patientId);
+    const plan = await planOf(store, settings, { sub: patientId, isDoctor: input.isDoctor });
     const limits = settings.limits[plan] ?? settings.limits.public;
     const refuseMessages = () => {
         deps.event(EventType.CHATBOT_RATE_LIMITED, { patientId, tier: plan, messagesUsed: limits.messages });
@@ -217,7 +219,7 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
     }
     if (!message?.trim()) {
         return { status: 200, trace: { outcome: 'greeting' },
-            body: { sessionId, message: assistantCopy.greeting, intent: 'greeting', cached: false, sources: [], remaining: limits.messages - messagesUsed } };
+            body: { sessionId, message: safe(assistantCopy.greeting), intent: 'greeting', cached: false, sources: [], remaining: limits.messages - messagesUsed } };
     }
 
     const scrubbedMessage = scrubUserText(message);
@@ -240,7 +242,7 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
         // No model was called, so it costs no daily message; the limit per minute on the route keeps anyone from looping on it.
         await store.saveTurn({ sessionId, patientId, startedAt, question: scrubbedMessage, answer: cached.message, intent, cached: true });
         return { status: 200, trace: { outcome: 'cached' },
-            body: { sessionId, message: cached.message, intent, cached: true, sources: cached.sources, remaining: limits.messages - messagesUsed } };
+            body: { sessionId, message: safe(cached.message), intent, cached: true, sources: cached.sources, remaining: limits.messages - messagesUsed } };
     }
 
     // ── Claim today's message before any model call. What the turn will use is not known yet, so an even share of the
@@ -311,7 +313,8 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
             trace.reason = verdict.reason;
             shown = verdict.show;
             trace.outcome = shown ? 'answered' : 'withheld';
-            answerText = shown ? (health || mentionsEmergency(message) ? safe(answer.text) : answer.text) : safe(health && (intent === 'medical' || answer.sources.length) ? fixed.medical : answer.sources.length ? fixed.unverified : fixed.unknown);
+            // Every answer ends with where to turn: the lists and the model can both miss the danger in a question about the product.
+            answerText = safe(shown ? answer.text : health && (intent === 'medical' || answer.sources.length) ? fixed.medical : answer.sources.length ? fixed.unverified : fixed.unknown);
             sources = shown ? answer.sources : [];
             if (trace.reason) safeLog(`Assistant answer ${trace.outcome}: ${trace.reason}`);
         }

@@ -8,13 +8,29 @@ import { logger } from "../../../shared/logger";
 import { v4 as uuidv4 } from "uuid";
 import { jsPDF } from "jspdf";
 import { textTokens, withDailyAllowance } from '../services/daily-allowance';
-import { givesMedicalAdvice } from '../utils/answer-guards';
+import { givesMedicalAdvice, untrusted } from '../utils/answer-guards';
 import { AIUnavailableError } from '../utils/clinical-assessment';
 import { assistantCopy } from '../utils/assistant-content';
+import { emergencyGuidance } from '../utils/emergency';
+import { ModelRouter } from '../utils/model-router';
+import { emergencyRegion, languageOf, withEmergencyLine } from '../middleware/emergency.middleware';
 import { requiredPositiveInteger } from '../../../shared/settings';
 import { safeError } from '../../../shared/logger';
 
 const aiService = new AICircuitBreaker();
+const models = new ModelRouter(aiService);
+
+/**
+ * Word patterns miss diagnoses ("the skin shows ringworm"), so a second model call reads every description before anybody
+ * sees it. Anything but a clear "OK" or "URGENT" withholds it.
+ */
+async function checkDescription(text: string, region: string): Promise<'ok' | 'urgent'> {
+    const verdict = givesMedicalAdvice(text) ? 'ADVICE'
+        : (await models.route('validation', untrusted('description', text), region, assistantCopy.tools.imagingCheck.join('\n'))).text.trim().replace(/[."*]/g, '').toUpperCase();
+    if (verdict === 'OK' || verdict === 'URGENT') return verdict === 'OK' ? 'ok' : 'urgent';
+    safeError('[IMAGING] Answer withheld: it gave a diagnosis, a judgement, a dose or advice on a medicine');
+    throw new AIUnavailableError();
+}
 
 // Region of the request (jurisdiction routing)
 const extractRegion = (req: Request): string => requestJurisdiction(req);
@@ -40,16 +56,16 @@ export const analyzeClinicalImage = async (req: Request, res: Response) => {
         // The question is always ours: free text beside the image would be a way around the assistant's rules.
         const { imagingSystem, imagingRequest, imagingNote } = assistantCopy.tools, system = imagingSystem.join('\n');
         const inputTokens = requiredPositiveInteger('AI_IMAGE_INPUT_TOKENS') + textTokens(system, imagingRequest);
-        const aiResponse = await withDailyAllowance(doctor, userRegion, inputTokens,
-            () => aiService.generateVisionResponse(imagingRequest, imageBase64, userRegion, system));
-        if (givesMedicalAdvice(aiResponse.text)) {
-            safeError('[IMAGING] Answer withheld: it gave a diagnosis, a dose or advice on a medicine');
-            throw new AIUnavailableError();
-        }
-        const analysisText = `${aiResponse.text}\n\n${imagingNote}`;
+        const { provider, text, state } = await withDailyAllowance(doctor, userRegion, inputTokens, async () => {
+            const answer = await aiService.generateVisionResponse(imagingRequest, imageBase64, userRegion, system);
+            return { ...answer, state: await checkDescription(answer.text, userRegion) };
+        });
+        // A picture that may need help now: a patient gets the fixed guidance instead of a description.
+        const shown = state === 'urgent' && doctor.isDoctor !== true ? emergencyGuidance(emergencyRegion(req), { kind: 'emergency', language: languageOf(req) }) : text;
+        const analysisText = withEmergencyLine(req, `${shown}\n\n${imagingNote}`);
 
         // FHIR R4 MAPPING
-        const fhirReport = mapToFHIRImagingReport(patientId, analysisText, aiResponse.provider);
+        const fhirReport = mapToFHIRImagingReport(patientId, analysisText, provider);
 
         // MULTI-PAGE PDF GENERATION
         const doc = new jsPDF();
@@ -72,7 +88,7 @@ export const analyzeClinicalImage = async (req: Request, res: Response) => {
         doc.text(`Patient ID: ${patientId}`, 10, 35);
         doc.text(`Report ID: ${reportId}`, 10, 40);
         doc.text(`Date Generated: ${new Date().toLocaleString()}`, 10, 45);
-        doc.text(`AI Provider: ${aiResponse.provider}`, 10, 50);
+        doc.text(`AI Provider: ${provider}`, 10, 50);
 
         doc.setFont("helvetica", "bold");
         doc.setFontSize(12);
@@ -105,7 +121,7 @@ export const analyzeClinicalImage = async (req: Request, res: Response) => {
 
         res.json({
             success: true, reportId, analysis: analysisText,
-            pdfBase64, provider: aiResponse.provider, fhirResource: fhirReport
+            pdfBase64, provider: provider, fhirResource: fhirReport
         });
 
     } catch (error: any) {

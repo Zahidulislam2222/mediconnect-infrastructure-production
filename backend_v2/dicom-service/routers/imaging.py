@@ -5,12 +5,13 @@ import logging
 from typing import Dict, Any
 from fastapi import APIRouter, UploadFile, File, Header, HTTPException, Depends
 from pydicom import dcmread
+from pydicom.errors import InvalidDicomError
 from services.deidentify import apply_hipaa_safe_harbor
 from services.pixel_processor import extract_thumbnail
 from services.dicom_store import send_to_pacs
 from services.fhir_mapper import dicom_to_fhir_imaging_study
 from services.structured_report import is_structured_report, extract_sr_content, sr_to_fhir_diagnostic_report
-from utils.s3_client import upload_to_s3
+from utils.s3_client import dicom_file, upload_to_s3
 from utils.audit import write_audit_log
 from middleware.account import require_open_account
 from services.metadata_store import store_study_metadata
@@ -41,7 +42,10 @@ async def process_dicom(
     try:
         # 1. Read File Stream into Memory safely (or tempfile for massive files)
         file_bytes = await file.read()
-        dataset = dcmread(io.BytesIO(file_bytes))
+        try:
+            dataset = dcmread(io.BytesIO(file_bytes))
+        except InvalidDicomError:
+            raise HTTPException(status_code=400, detail="This is not a DICOM file.")
         scan_id = str(uuid.uuid4())
 
         # 2. HIPAA De-identification (applies to both images and SRs)
@@ -64,7 +68,7 @@ async def process_dicom(
         s3_jpg_key = f"patient/{x_user_id}/scans/{scan_id}.jpg"
 
         # Save raw anonymized DICOM
-        s3_dcm_url = upload_to_s3(safe_dataset.to_json_dict(), s3_dcm_key, "application/dicom", x_user_region)
+        s3_dcm_url = upload_to_s3(dicom_file(safe_dataset), s3_dcm_key, "application/dicom", x_user_region)
         s3_jpg_url = upload_to_s3(jpeg_bytes, s3_jpg_key, "image/jpeg", x_user_region) if jpeg_bytes else ""
 
         # Send to Orthanc
@@ -97,8 +101,9 @@ async def process_dicom(
                 },
                 region=x_user_region,
             )
-        except Exception:
-            pass  # Non-fatal: metadata indexing failure should not block upload
+        except Exception as e:
+            # The scan is stored and in the record; only the search does not find it.
+            logger.error(f"Study metadata not stored: {type(e).__name__}")
 
         # 8. Audit
         await write_audit_log(x_user_id, x_user_id, "CREATE_DICOM", f"Processed DICOM {scan_id}", x_user_region)
@@ -128,7 +133,7 @@ async def _process_structured_report(
     try:
         # 1. S3 Storage (no thumbnail — SR has no pixel data)
         s3_dcm_key = f"patient/{x_user_id}/reports/{scan_id}.dcm"
-        s3_dcm_url = upload_to_s3(safe_dataset.to_json_dict(), s3_dcm_key, "application/dicom", x_user_region)
+        s3_dcm_url = upload_to_s3(dicom_file(safe_dataset), s3_dcm_key, "application/dicom", x_user_region)
 
         # 2. Send to Orthanc (C-STORE supports SR SOP classes)
         send_to_pacs(safe_dataset)
@@ -161,8 +166,9 @@ async def _process_structured_report(
                 },
                 region=x_user_region,
             )
-        except Exception:
-            pass  # Non-fatal: metadata indexing failure should not block upload
+        except Exception as e:
+            # The scan is stored and in the record; only the search does not find it.
+            logger.error(f"Study metadata not stored: {type(e).__name__}")
 
         # 6. Audit
         finding_count = len(sr_content.get("findings", []))

@@ -15,11 +15,11 @@ import { authMiddleware } from './auth.middleware';
 const EMERGENCY_ROUTES = ['/chatbot/message', '/ai/symptoms'];
 
 const typedText = (req: Request): string => [req.body?.message, req.body?.text].find((value): value is string => typeof value === 'string') ?? '';
-const regionOf = (req: Request): 'US' | 'EU' => /^eu/i.test(String((req as any).user?.region ?? req.headers['x-user-region'] ?? '').trim()) ? 'EU' : 'US';
+export const emergencyRegion = (req: Request): 'US' | 'EU' => /^eu/i.test(String((req as any).user?.region ?? req.headers['x-user-region'] ?? '').trim()) ? 'EU' : 'US';
 export const languageOf = (req: Request) => guessLanguage(typedText(req));
 
 export const withEmergencyLine = (req: Request, text: string): string => {
-    const line = emergencyLine(regionOf(req), languageOf(req));
+    const line = emergencyLine(emergencyRegion(req), languageOf(req));
     return text.includes(line) ? text : `${text}\n\n${line}`;
 };
 
@@ -51,7 +51,7 @@ function carryEmergencyLine(req: Request, res: Response, next: NextFunction) {
 
 /** The fixed guidance in the normal answer shape of the symptom checker, so every client shows it. */
 export const symptomEmergencyBody = (req: Request, emergency: EmergencyMatch) =>
-    ({ success: true, status: 'available', intent: 'emergency', analysis: { risk: 'Critical', reason: emergencyGuidance(regionOf(req), emergency) } });
+    ({ success: true, status: 'available', intent: 'emergency', analysis: { risk: 'Critical', reason: emergencyGuidance(emergencyRegion(req), emergency) } });
 
 /** At most this many emergencies of one person in this time are written to the audit log, so repeating one costs nothing. */
 const AUDITED = { count: 20, windowMs: 15 * 60 * 1000 };
@@ -71,7 +71,7 @@ function mayAudit(userId: string): boolean {
 function answerEmergency(req: Request, res: Response, next: NextFunction) {
     const emergency = detectEmergency(typedText(req));
     if (!emergency) return next();
-    const userId = String((req as any).user.sub), isSymptomCheck = typeof req.body.message !== 'string', region = regionOf(req);
+    const userId = String((req as any).user.sub), isSymptomCheck = typeof req.body.message !== 'string', region = emergencyRegion(req);
     if (mayAudit(userId)) {
         writeAuditLog(userId, isSymptomCheck ? 'AI_SYSTEM' : userId, isSymptomCheck ? 'SYMPTOM_CHECK' : 'CHATBOT_MESSAGE', 'Intent: emergency, fixed guidance shown', { region, ipAddress: req.ip })
             .catch((err: any) => safeError('[EMERGENCY] Audit write failed', { error: err?.message }));
@@ -84,8 +84,8 @@ function answerEmergency(req: Request, res: Response, next: NextFunction) {
 const unreadable: ErrorRequestHandler = (err, _req, res, next) =>
     err?.status >= 400 && err.status < 500 ? res.status(err.status).json({ error: 'INVALID_MESSAGE', message: 'This message could not be read.' }) : next(err);
 
-/** For the two routes a person may describe an emergency to; mount it before every request limit. */
+/** For the two routes a person may describe an emergency to, and the picture tool, whose refusals carry the line as well; mount it before every request limit. */
 export const emergencyFirst = Router();
-emergencyFirst.use(EMERGENCY_ROUTES, carryEmergencyLine);
+emergencyFirst.use([...EMERGENCY_ROUTES, '/ai/imaging'], carryEmergencyLine);
 emergencyFirst.post(EMERGENCY_ROUTES, express.json({ limit: '64kb' }), authMiddleware, answerEmergency);
 emergencyFirst.use(EMERGENCY_ROUTES, unreadable);

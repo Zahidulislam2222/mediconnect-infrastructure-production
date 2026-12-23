@@ -487,7 +487,7 @@
     "noWrite": "what it stores is tested in scripts/booking_refund_http_test.mjs"
   },
   "booking POST /billing/pay": {
-    "noWrite": "what it stores is tested in scripts/subscription_webhook_replay_http_test.mjs and the billing tests"
+    "noWrite": "needs the payment provider; scripts/billing_safety_test.mjs; its keys: scripts/live_key_source_test.mjs"
   },
   "booking POST /eligibility/check": {
     "body": {
@@ -500,13 +500,13 @@
     }
   },
   "booking POST /subscriptions/cancel": {
-    "noWrite": "needs the payment provider; what it stores is tested in scripts/subscription_webhook_replay_http_test.mjs"
+    "noWrite": "needs the payment provider; scripts/subscription_routes_http_test.mjs; its keys: scripts/live_key_source_test.mjs"
   },
   "booking POST /subscriptions/create": {
-    "noWrite": "needs the payment provider; what it stores is tested in scripts/subscription_webhook_replay_http_test.mjs"
+    "noWrite": "needs the payment provider; scripts/subscription_routes_http_test.mjs; its keys: scripts/live_key_source_test.mjs"
   },
   "booking POST /subscriptions/upgrade": {
-    "noWrite": "needs the payment provider; what it stores is tested in scripts/subscription_webhook_replay_http_test.mjs"
+    "noWrite": "needs the payment provider; scripts/subscription_routes_http_test.mjs; its keys: scripts/live_key_source_test.mjs"
   },
   "booking POST /system/cleanup-no-shows": {
     "noWrite": "called by the scheduler with its own secret; what it stores is tested in scripts/booking_refund_http_test.mjs"
@@ -530,22 +530,22 @@
     "noWrite": "the note is stored by the doctor service; scripts/ai_tools_http_test.mjs"
   },
   "doctor DELETE /doctors/:id": {
-    "noWrite": "needs an approved closure request"
+    "noWrite": "needs an approved closure request; scripts/t845_live_keys_test.mjs"
   },
   "doctor POST /cds-hooks/:hookId": {
     "noWrite": "answers with advice cards and stores nothing"
   },
   "doctor POST /doctors/:id/verify-diploma": {
-    "noWrite": "needs an uploaded document"
+    "noWrite": "needs an uploaded document; its keys: scripts/live_key_source_test.mjs"
   },
   "doctor POST /doctors/:id/verify-identity": {
-    "noWrite": "the face check answers \"no match\" here"
+    "noWrite": "the face check answers \"no match\" here; its keys: scripts/live_key_source_test.mjs"
   },
   "doctor POST /doctors/credential-reviews/:id": {
     "noWrite": "checks an officer sign-in itself, which this test does not have; scripts/credential_review_http_test.mjs"
   },
   "doctor POST /doctors/erasures/:id/retry": {
-    "noWrite": "checks an officer sign-in itself, which this test does not have"
+    "noWrite": "checks an officer sign-in itself, which this test does not have; scripts/t845_live_keys_test.mjs"
   },
   "doctor POST /lab/orders": {
     "body": {
@@ -600,7 +600,7 @@
     "noWrite": "a search"
   },
   "patient POST /patients/:id/verify-identity": {
-    "noWrite": "the face check answers \"no match\" here; what it stores is tested in scripts/erased_account_writes_test.mjs"
+    "noWrite": "the face check answers \"no match\" here; scripts/erased_account_writes_test.mjs; its keys: scripts/live_key_source_test.mjs"
   },
   "patient POST /patients/:patientId/allergies": {
     "body": {
@@ -624,10 +624,10 @@
     "noWrite": "needs a fresh second factor; scripts/privacy_http_test.mjs"
   },
   "doctor POST /prescription": {
-    "noWrite": "needs the signing key and the document service; scripts/prescription_payload_test.mjs"
+    "noWrite": "needs the signing key and the document service; scripts/phi_read_sites_test.mjs"
   },
   "doctor POST /prescriptions": {
-    "noWrite": "needs the signing key and the document service; scripts/prescription_payload_test.mjs"
+    "noWrite": "needs the signing key and the document service; scripts/phi_read_sites_test.mjs"
   },
   "doctor POST /pharmacy/request-refill": {
     "noWrite": "needs a prescription at another step; scripts/pharmacy_access_http_test.mjs"

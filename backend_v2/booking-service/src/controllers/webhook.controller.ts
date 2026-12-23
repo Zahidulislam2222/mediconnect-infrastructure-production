@@ -20,6 +20,7 @@ import { MANUAL_REFUND_LEDGER_STATUS, refundBillId } from '../cancellation-polic
 import { notifyPatient, patientContactEmail } from '../patient-contact';
 import { BOOKING_PAYMENT_PROCESSING, PAYABLE_BILL_STATUSES, isCollectedFee } from '../../../shared/billing-status';
 import { returnUnbookedPayment } from '../unbooked-payment';
+import { failedSince, noteNewerTotal, recordFailedRefund, refundFailureCount, sameRefundFailures } from '../refund-failure';
 import { DISPENSED_STATUSES, DISPENSE_EVIDENCE, lastHandover, observedPrescriptionCondition } from '../../../shared/prescription-handover';
 import { findPrescriptionBills } from '../../../shared/prescription-ledger';
 
@@ -120,11 +121,11 @@ export const handleStripeWebhook = async (req: Request, res: Response) => {
             await handleChargeRefunded(charge, regionalDb, region, event.created);
         } else if (['refund.updated', 'charge.refund.updated'].includes(event.type as string)) {
             await handleRefundUpdated(event.data.object as Stripe.Refund, regionalDb, region,
-                async intentId => (await stripe.paymentIntents.retrieve(intentId)).metadata ?? undefined);
+                async intentId => (await stripe.paymentIntents.retrieve(intentId)).metadata ?? undefined, event.created);
         } else if ((event.type as string) === 'refund.failed') {
             // The pinned SDK types predate refund.failed (added to Event.type in API 2024-10-28.acacia).
             await handleRefundFailed((event as Stripe.Event).data.object as Stripe.Refund, regionalDb, region,
-                async intentId => (await stripe.paymentIntents.retrieve(intentId)).metadata ?? undefined);
+                async intentId => (await stripe.paymentIntents.retrieve(intentId)).metadata ?? undefined, event.created);
         } else if (event.type === 'charge.dispute.created') {
             const dispute = event.data.object as Stripe.Dispute;
             await handleDisputeCreated(dispute, regionalDb, region);
@@ -717,29 +718,33 @@ async function handleChargeRefunded(charge: Stripe.Charge, regionalDb: any, regi
     const appointmentId = ledger ? (ledger.type === 'BOOKING_FEE' ? ledger.referenceId : undefined)
         : charge.metadata?.appointmentId;
     const refundNow = new Date().toISOString();
-    const partial = charge.refunded === false || (typeof charge.amount === 'number' && charge.amount_refunded < charge.amount);
+    // What is still refunded today: this event may be older than a failure that was already recorded.
+    const cameBack = failedSince(ledger, eventCreated), refundedMinor = charge.amount_refunded - cameBack;
+    if (cameBack && refundedMinor <= 0) return;
+    const partial = charge.refunded === false || cameBack > 0 || (typeof charge.amount === 'number' && refundedMinor < charge.amount);
     // T3-4 review 2: a refund analytics row recorded with an earlier ledger write but not yet loaded is loaded first.
     if (billId && ledger?.refundAnalyticsPending) await flushRefundAnalytics(regionalDb, billId, ledger.refundAnalyticsPending, ledger, region);
     const previousLedgerAmount = ledger?.refundedAmountMinor;
-    if ((typeof previousLedgerAmount === 'number' && previousLedgerAmount >= charge.amount_refunded) ||
-        (partial && ledger?.status === 'REFUNDED')) return;
+    if (typeof previousLedgerAmount === 'number' && previousLedgerAmount >= refundedMinor) return noteNewerTotal(regionalDb, ledger, refundedMinor, eventCreated);
+    if (partial && ledger?.status === 'REFUNDED') return;
 
     const observed = appointmentId ? (await regionalDb.send(new GetCommand({
         TableName: TABLE_APPOINTMENTS, Key: { appointmentId }, ConsistentRead: true,
     }))).Item : undefined;
     const previousAmount = observed?.refundedAmountMinor;
-    if (typeof previousAmount === 'number' && previousAmount >= charge.amount_refunded) return;
+    if (typeof previousAmount === 'number' && previousAmount >= refundedMinor) return;
 
     // Refund revenue analytics (T3-4): this webhook is their only source - money Stripe actually refunded, whoever
     // started it (cancellation, no-show follow-up, dashboard) - as a negative REFUND row of the newly refunded part.
     // Review 2: the part is decided by the conditional ledger write itself (transactional outbox), so two overlapping
     // events for one charge cannot both claim it; the row is recorded on the bill as refundAnalyticsPending in the same
     // write, loaded right after, and cleared. A crash or load failure leaves it pending for the next delivery.
-    const newlyRefundedMinor = (charge.amount_refunded || 0) - (typeof previousLedgerAmount === 'number' ? previousLedgerAmount : 0);
+    const newlyRefundedMinor = (refundedMinor || 0) - (typeof previousLedgerAmount === 'number' ? previousLedgerAmount : 0);
     // A booking fee that never counted as income (no visit) has nothing to take back.
     const counted = ledger?.type !== 'BOOKING_FEE' || isCollectedFee(ledger);
     const pendingAnalytics = billId && newlyRefundedMinor > 0 && counted ? {
-        ref: `refunded-to:${charge.amount_refunded}`, amountMinor: newlyRefundedMinor,
+        // After a failed refund the same total can be reached again; that is a new row.
+        ref: `refunded-to:${refundedMinor}${refundFailureCount(ledger) ? `:after-failures:${refundFailureCount(ledger)}` : ''}`, amountMinor: newlyRefundedMinor,
         status: partial ? 'PARTIALLY_REFUNDED' : 'REFUNDED',
         // Review 4 nit: Stripe's event time (when the refund happened), not when a retry was first processed.
         doctorId: charge.metadata?.doctorId || ledger?.doctorId || 'UNKNOWN',
@@ -754,14 +759,16 @@ async function handleChargeRefunded(charge: Stripe.Charge, regionalDb: any, regi
                     TableName: requiredResourceName("TABLE_TRANSACTIONS"),
                     Key: { billId },
                     UpdateExpression: "SET #s = :s, refundedAt = :now, refundId = :rid, refundedAmountMinor = :amount"
+                        + (typeof eventCreated === 'number' ? ", refundCountedAt = :counted" : "")
                         + (pendingAnalytics ? ", refundAnalyticsPending = :pending" : "")
                         // Returned before its visit was saved: should this refund fail later, the money must not count as income.
                         + (ledger?.status === BOOKING_PAYMENT_PROCESSING ? ", reviewReason = :unsaved" : ""),
                     ExpressionAttributeNames: { "#s": "status" },
-                    ConditionExpression: 'billId = :billKey AND attribute_not_exists(refundAnalyticsPending) AND ' + (previousLedgerAmount === undefined
+                    ConditionExpression: `billId = :billKey AND attribute_not_exists(refundAnalyticsPending) AND ${sameRefundFailures(ledger).condition} AND ` + (previousLedgerAmount === undefined
                         ? 'attribute_not_exists(refundedAmountMinor)' : 'refundedAmountMinor = :previousLedger'),
                     ExpressionAttributeValues: { ":s": partial ? "PARTIALLY_REFUNDED" : "REFUNDED", ":now": refundNow,
-                        ":rid": charge.id, ":amount": charge.amount_refunded, ':billKey': billId,
+                        ":rid": charge.id, ":amount": refundedMinor, ':billKey': billId, ...sameRefundFailures(ledger).values,
+                        ...(typeof eventCreated === 'number' ? { ':counted': Math.max(eventCreated, ledger?.refundCountedAt ?? 0) } : {}),
                         ...(pendingAnalytics ? { ':pending': pendingAnalytics } : {}),
                         ...(ledger?.status === BOOKING_PAYMENT_PROCESSING ? { ':unsaved': 'BOOKING_NOT_SAVED' } : {}),
                         ...(previousLedgerAmount === undefined ? {} : { ':previousLedger': previousLedgerAmount }) }
@@ -777,7 +784,7 @@ async function handleChargeRefunded(charge: Stripe.Charge, regionalDb: any, regi
                     Key: { appointmentId },
                     UpdateExpression: 'SET paymentStatus = :ps, lastUpdated = :now, refundedAmountMinor = :amount',
                     ConditionExpression: previousAmount === undefined ? 'attribute_not_exists(refundedAmountMinor)' : 'refundedAmountMinor = :previous',
-                    ExpressionAttributeValues: { ':ps': partial ? 'partially_refunded' : 'refunded', ':now': refundNow, ':amount': charge.amount_refunded,
+                    ExpressionAttributeValues: { ':ps': partial ? 'partially_refunded' : 'refunded', ':now': refundNow, ':amount': refundedMinor,
                         ...(previousAmount === undefined ? {} : { ':previous': previousAmount }) }
                 }
             });
@@ -867,9 +874,9 @@ async function requireRefundRecords(regionalDb: ReturnType<typeof getRegionalCli
 
 /** Only a matching pending cancellation refund can advance; late pending events never regress it. */
 async function handleRefundUpdated(refund: Stripe.Refund, regionalDb: ReturnType<typeof getRegionalClient>, region: string,
-    metadataOf: (intentId: string) => Promise<Stripe.Metadata | undefined>) {
+    metadataOf: (intentId: string) => Promise<Stripe.Metadata | undefined>, reportedAt?: number) {
     if (refund.status === 'failed' || refund.status === 'canceled') {
-        return handleRefundFailed(refund, regionalDb, region, metadataOf);
+        return handleRefundFailed(refund, regionalDb, region, metadataOf, reportedAt);
     }
     if (refund.status !== 'succeeded' || !refund.metadata?.appointmentRefund) return;
     const appointmentId = refund.metadata.appointmentRefund;
@@ -904,7 +911,7 @@ async function handleRefundUpdated(refund: Stripe.Refund, regionalDb: ReturnType
  * reversed in revenue analytics (+amount, keyed by the refund id, so a redelivery adds nothing). The bill comes from
  * the refund's PaymentIntent; a lookup failure propagates so Stripe retries.
  */
-async function reverseFailedRefund(refund: Stripe.Refund, regionalDb: ReturnType<typeof getRegionalClient>, region: string, metadataOf: (intentId: string) => Promise<Stripe.Metadata | undefined>) {
+async function reverseFailedRefund(refund: Stripe.Refund, regionalDb: ReturnType<typeof getRegionalClient>, region: string, metadataOf: (intentId: string) => Promise<Stripe.Metadata | undefined>, reportedAt?: number) {
     // Review 2 #6: only a failed refund is known to have been counted by charge.refunded and then returned; a canceled
     // one (requires_action methods; MediConnect takes cards only) may never have been counted, so a person checks it.
     if (refund.status !== 'failed') {
@@ -919,22 +926,14 @@ async function reverseFailedRefund(refund: Stripe.Refund, regionalDb: ReturnType
         return;
     }
     const { Item: bill } = await regionalDb.send(new GetCommand({ TableName: requiredResourceName('TABLE_TRANSACTIONS'), Key: { billId }, ConsistentRead: true }));
+    const counted = !bill || await recordFailedRefund(regionalDb, bill, refund, reportedAt);
     if (bill?.type === 'BOOKING_FEE' && !isCollectedFee(bill)) {
-        // A payment without a visit was never income, so there is nothing to put back. The money is with us again: the bill
-        // says so instead of "refunded", and a refund made by hand is recorded like the first one.
+        // A payment without a visit was never income, so there is nothing to put back.
         safeError(`Refund ${refund.id} of a booking payment without a visit failed; a person must return the money`);
-        try {
-            await regionalDb.send(new UpdateCommand({
-                TableName: requiredResourceName('TABLE_TRANSACTIONS'), Key: { billId },
-                UpdateExpression: 'SET #s = :paid, refundFailedAt = :now REMOVE refundedAmountMinor, refundedAt, refundId',
-                ConditionExpression: '#s = :refunded AND attribute_not_exists(refundFailedAt)', ExpressionAttributeNames: { '#s': 'status' },
-                ExpressionAttributeValues: { ':paid': 'PAID', ':refunded': 'REFUNDED', ':now': new Date().toISOString() },
-            }));
-        } catch (error) {
-            if ((error as { name?: string })?.name !== 'ConditionalCheckFailedException') throw error;
-        }
         return;
     }
+    // The failure arrived first: the refund was never taken off the income, and its own event will not take it off either.
+    if (!counted) return;
     // Review 2 #5: the same parties as the REFUND row it reverses.
     await pushRevenueToBigQuery({
         billId, patientId: meta?.patientId || 'UNKNOWN', doctorId: meta?.doctorId || 'UNKNOWN',
@@ -943,8 +942,8 @@ async function reverseFailedRefund(refund: Stripe.Refund, regionalDb: ReturnType
 }
 
 async function handleRefundFailed(refund: Stripe.Refund, regionalDb: ReturnType<typeof getRegionalClient>, region: string,
-    metadataOf: (intentId: string) => Promise<Stripe.Metadata | undefined>) {
-    await reverseFailedRefund(refund, regionalDb, region, metadataOf);
+    metadataOf: (intentId: string) => Promise<Stripe.Metadata | undefined>, reportedAt?: number) {
+    await reverseFailedRefund(refund, regionalDb, region, metadataOf, reportedAt);
     const appointmentId = refund.metadata?.appointmentRefund;
     if (!appointmentId) {
         safeError(`Refund ${refund.id} failed and is not an appointment refund; manual refund follow-up required`);

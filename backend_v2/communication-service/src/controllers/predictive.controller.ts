@@ -7,6 +7,7 @@ import { logger } from "../../../shared/logger";
 import { v4 as uuidv4 } from "uuid";
 import axios from 'axios';
 import { textTokens, withDailyAllowance } from '../services/daily-allowance';
+import { scrubUserText } from '../utils/pii-scrubber';
 import { untrusted } from '../utils/answer-guards';
 import { assistantCopy } from '../utils/assistant-content';
 
@@ -76,7 +77,7 @@ export const summarizeConsultation = async (req: Request, res: Response) => {
     if (!transcript || transcript.length < 20) return res.status(400).json({ error: "Transcript too short to summarize." });
 
     try {
-        const prompt = untrusted('transcript', transcript), system = assistantCopy.tools.scribeSystem.join('\n');
+        const prompt = untrusted('transcript', scrubUserText(transcript, null)), system = assistantCopy.tools.scribeSystem.join('\n');
         const aiResponse = await withDailyAllowance(doctor, userRegion, textTokens(prompt, system), () => aiService.generateResponse(prompt, [], userRegion, system));
         const soapNote = aiResponse.text;
         let savedToRecord = false;

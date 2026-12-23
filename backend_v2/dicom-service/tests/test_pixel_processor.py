@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 from pydicom.dataset import Dataset
 
 
-def test_extract_thumbnail_basic():
+def test_extract_thumbnail_basic(monkeypatch):
     """8x8 pixel array produces valid JPEG bytes.
 
     Verifies the complete pixel pipeline: normalization, 8-bit
@@ -34,7 +34,7 @@ def test_extract_thumbnail_basic():
     ds._pixel_array = pixel_data
 
     # Patch pixel_array property access
-    type(ds).pixel_array = property(lambda self: self._pixel_array.copy())
+    monkeypatch.setattr(Dataset, "pixel_array", property(lambda self: self._pixel_array.copy()))
 
     jpeg_bytes = extract_thumbnail(ds)
 
@@ -44,7 +44,7 @@ def test_extract_thumbnail_basic():
     assert jpeg_bytes[:2] == b'\xff\xd8'
 
 
-def test_monochrome1_inversion():
+def test_monochrome1_inversion(monkeypatch):
     """MONOCHROME1 interpretation inverts pixel values.
 
     In MONOCHROME1, lower pixel values are brighter (opposite of
@@ -66,7 +66,7 @@ def test_monochrome1_inversion():
     pixel_data = np.arange(16, dtype=np.uint16).reshape(4, 4)
     ds.PixelData = pixel_data.tobytes()
     ds._pixel_array = pixel_data
-    type(ds).pixel_array = property(lambda self: self._pixel_array.copy())
+    monkeypatch.setattr(Dataset, "pixel_array", property(lambda self: self._pixel_array.copy()))
 
     jpeg_bytes = extract_thumbnail(ds)
 

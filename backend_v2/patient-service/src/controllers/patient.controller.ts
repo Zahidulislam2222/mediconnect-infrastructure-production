@@ -542,6 +542,7 @@ export const verifyIdentity = catchAsync(async (req: Request, res: Response) => 
         if (closed) for (const file of stored) await regionalS3.send(new DeleteObjectCommand({ Bucket: bucketName, ...file }));
         return closed;
     };
+    const withdrawAndFail = async (error: unknown) => { await withdrawIfClosed(); throw error; };
     if (idImage) {
         const { VersionId } = await regionalS3.send(new PutObjectCommand({
             Bucket: bucketName,
@@ -559,10 +560,7 @@ export const verifyIdentity = catchAsync(async (req: Request, res: Response) => 
         SimilarityThreshold: 80
     });
     
-    const aiResponse = await regionalRek.send(compareCmd).catch(async (error: any) => {
-        await withdrawIfClosed();
-        throw error;
-    });
+    const aiResponse = await regionalRek.send(compareCmd).catch(withdrawAndFail);
     if (!aiResponse.FaceMatches || aiResponse.FaceMatches.length === 0) {
         const closed = await withdrawIfClosed();
         if (closed) return res.status(403).json(closed);
@@ -573,7 +571,7 @@ export const verifyIdentity = catchAsync(async (req: Request, res: Response) => 
     const selfie = await regionalS3.send(new PutObjectCommand({
         Bucket: bucketName, Key: selfieKey,
         Body: Buffer.from(selfieImage, 'base64'), ContentType: 'image/jpeg'
-    }));
+    })).catch(withdrawAndFail);
     stored.push({ Key: selfieKey, VersionId: selfie.VersionId });
 
     const kept = await dynamicDb.send(new UpdateCommand({
@@ -592,7 +590,7 @@ export const verifyIdentity = catchAsync(async (req: Request, res: Response) => 
         ':a': selfieKey, ':v': true, ':s': "VERIFIED", ':g': gender }
     })).then(() => true, (error: any) => {
         if (error?.name === 'ConditionalCheckFailedException') return false;
-        throw error;
+        return withdrawAndFail(error);
     });
     if (!kept) {
         return res.status(403).json(await withdrawIfClosed() ?? ACCOUNT_CLOSING);

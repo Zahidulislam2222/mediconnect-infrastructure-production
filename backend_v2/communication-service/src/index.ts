@@ -11,6 +11,7 @@ import { communicationRoutes } from "./routes/communication.routes";
 import { aiRoutes } from "./routes/ai.routes";
 import { emergencyFirst } from './middleware/emergency.middleware';
 import { createRateLimitStore } from '../../shared/rate-limit-store';
+import { createSignInLimiter } from '../../shared/record-limiter';
 import chatbotRoutes from "./routes/chatbot.routes";
 import { authMiddleware } from './middleware/auth.middleware';
 import { getRegionalSSMClient } from '../../shared/aws-config';
@@ -51,13 +52,17 @@ app.use(emergencyFirst);
 
 // After CORS, so that a browser can read the refusal.
 // ─── FIX #9: Redis-backed distributed rate limiting ──────────────────────
+const TOO_MANY = "Too many requests. Please try again later.", LIMIT_WINDOW_MS = 15 * 60 * 1000;
+// Per address, like the other services: a clinic or a family shares one, and every open chat asks for new messages.
 const globalLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 100,
-    message: { error: "Too many requests. Please try again later." },
+    windowMs: LIMIT_WINDOW_MS,
+    max: 500,
+    message: { error: TOO_MANY },
     store: createRateLimitStore('global:comm'),
 });
 app.use(globalLimiter);
+// Per signed-in person. What costs money has its own daily limits.
+app.use(createSignInLimiter('person:comm', TOO_MANY, LIMIT_WINDOW_MS, 200));
 
 // ─── BODY LIMIT FIX ─────────────────────────────────────────────────────
 // ORIGINAL: 50mb limit for base64 clinical images.

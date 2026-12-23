@@ -109,7 +109,7 @@ async function harness(options = {}) {
         businessReads++;
         if (options.businessFailure) throw new Error('database unavailable');
         await block;
-        return { Item: { billId: 'test-bill', status: 'PAID' } };
+        return { Item: { billId: 'test-bill', status: 'PAID', ...options.bill } };
       }
       assert.equal(input.TableName, EVENTS, `Unexpected ${kind}`);
       const id = input.Key?.eventId ?? input.Item?.eventId;
@@ -390,7 +390,7 @@ test('a booking charge dispute (bill present) does not touch any subscription', 
 test('a failed compensation refund (no metadata) is routed via its PaymentIntent and handed to manual refund follow-up', async () => {
   const refund = { id: 're_test_comp', object: 'refund', status: 'failed', failure_reason: 'expired_or_canceled_card',
     metadata: {}, payment_intent: 'pi_test_comp', amount: 5000, currency: 'usd' };
-  const h = await harness({ intents: { pi_test_comp: { billId: 'test-bill', region: 'EU' } } });
+  const h = await harness({ intents: { pi_test_comp: { billId: 'test-bill', region: 'EU' } }, bill: { status: 'REFUNDED', refundedAmountMinor: 5000 } });
   try {
     const response = await h.deliver({ id: 'evt_test_comp_failed', type: 'refund.failed', object: refund });
     assert.equal(response.status, 200, response.body);

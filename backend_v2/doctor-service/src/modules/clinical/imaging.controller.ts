@@ -1,67 +1,16 @@
 // doctor-service/src/modules/clinical/imaging.controller.ts
 import { Request, Response } from 'express';
-import FormData from 'form-data';
 import { getRegionalClient } from '../../../../shared/aws-config';
-import { PutCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
-import { v4 as uuidv4 } from "uuid";
+import { QueryCommand } from "@aws-sdk/lib-dynamodb";
 import { AUDIT_PERSISTENCE_REQUIRED, writeAuditLog } from '../../../../shared/audit';
-import { TABLE_NAMES, setting } from '../../../../shared/settings';
+import { TABLE_NAMES } from '../../../../shared/settings';
 import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
 import { isApprovedDoctor } from '../../../../shared/emergency-access';
 import { isPatientRecordOpen } from '../../../../shared/patient-access';
-import { safeError } from '../../../../shared/logger';
 
-// 1. UPLOAD SCAN
-export const uploadDicom = async (req: Request, res: Response) => {
-    const user = (req as any).user;
-    const file = (req as any).file; 
-    
-    if (!file) return res.status(400).json({ error: "No DICOM file provided" });
+export { uploadDicom } from '../../../../shared/dicom-upload';
 
-    const dicomServiceUrl = setting("DICOM_SERVICE_URL");
-
-    try {
-        const formData = new FormData();
-        formData.append('dicom', file.buffer, file.originalname);
-
-        const response = await fetch(dicomServiceUrl, {
-            method: 'POST',
-            headers: {
-                'x-user-id': user.sub,
-                'x-user-region': user.region,
-                'x-user-role': user.isDoctor ? 'doctor' : 'patient',
-            },
-            body: formData as any
-        });
-
-        if (!response.ok) throw new Error("DICOM Engine Error");
-        const data = await response.json() as any;
-
-        const db = getRegionalClient(user.region);
-        await db.send(new PutCommand({
-            TableName: TABLE_NAMES.ehr,
-            Item: {
-                patientId: user.sub,
-                recordId: uuidv4(),
-                type: 'IMAGING_STUDY',
-                resource: data.fhirResource,
-                createdAt: new Date().toISOString()
-            }
-        }));
-
-        await writeAuditLog(user.sub, user.sub, "UPLOAD_DICOM", `DICOM imaging study uploaded`, {
-            region: user.region,
-            ipAddress: (req as any).ip
-        });
-
-        res.status(200).json({ message: "Scan processed successfully", resource: data.fhirResource });
-    } catch (err: any) {
-        safeError("DICOM processing failed", err);
-        res.status(500).json({ error: "Failed to process DICOM" });
-    }
-};
-
-// 2. VIEW SCANS
+// VIEW SCANS
 export const getPatientScans = async (req: Request, res: Response) => {
     const { patientId } = req.params;
     const user = (req as any).user;

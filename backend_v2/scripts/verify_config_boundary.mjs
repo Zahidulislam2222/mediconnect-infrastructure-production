@@ -151,6 +151,15 @@ const backendReferences = collectMatches(maintainedBackendFiles, [
   // configuration names even when the helper call receives a variable.
   /["'](MODEL_[A-Z0-9_]+)["']/g,
 ]);
+// Names chosen between two settings, built from the region, or listed as data and read later (T8-55).
+for (const file of maintainedBackendFiles.filter((name) => name.endsWith(".ts"))) {
+  const content = fs.readFileSync(file, "utf8");
+  for (const [, first, second] of content.matchAll(/(?:setting|requiredResourceName)\([^()\n]*(?:\([^()\n]*\)[^()\n]*)?\?\s*["']([A-Z][A-Z0-9_]*)["']\s*:\s*["']([A-Z][A-Z0-9_]*)["']\)/g)) {
+    backendReferences.add(first).add(second);
+  }
+  for (const [, stem] of content.matchAll(/`([A-Z][A-Z0-9_]*_)\$\{region\}`/g)) backendReferences.add(`${stem}US`).add(`${stem}EU`);
+  for (const [, name] of content.matchAll(/\b(?:setting|envVar):\s*["']([A-Z][A-Z0-9_]*)["']/g)) backendReferences.add(name);
+}
 const settingsSource = fs.readFileSync(path.join(backendRoot, "shared", "settings.ts"), "utf8");
 const sdkInventory = settingsSource.match(/export const SDK_ENVIRONMENT_NAMES\s*=\s*\[([^\]]*)\]\s*as const/);
 if (!sdkInventory) {

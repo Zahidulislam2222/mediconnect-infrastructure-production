@@ -275,6 +275,8 @@ export const defaultProviderDependencies: ProviderDependencies = {
 /** Per-request record of whether any model attempt reserved on a ledger (the chatbot counts such turns; review 3 #2). */
 export interface AiTurnUsage {
     reserved: boolean;
+    /** What the turn cost, in input tokens: output counts at its price, and a call of unknown outcome at its reservation. */
+    tokens?: number;
 }
 
 const turnUsage = new AsyncLocalStorage<AiTurnUsage>();
@@ -285,9 +287,11 @@ export function runAiTurn<T>(usage: AiTurnUsage, work: () => Promise<T>): Promis
 }
 
 /** Marks the current request as having reserved on a ledger (no-op outside runAiTurn). */
-export function markAiReservation(): void {
+export function markAiReservation(tokens = 0): void {
     const usage = turnUsage.getStore();
-    if (usage) usage.reserved = true;
+    if (!usage) return;
+    usage.reserved = true;
+    if (tokens) usage.tokens = (usage.tokens ?? 0) + tokens;
 }
 
 /**
@@ -385,7 +389,7 @@ export class AIProvider {
                 safeLog(`AI ${this.purpose} call or spend cap reached; no model call made`);
                 throw new AIUnavailableError();
             }
-            markAiReservation();
+            markAiReservation(reserveMicroUsd / runtime.inputMicroUsdPerToken);
 
             let message: Anthropic.Message;
             const startedAt = Date.now();
@@ -445,6 +449,8 @@ export class AIProvider {
 
     /** Settles a reservation to the actual cost; waits at most settleTimeoutMs. On failure the reservation stays. */
     private async settle(runtime: ProviderRuntime, reservation: Reservation, inputTokens: number, outputTokens: number, actual: number) {
+        const usage = turnUsage.getStore();
+        if (usage?.tokens) usage.tokens += (actual - reservation.reserveMicroUsd) / runtime.inputMicroUsdPerToken;
         let timer: NodeJS.Timeout | undefined;
         const timeout = new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), runtime.settleTimeoutMs); });
         try {

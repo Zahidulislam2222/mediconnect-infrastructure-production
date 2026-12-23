@@ -56,7 +56,7 @@ function harness({ profile = { email: `phi:kms:${PATIENT_EMAIL}` }, failDecrypt 
   mock.method(audit, 'writeAuditLog', async () => {});
   const revenue = mock.method(billing, 'pushRevenueToBigQuery', async () => {}), refunds = [];
   const { createStripeClient } = provider;
-  mock.method(provider, 'createStripeClient', key => { const client = createStripeClient(key); mock.method(client.refunds, 'create', async (body, options) => { refunds.push([body.payment_intent, options.idempotencyKey]); return refund(); }); return client; });
+  mock.method(provider, 'createStripeClient', key => { const client = createStripeClient(key); mock.method(client.refunds, 'create', async (body, options) => { refunds.push([body.payment_intent, options.idempotencyKey]); return refund(options.idempotencyKey); }); return client; });
   mock.method(billing, 'pushAppointmentToBigQuery', async () => {});
   mock.method(notifications, 'sendNotification', async notice => { notices.push(notice); });
   mock.method(kms, 'decryptPHI', async (fields, keyRegion) => {
@@ -99,8 +99,8 @@ function harness({ profile = { email: `phi:kms:${PATIENT_EMAIL}` }, failDecrypt 
   const { handleStripeWebhook } = require('./dist/booking-service/src/controllers/webhook.controller.js');
   const stripe = new Stripe('sk_test_key');
   let sequence = 0;
-  async function deliver(type, object) {
-    const payload = JSON.stringify({ id: `evt_test_${++sequence}`, object: 'event', api_version: '2023-10-16', type, created: 1772323200, data: { object } });
+  async function deliver(type, object, created) {
+    const payload = JSON.stringify({ id: `evt_test_${++sequence}`, object: 'event', api_version: '2023-10-16', type, created: created ?? 1772323200 + sequence, data: { object } });
     const signature = stripe.webhooks.generateTestHeaderString({ payload, secret: WEBHOOK_SECRET });
     const result = { status: 200 };
     const res = { status(code) { result.status = code; return this; }, json(body) { result.body = body; return this; }, send(body) { result.body = body; return this; } };
@@ -214,6 +214,30 @@ test('a refund the provider refuses or cannot answer: marked for a person, or tr
     mock.restoreAll();
     const down = harness({ bill: processing(11), withoutVisit: true, refund: async () => { throw new Error('test: provider down'); } });
     assert.equal((await down.deliver('payment_intent.succeeded', paid)).status, 503); assert.equal(down.bill().status, 'PROCESSING');
+    assert.equal(down.refunds.length, 1, 'no answer at all: the same key again at the next delivery'); assert.ok(down.errors().some(text => /CRITICAL.*could not be requested/.test(text)));
+  } finally { mock.restoreAll(); }
+});
+test('a server error that the provider repeats for its key does not block the refund: a new key asks again, and the money goes back once', async () => {
+  const first = 'booking-compensation-refund:pi_test', serverError = () => Object.assign(new Error('test'), { type: 'StripeAPIError' });
+  for (const second of [async () => ({ status: 'succeeded' }), async () => { throw Object.assign(new Error('test'), { type: 'StripeInvalidRequestError', code: 'charge_already_refunded' }); }]) {
+    try {
+      const h = harness({ bill: processing(11), withoutVisit: true, refund: async key => { if (key === first) throw serverError(); return second(); } });
+      assert.equal((await h.deliver('payment_intent.succeeded', paid)).status, 200);
+      assert.equal(h.refunds.length, 2); assert.notEqual(h.refunds[1][1], first); assert.ok(h.refunds[1][1].startsWith(`${first}:`));
+      assert.deepEqual([h.bill().status, h.bill().reviewReason], ['PAID', 'BOOKING_NOT_SAVED']);
+    } finally { mock.restoreAll(); }
+  }
+});
+test('a refund without a visit that fails before its own event arrives, or fails twice, never leaves "refunded" behind', async () => {
+  try {
+    const h = harness({ bill: { status: 'PAID', paymentIntentId: 'pi_test', reviewReason: 'BOOKING_NOT_SAVED' }, withoutVisit: true });
+    const failed = (id, created) => ({ id, object: 'refund', amount: 5000, status: 'failed', payment_intent: 'pi_test', metadata: paid.metadata, created });
+    assert.equal((await h.deliver('refund.failed', failed('re_1', 1000), 1300)).status, 200);
+    assert.equal((await h.deliver('charge.refunded', refunded, 1001)).status, 200, 'the older event, delivered later');
+    assert.deepEqual([h.bill().status, h.bill().refundedAmountMinor], ['PAID', undefined]);
+    assert.equal((await h.deliver('charge.refunded', refunded, 2001)).status, 200, 'refunded again by hand'); assert.equal(h.bill().status, 'REFUNDED');
+    assert.equal((await h.deliver('refund.failed', failed('re_2', 2000), 2300)).status, 200, 'that one fails too');
+    assert.deepEqual([h.bill().status, h.bill().refundedAmountMinor, h.revenue().length], ['PAID', undefined, 0]);
   } finally { mock.restoreAll(); }
 });
 test('a hold that ended without taking money closes its row and records no refund', async () => {

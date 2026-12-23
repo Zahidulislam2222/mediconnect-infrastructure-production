@@ -81,6 +81,7 @@ test('the real imaging and prediction handlers answer the patient and the treati
   const prompts = [];
   mock.method(AICircuitBreaker.prototype, 'generateResponse', async prompt => { prompts.push(prompt);
     return { text: '{"riskScore": 40, "riskLevel": "Medium", "clinicalJustification": "test", "recommendedIntervention": "test"}', provider: 'test' }; });
+  mock.method(AICircuitBreaker.prototype, 'generateWithConfig', async () => ({ text: 'OK', provider: 'test' })); // the second reading of a description
   mock.method(AICircuitBreaker.prototype, 'generateVisionResponse', async () => ({ text: 'No anomaly in this test image.', provider: 'test' }));
   try {
     const chains = Object.fromEntries(aiRoutes.stack.filter(layer => layer.route).map(layer => [layer.route.path, layer.route.stack.map(s => s.handle)]));

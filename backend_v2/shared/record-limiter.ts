@@ -18,15 +18,17 @@ const perSignIn = (req: Request): string => {
     return content ? `token:${createHash('sha256').update(content).digest('hex')}` : `ip:${ipKeyGenerator(req.ip ?? '')}`;
 };
 
-export const createRecordLimiter = (name: string, message: string) => rateLimit({
-    windowMs: 60_000,
-    limit: RECORD_REQUESTS_PER_MINUTE,
+export const createSignInLimiter = (name: string, message: string, windowMs: number, limit: number) => rateLimit({
+    windowMs,
+    limit,
     keyGenerator: perSignIn,
     message: { error: message },
     standardHeaders: true,
     legacyHeaders: false,
     store: createRateLimitStore(name),
 });
+
+export const createRecordLimiter = (name: string, message: string) => createSignInLimiter(name, message, 60_000, RECORD_REQUESTS_PER_MINUTE);
 
 /** Face and document checks are paid per call, and few people need more than two tries. */
 export const PAID_CHECKS_PER_HOUR = 10;

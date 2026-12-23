@@ -16,6 +16,7 @@ import { publishMetric } from '../../../shared/metrics';
 import { resolveAuthRegion } from '../../../shared/region-context';
 import { getAssistantSettings, setting } from '../../../shared/settings';
 import { createAssistantStore } from '../services/assistant-store';
+import { planOf } from '../services/daily-allowance';
 import { AssistantDependencies, runAssistantTurn } from '../services/assistant-turn';
 import { assistantCopy } from '../utils/assistant-content';
 import { languageOf, withEmergencyLine } from '../middleware/emergency.middleware';
@@ -106,7 +107,7 @@ export const sendMessage = catchAsync(async (req: Request, res: Response) => {
     const { message, sessionId } = req.body ?? {};
     try {
         const { status, body } = await runAssistantTurn(
-            { patientId, region, message, sessionId: typeof sessionId === 'string' && sessionId ? sessionId : undefined }, dependencies(region));
+            { patientId, region, message, sessionId: typeof sessionId === 'string' && sessionId ? sessionId : undefined, isDoctor: (req as any).user?.isDoctor === true }, dependencies(region));
         return res.status(status).json(body);
     } catch (err: any) {
         safeError(`Assistant turn failed: ${err?.message}`);
@@ -135,7 +136,7 @@ export const getUsage = catchAsync(async (req: Request, res: Response) => {
     if (!patientId) return;
     const settings = getAssistantSettings();
     const store = createAssistantStore(getRegion(req), settings);
-    const tier = await store.plan(patientId);
+    const tier = await planOf(store, settings, { sub: patientId, isDoctor: (req as any).user?.isDoctor === true });
     const limits = settings.limits[tier] ?? settings.limits.public;
     const usage = await store.usage(patientId, new Date().toISOString().split('T')[0]);
     res.json({

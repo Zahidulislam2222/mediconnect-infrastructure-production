@@ -57,7 +57,7 @@ def test_only_an_open_account_stores_images(client, signed_in, row, reason):
     if reason:
         assert (upload.status_code, upload.json()["detail"], stow.status_code) == (403, reason, 403)
     else:
-        assert (upload.status_code, stow.status_code) == (500, 400), "past the account check; the file itself is no image"
+        assert (upload.status_code, stow.status_code) == (400, 400), "past the account check; the file itself is no image"
 
 
 def test_no_account_state_no_storage(client, signed_in):

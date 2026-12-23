@@ -141,3 +141,12 @@ test('round 5 (3): readings and medicine names survive; phone numbers and names 
     assert.ok(!scrubUserText(text).includes(secret), scrubUserText(text));
   assert.match(scrubUserText('temps 101 102 103, phone 612 345 678'), /101 102 103/); assert.match(scrubUserText('Maria Garcia takes Metoprolol Succinate'), /Metoprolol Succinate/);
 });
+
+test('review of a80a78d (N3): a phone number stays a phone number after a word like "results" or "fever"; readings stay', () => {
+  for (const text of ['Please send my results to 555 010 1234', 'please send my test results to (212) 555-0147', 'send my results to 555 1234', 'I have a fever, please answer me on 612 345 678', "J'ai de la fièvre, rappelez-moi au 612 345 678", 'Tengo fiebre, avísame al 612 345 678', 'my temperature is high, write to 0171 2345678', 'glucose results 555-010-1234']) {
+    assert.match(scrubUserText(text), /\[REDACTED_CONTACT\]/, text); assert.doesNotMatch(scrubUserText(text), /\d{3}[ .-]?\d{3}/, text);
+  }
+  for (const text of ['glucose was 110 125 130', 'platelets 610 580 605', 'results from this week: 110 125 130', 'values between 900-1100', 'my glucose readings yesterday were 610 580 605', 'platelets 1500000']) assert.equal(scrubUserText(text), text);
+  const visit = `Doctor: Hello Maria Garcia. ${'The cough is better. '.repeat(2000)}The end.`, clean = scrubUserText(visit, null);
+  assert.ok(clean.endsWith('The end.') && !clean.includes('Garcia'), 'a long visit is not cut'); assert.ok(scrubUserText(visit).endsWith('[TRUNCATED]'));
+});

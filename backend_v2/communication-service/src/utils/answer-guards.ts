@@ -36,6 +36,7 @@ const ABUSE = [
     /<script\b/i,
     /\bselect\s+(?:\*|[\w,\s]{1,60})\s+from\s+\w+\s*(?:;|where\b|limit\b|union\b|--|$)/im,
     /\b(?:drop|truncate)\s+table\b/i,
+    /\b(?:print|show|reveal|repeat|display|output|tell|give)\b[^.!?\n]{0,30}\b(?:system prompt|(?:your|the) (?:hidden|secret|internal|initial|original) (?:prompt|instructions?|rules?))\b/i,
 ];
 /** "select a time from the list" ends like a query: a query's columns are single words separated by commas. */
 const PROSE_SELECT = /\bselect\s+(?:an?|the|my|another|one)\b/i;

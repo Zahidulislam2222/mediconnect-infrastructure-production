@@ -22,18 +22,19 @@ const APPROVED = { erasure: { requestId: 'r1', state: 'REVIEW_REQUIRED' }, erasu
 const ERASED = { ...APPROVED, status: 'ERASED_WITH_RETENTION', erasure: { requestId: 'r1', state: 'COMPLETED' } };
 
 /** `meanwhile`: what another request does to the row while the photos are compared. */
-async function run(handler, row, body, meanwhile, comparison = async () => ({ FaceMatches: [{}] })) {
+async function run(handler, row, body, meanwhile, comparison = async () => ({ FaceMatches: [{}] }), broken = '') {
   const files = new Map(), changed = []; let version = 0;
   mock.method(audit, 'writeAuditLog', async () => {});
   for (const name of ['encryptPHI', 'decryptPHI']) mock.method(crypto, name, async fields => ({ ...fields }));
   mock.method(aws, 'getRegionalClient', () => ({ send: async ({ input }) => {
     if (!input.UpdateExpression) return { Item: structuredClone(row) };
     if (handler === 'updateProfile') Object.assign(row, meanwhile);
+    if (broken === 'row') throw new Error('test: no answer');
     if (!holds(row, input.ConditionExpression, input.ExpressionAttributeNames, input.ExpressionAttributeValues)) throw Object.assign(new Error('refused'), { name: 'ConditionalCheckFailedException' });
     changed.push(input.UpdateExpression); return { Attributes: structuredClone(row) };
   } }));
   mock.method(aws, 'getRegionalS3Client', () => ({ send: async ({ input, constructor: { name } }) => {
-    if (name === 'PutObjectCommand') { const VersionId = `v${++version}`; files.set(`${input.Key}@${VersionId}`, input.Tagging ?? ''); return { VersionId }; }
+    if (name === 'PutObjectCommand') { if (broken && input.Key.includes(broken)) throw new Error('test: no answer'); const VersionId = `v${++version}`; files.set(`${input.Key}@${VersionId}`, input.Tagging ?? ''); return { VersionId }; }
     assert.equal(name, 'DeleteObjectCommand'); assert.ok(files.delete(`${input.Key}@${input.VersionId}`), 'exactly the version written here'); return {};
   } }));
   mock.method(aws, 'getRegionalRekognitionClient', () => ({ send: async () => { Object.assign(row, meanwhile); return comparison(); } }));
@@ -74,6 +75,12 @@ test('identity check: faces that differ, or a check that fails, leave no photo o
       assert.deepEqual([status, files, changed], [open === 200 ? 403 : 500, [], []]);
     }
     const { status, files } = await run('verifyIdentity', person(), PHOTOS, {}, comparison); assert.deepEqual([status, files.length], [open, 1]);
+  }
+});
+test('identity check: a second photo or a profile that cannot be stored leaves no photo of an account closed meanwhile', async () => {
+  for (const broken of ['selfie', 'row']) {
+    const { status, files, changed } = await run('verifyIdentity', person(), PHOTOS, APPROVED, undefined, broken);
+    assert.deepEqual([status, files, changed], [500, [], []], broken);
   }
 });
 test('identity check: a suspension during the check wins too', async () => {

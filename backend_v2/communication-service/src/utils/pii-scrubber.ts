@@ -18,7 +18,16 @@ const UNIT_AFTER = /^\s*(?:(?:mg|mcg|µg|ug|g|kg|ml|cl|l|dl|iu|i\.?u\.?|i\.?e\.?
 const READING_BEFORE = /(?<!\p{L})(?:fevers?|temps?|temperatures?|peak flows?|flows?|oxygen|saturations?|sats|spo2|bpm|measure(?:d|ments?)|scores?|fieber|temperatur(?:en)?|sauerstoff(?:werte?)?|s[aä]ttigung|fi[eè]vre|temp[eé]ratures?|d[eé]bits?|oxyg[eè]ne|fiebre|calentura|temperaturas?|saturaci[oó]n|ox[ií]geno|flujos?|readings?|levels?|values?|counts?|glucose|sugars?|pressure|bp|pulse|heart rate|platelets?|weights?|cholesterol|results?|blutzucker|blutdruck|puls|werte?|gewicht|thrombozyten|glyc[eé]mie|tension|pouls|poids|valeurs?|plaquettes|glucosa|az[uú]car|presi[oó]n|pulso|peso|valores?|plaquetas)(?!\p{L})(?<between>[^.!?\n]{0,60})$/iu;
 /** "I have a fever, call me at 612 345 678": after such a word a number is a phone number again. */
 const CONTACT_WORD = /(?<!\p{L})(?:call|phone|telephone|tel|ring|text|sms|whatsapp|mobile|cell|contact|reach|number|anrufen|ruf\p{L}*|telefon\p{L}*|handy\p{L}*|mobil|erreich\p{L}*|nummer|appele[rz]|appelle|t[eé]l\p{L}*|portable|joindre|num[eé]ro|ll[aá]m\p{L}*|tel[eé]fono|m[oó]vil|celular|n[uú]mero)(?!\p{L})/iu;
-const isReading = (before: string): boolean => { const found = READING_BEFORE.exec(before); return !!found && !CONTACT_WORD.test(found.groups!.between); };
+/** Only such words stand between the two: "glucose was around 110 125 130", "results of today: 610 580 605". */
+const LINKED = /^(?:[\s:=,;(~-]|(?<!\p{L})(?:readings?|levels?|values?|counts?|results?|werte?|valeurs?|valores?|average|was|were|is|are|of|at|about|around|between|from|and|today|yesterday|now|war|waren|ist|sind|lag|lagen|bei|von|zwischen|etwa|heute|gestern|[eé]tait|[eé]taient|est|sont|de|entre|environ|hier|era|eran|es|son|fue|unos|hoy|ayer)(?!\p{L}))*$/iu;
+/** Grouped like a phone number: with an area code in brackets, a group that starts with 0, or 3-3-4. */
+const PHONE_FORM = /\(|(?<!\d)0\d|(?<!\d)\d{3}[ .-]?\d{3}[ .-]?\d{4}(?!\d)/;
+/** Numbers right after a word like "glucose", or further away when all of them could be one ("results this week 110 125 130"). */
+const isReading = (before: string, digits: string): boolean => {
+    const found = READING_BEFORE.exec(before);
+    if (!found || CONTACT_WORD.test(found.groups!.between) || PHONE_FORM.test(digits)) return false;
+    return LINKED.test(found.groups!.between) || (digits.match(/\d+/g) ?? []).every(group => Number(group) <= 500);
+};
 /** A six-digit number is taken for a one-time code only next to one of these words, or when it is the whole text. */
 const CODE_WORD = /\b(?:code|codes|otp|pin|passcode|token|verification|sms|c[oó]digo|kode|best[aä]tigungscode)\b/iu;
 
@@ -142,7 +151,7 @@ export function scrubPII(text: string, maxLength: number | null = MAX_LENGTH): s
         // Without a valid check digit it still counts as a (mistyped) card when written like one.
         .replace(CREDIT_CARD, match => CARD_GROUPS.test(match) ? "[REDACTED_PAYMENT]" : match)
         .replace(PHONE, (match, offset: number, whole: string) => {
-            if (unitFollows(whole, offset + match.length) || isReading(whole.slice(Math.max(0, offset - 80), offset))) return match;
+            if (unitFollows(whole, offset + match.length) || isReading(whole.slice(Math.max(0, offset - 80), offset), match)) return match;
             if (/^\d{6}$/.test(match)) return whole.trim() === match || CODE_WORD.test(whole.slice(Math.max(0, offset - 40), offset + match.length + 40)) ? "[REDACTED_CONTACT]" : match;
             return digitsIn(match) >= 7 ? "[REDACTED_CONTACT]" : match;
         });
@@ -215,11 +224,11 @@ function scrubRun(run: string): string {
  * without an introducing word, a name made of ordinary words ("Will May") or next to a medical word, a German name without a sign,
  * an identity document number without its word, and an address written without a street word.
  */
-export function scrubUserText(text: string): string {
+export function scrubUserText(text: string, maxLength: number | null = MAX_LENGTH): string {
     const unlessKnown = (_match: string, sign: string, name: string) => name.split(' ').filter(word => /^\p{Lu}/u.test(word)).every(known) || isMedical(name) ? `${sign}${name}` : `${sign}[REDACTED_NAME]`;
     const scrubbed = scrubPII(text
         .replace(UUID, "[REDACTED_ID]").replace(DOCUMENT_ID, "$1[REDACTED_ID]").replace(BORN, "$1[REDACTED_DATE]")
-        .replace(SPOKEN_EMAIL, "[REDACTED_EMAIL]").replace(PROFILE_LINK, "[REDACTED_URL]"))
+        .replace(SPOKEN_EMAIL, "[REDACTED_EMAIL]").replace(PROFILE_LINK, "[REDACTED_URL]"), maxLength)
         .replace(RELATIVE_NAMED, (match, sign, name) => known(name) || isMedical(name) ? match : `${sign}[REDACTED_NAME]`)
         .replace(LAST_FIRST, (match, last, first) => known(last) || known(first) || isMedical(match) ? match : "[REDACTED_NAME]")
         .replace(ALL_CAPS_NAME, match => match.split(' ').some(word => ordinary(word) || word.length < 3) || isMedical(match) ? match : "[REDACTED_NAME]")

@@ -49,3 +49,17 @@ def test_config_no_secrets(client, mock_require_admin):
     forbidden_keys = ["password", "secret", "token", "private_key", "api_key"]
     for key in forbidden_keys:
         assert key not in response_str, f"Config response may contain secret: {key}"
+
+
+def test_health_check_is_audited_in_the_administrators_region(client):
+    """The entry used to go to the default region whoever asked (review of 93afd16)."""
+    from unittest.mock import AsyncMock
+    from main import app
+    from middleware.auth import require_admin
+    app.dependency_overrides[require_admin] = lambda: {"id": "eu-admin", "region": "EU"}
+    try:
+        with patch("routers.system.write_audit_log", new_callable=AsyncMock) as audit, patch("httpx.AsyncClient", side_effect=RuntimeError("no network")):
+            assert client.get("/api/v1/admin/system/health-check").status_code == 200
+        assert audit.call_args.args[0] == "eu-admin" and audit.call_args.args[-1] == "EU"
+    finally:
+        app.dependency_overrides.clear()

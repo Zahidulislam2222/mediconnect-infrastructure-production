@@ -92,8 +92,10 @@ test('round 3: every refusal of the two routes carries the line of the region in
 test('round 3: an address that used up its requests still gets the guidance for an emergency, and only for that', async () => {
   const ip = '198.51.100.7', from = (path, body, options) => post(path, body, { ip, ...options });
   database = { isIdentityVerified: false }; let status;
-  for (let i = 0; i < 101; i++) ({ status } = await from('/chatbot/message', { message: 'How do I book?' }));
-  assert.equal(status, 429);
+  // D-46: people behind one address (a clinic) each have their own 200; the address as a whole has 500.
+  const ask = async (user, times) => { for (let i = 0; i < times; i++) ({ status } = await from('/video/session', {}, { user })); return status; };
+  assert.notEqual(await ask('h.first.s', 200), 429); assert.equal(await ask('h.first.s', 1), 429); assert.notEqual(await ask('h.second.s', 1), 429, 'a colleague at the same address');
+  assert.notEqual(await ask('h.second.s', 199), 429); assert.equal(await ask('h.third.s', 100), 429, 'the address is used up');
   audits = [];
   const chat = await from('/chatbot/message', { message: 'my dad has chest pain', sessionId: 's-1' }, { region: 'EU', user: 'patient-over' });
   assert.deepEqual([chat.status, chat.body.intent, chat.body.sessionId], [200, 'emergency', 's-1']); assert.match(chat.body.message, /112/);

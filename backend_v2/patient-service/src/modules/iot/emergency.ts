@@ -49,25 +49,30 @@ export const handleEmergencyDetection = async (patientId: string, heartRate: num
         }));
 
         // 2. Dispatch AWS SNS (SMS/Email)
+        let sent = false;
         if (targetTopic) {
-            const regionalSNS = getRegionalSNSClient(region);
-            await regionalSNS.send(new PublishCommand({
-                TopicArn: targetTopic,
-                Message: message,
-                Subject: `MEDICONNECT EMERGENCY [${region.toUpperCase()}]`
-            }));
+            try {
+                await getRegionalSNSClient(region).send(new PublishCommand({
+                    TopicArn: targetTopic,
+                    Message: message,
+                    Subject: `MEDICONNECT EMERGENCY [${region.toUpperCase()}]`
+                }));
+                sent = true;
+            } catch (error) {
+                safeError(`The alert for region ${region} was refused (${(error as Error)?.name}): the emergency is recorded, but nobody was told`);
+            }
         } else {
             safeError(`No alert channel is configured for region ${region}: the emergency is recorded, but nobody was told`);
         }
-        
+
         // 🟢 HIPAA FIX: Immutable Audit Log for Emergency dispatch
-        await writeAuditLog("SYSTEM_IOT", patientId, targetTopic ? "EMERGENCY_DISPATCH" : "EMERGENCY_NOT_DISPATCHED", message, { region, heartRate });
+        await writeAuditLog("SYSTEM_IOT", patientId, sent ? "EMERGENCY_DISPATCH" : "EMERGENCY_NOT_DISPATCHED", message, { region, heartRate });
 
         // Event bus: vital alert (critical)
         publishEvent(EventType.VITAL_ALERT, { patientId, heartRate, type, appointmentId, severity: "CRITICAL" }, region).catch(() => {});
 
         // Only a sent message counts: the caller tells a person that help was informed.
-        return { success: Boolean(targetTopic), appointmentId };
+        return { success: sent, appointmentId };
     }
     return { success: false, message: "Vitals within normal range." };
 };
@@ -80,7 +85,8 @@ export const triggerEmergency = async (req: Request, res: Response) => {
         const { patientId, heartRate, type } = req.body;
         const user = (req as any).user;
         
-        // One's own alert always goes out. For somebody else it takes the same as reading their record: an approved doctor who
+        // One's own alert always goes out, also from a suspended or closed account: refusing a
+        // real one is worse than the row it leaves, which an erasure that is already finished does not remove. For somebody else it takes the same as reading their record: an approved doctor who
         // treats them. The check here read a `role` the sign-in never sets, so it refused every doctor.
         if (patientId !== user.id && !await requirePatientClinicalAccess(req as any, res, patientId, false)) {
             if (typeof patientId === 'string') await writeAuditLog(user.id, patientId.slice(0, 128), "UNAUTHORIZED_EMERGENCY", "Unauthorized panic button trigger.", { region: user.region, ipAddress: req.ip });

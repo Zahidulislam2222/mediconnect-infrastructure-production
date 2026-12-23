@@ -122,7 +122,7 @@ function database(caller, writes, misfits) {
   };
   return { send: async command => {
     const input = command.input ?? {}, kind = command.constructor.name;
-    for (const one of kind === 'TransactWriteCommand' ? input.TransactItems.flatMap(Object.values) : [input]) { const wrong = misfit(kind, one); if (wrong) misfits.add(wrong); }
+    for (const one of kind === 'TransactWriteCommand' ? input.TransactItems.flatMap(Object.values) : kind === 'BatchWriteCommand' ? Object.entries(input.RequestItems).flatMap(([TableName, list]) => list.map(entry => ({ TableName, ...(entry.PutRequest ?? entry.DeleteRequest) }))) : [input]) { const wrong = misfit(kind, one); if (wrong) misfits.add(wrong); }
     if (kind === 'GetCommand') return { Item: row(input.TableName, input.Key) };
     if (kind === 'BatchGetCommand') return { Responses: Object.fromEntries(Object.entries(input.RequestItems).map(([name, { Keys }]) => [name, Keys.map(key => row(name, key)).filter(Boolean)])) };
     if (kind === 'QueryCommand' || kind === 'ScanCommand') {

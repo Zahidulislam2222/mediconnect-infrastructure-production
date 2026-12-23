@@ -28,7 +28,7 @@ Implemented in `backend_v2/communication-service` and tested locally; [release s
 4. The model may answer only from approved entries with an owner and a review date (`src/content/assistant-knowledge.json`), and names the entries it used. The optional retrieval service stays off until its content has been reviewed.
 5. An answer is withheld when it names no approved source, states a dose that the approved entries do not contain, gives advice about a medicine, names an illness or medicine the approved entries do not (unless it refers the person to a professional), states a diagnosis, claims an action in the account (the assistant has no such tool), or when the second check fails or could not run.
 6. An answer is sent as plain text: HTML tags are removed and links become their text, unless the approved entries contain that address.
-7. Every refusal, failure and withheld answer still says where to turn in an emergency. So does every answer when the question, the answer or the model's own label is about health.
+7. Every refusal, failure and withheld answer still says where to turn in an emergency. So does every other answer of the chat, because neither the word lists nor the model see every danger in a question about the product.
 
 ## Symptom checker: how a result is made
 
@@ -36,7 +36,9 @@ Same steps 1 to 3 and the same daily allowance. The model then only chooses one 
 
 ## Tools for doctors and picture descriptions
 
-`/ai/summarize` (visit note) and `/ai/predict` (risk from measurements) are for approved doctors with a care link. `/ai/imaging` describes a picture for the patient or their doctor. Each has fixed rules and a fixed question in `assistant-copy.json`; what a person sends is passed as data. Each call takes one of the person's daily messages (`ASSISTANT_PLAN_LIMITS`; `clinician` for doctors), so one account cannot use up the calls all share. A picture description that contains a diagnosis, a dose or advice on a medicine is withheld, and every description ends with the note that no doctor has checked it. That filter also misses wording it does not know, so showing descriptions to patients stays an owner decision before use with real patients.
+`/ai/summarize` (visit note) and `/ai/predict` (risk from measurements) are for approved doctors with a care link. `/ai/imaging` describes a picture for the patient or their doctor. Each has fixed rules and a fixed question in `assistant-copy.json`; what a person sends is passed as data. Each call takes one of the person's daily messages (`ASSISTANT_PLAN_LIMITS`; `clinician` for doctors), so one account cannot use up the calls all share. A picture description is read by word patterns and then by a second model call before anybody sees it; it is shown only after a clear "OK". A diagnosis, a judgement, a dose or advice on a medicine withholds it; when the picture may show something urgent, a patient gets the emergency guidance instead. Every description ends with the note that no doctor has checked it and with the emergency number. A second model can be wrong as well, so showing descriptions to patients stays an owner decision before use with real patients.
+
+Names and contact data in a visit transcript are replaced like in the chat before it is sent; the same limits apply, and a single first name stays. What a call really cost, output included, counts against the person's daily allowance. `ASSISTANT_ENABLED=false` stops the chat and all four tools.
 
 Limits of both: word lists miss some wording (on sentences written after the lists, roughly a quarter to a third of the emergencies and more than half of the disguised medical advice), so the model's own emergency signal, the second check and step 7 stand behind them; the emergency texts have no clinician's sign-off yet; use with real patients needs that sign-off and the legal prerequisites below. The assistant is a help tool, not an emergency service.
 

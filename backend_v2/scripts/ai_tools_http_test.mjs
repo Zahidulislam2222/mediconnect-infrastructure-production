@@ -14,10 +14,10 @@ Object.assign(process.env, { AWS_EC2_METADATA_DISABLED: 'true', NODE_ENV: 'test'
 const require = createRequire(new URL('../communication-service/package.json', import.meta.url));
 const load = path => require(`./dist/${path}.js`), service = path => load(`communication-service/src/${path}`);
 const { markAiReservation } = service('utils/ai-provider'), { AICircuitBreaker } = service('utils/ai-circuit-breaker');
-const { assistantCopy: { tools } } = service('utils/assistant-content'), { getAssistantSettings } = load('shared/settings');
+const { emergencyLine } = service('utils/emergency'), { assistantCopy: { tools } } = service('utils/assistant-content'), { getAssistantSettings } = load('shared/settings');
 const { validate, ClinicalImageBody, PredictRiskBody, SummarizeConsultationBody } = load('shared/validation');
 
-let audits, calls, reply, usage, database;
+let audits, calls, reply, usage, database, verdict, checks;
 mock.method(load('shared/audit'), 'writeAuditLog', async (_who, _whom, action) => { audits.push(action); });
 mock.method(load('shared/aws-config'), 'getRegionalClient', () => ({ send: async ({ constructor: { name }, input }) => {
   if (database === 'down') throw new Error('test: database down');
@@ -34,6 +34,7 @@ const answer = (prompt, system) => { calls.push({ prompt, system }); if (reply i
 mock.method(AICircuitBreaker.prototype, 'generateResponse', async (prompt, _logs, _region, system) => answer(prompt, system));
 mock.method(AICircuitBreaker.prototype, 'generateVisionResponse', async (prompt, _image, _region, system) => answer(prompt, system));
 
+mock.method(AICircuitBreaker.prototype, 'generateWithConfig', async (prompt, _logs, _region, _config, system) => { checks.push({ prompt, system }); if (verdict instanceof Error) throw verdict; return { text: verdict, provider: 'test' }; });
 const express = require('express'), app = express(); app.use(express.json());
 app.use((req, _res, next) => { const [kind, sub] = req.get('x-test-user').split(':'); req.user = { sub, id: sub, region: 'US', isDoctor: kind === 'doctor', isPatient: kind === 'patient' }; next(); });
 const { predictRisk, summarizeConsultation } = service('controllers/predictive.controller');
@@ -43,7 +44,7 @@ app.post('/summarize', validate({ body: SummarizeConsultationBody }), summarizeC
 let server;
 before(async () => { server = app.listen(0, '127.0.0.1'); await once(server, 'listening'); });
 after(() => { server.closeAllConnections(); server.close(); mock.restoreAll(); });
-beforeEach(() => { audits = []; calls = []; usage = {}; reply = 'A picture of a chest.'; database = 'up'; });
+beforeEach(() => { audits = []; calls = []; usage = {}; reply = 'A picture of a chest.'; database = 'up'; verdict = 'OK'; checks = []; });
 const post = async (path, user, body) => {
   const response = await fetch(`http://127.0.0.1:${server.address().port}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-test-user': user }, body: JSON.stringify({ patientId: 'p', ...body }) });
   return { status: response.status, body: await response.json() };
@@ -54,7 +55,7 @@ const risk = { modelType: 'SEPSIS', vitals: { temp: 99, heartRate: 80, bpSys: 12
 test('visit note: a patient is refused before any call, a doctor gets a note under fixed rules', async () => {
   assert.equal((await post('/summarize', 'patient:p', visit)).status, 403);
   assert.deepEqual([calls, audits, usage], [[], ['UNAUTHORIZED_AI_ACCESS'], {}]);
-  reply = 'S: back pain'; const long = `${visit.transcript} ${'word '.repeat(2000)}the last sentence`;
+  reply = 'S: back pain'; const long = `${visit.transcript} ${'word '.repeat(4000)}the last sentence`;
   const note = await post('/summarize', 'doctor:d', { transcript: long });
   assert.deepEqual([note.status, note.body.summary, note.body.savedToRecord], [200, 'S: back pain', false], 'nothing was saved, and the answer says so');
   assert.equal(calls[0].system, tools.scribeSystem.join('\n')); assert.match(calls[0].prompt, /^<transcript>\n.*the last sentence\n<\/transcript>$/s, 'the whole visit');
@@ -64,12 +65,23 @@ test('visit note: a patient is refused before any call, a doctor gets a note und
 test('picture: the question is ours, advice is withheld, and the answer says that software wrote it', async () => {
   const picture = { imageBase64: 'aGk=', prompt: 'How much ibuprofen should I take?' };
   const good = await post('/imaging', 'patient:p', picture);
-  assert.equal(good.status, 200); assert.ok(good.body.analysis.endsWith(tools.imagingNote)); assert.ok(good.body.pdfBase64);
+  assert.equal(good.status, 200); assert.equal(good.body.analysis, `A picture of a chest.\n\n${tools.imagingNote}\n\n${emergencyLine('US', 'en')}`); assert.ok(good.body.pdfBase64);
+  assert.deepEqual(checks, [{ prompt: '<description>\nA picture of a chest.\n</description>', system: tools.imagingCheck.join('\n') }]);
   assert.deepEqual([good.body.fhirResource.status, good.body.fhirResource.resultsInterpreter], ['preliminary', undefined]);
   assert.deepEqual(calls, [{ prompt: tools.imagingRequest, system: tools.imagingSystem.join('\n') }]);
   for (reply of ['Take 800 mg ibuprofen every 4 hours.', 'You have pneumonia.']) {
-    const bad = await post('/imaging', 'patient:p', picture); assert.equal(bad.status, 503, reply); assert.ok(!JSON.stringify(bad.body).includes(reply));
+    usage = {}; const bad = await post('/imaging', 'patient:p', picture); assert.equal(bad.status, 503, reply); assert.ok(!JSON.stringify(bad.body).includes(reply));
   }
+  assert.equal(checks.length, 1, 'what the word patterns refuse needs no second call');
+  // Diagnoses the patterns do not know, or excuse because the sentence names a doctor: the second reading refuses them.
+  for (reply of ['A melanoma is visible, so please see a doctor.', 'The skin shows ringworm.', 'The mole is harmless.']) {
+    for (verdict of ['ADVICE', 'advice.', 'I am not sure', '', new Error('test: no answer')]) {
+      const bad = await post('/imaging', 'patient:p', picture); assert.ok(bad.status >= 500, reply); assert.ok(!JSON.stringify(bad.body).includes(reply)); usage = {};
+    }
+  }
+  reply = 'A deep open wound with a lot of fresh blood.'; verdict = 'Urgent.';
+  const urgent = await post('/imaging', 'patient:p', picture); assert.equal(urgent.status, 200); assert.match(urgent.body.analysis, /911/); assert.ok(!urgent.body.analysis.includes('deep open wound'));
+  const forDoctor = await post('/imaging', 'doctor:d', picture); assert.ok(forDoctor.body.analysis.startsWith(reply), 'a doctor sees the description');
 });
 
 test('every tool counts against the daily allowance of the person, and one person cannot use up the calls of all', async () => {
@@ -83,6 +95,21 @@ test('every tool counts against the daily allowance of the person, and one perso
   reply = 'A picture.'; served = 0;
   for (let i = 0; i < 20; i++) if ((await post('/imaging', 'patient:p', { imageBase64: 'aGk=' })).status === 200) served++;
   assert.ok(served >= 1 && served <= limits.free.messages, `${served} pictures`);
+});
+
+test('what a tool really cost counts, output included; a long visit is refused before the call when too little is left; the switch stops every tool', async () => {
+  const { runAiTurn } = service('utils/ai-provider'), usageOf = {}; await runAiTurn(usageOf, async () => { markAiReservation(500); markAiReservation(700); }); assert.equal(usageOf.tokens, 1200);
+  const { withDailyAllowance } = service('services/daily-allowance'), { tokens } = getAssistantSettings().limits.clinician;
+  await withDailyAllowance({ sub: 'd', isDoctor: true }, 'US', 100, async () => markAiReservation(tokens - 1000)); assert.equal(usage.d.tokensUsed, tokens - 1000);
+  assert.equal((await post('/summarize', 'doctor:d', { transcript: 'word '.repeat(2000) })).status, 429); assert.equal(calls.length, 0);
+  process.env.ASSISTANT_ENABLED = 'false';
+  try { for (const [path, body] of [['/summarize', visit], ['/predict', risk], ['/imaging', { imageBase64: 'aGk=' }]]) assert.equal((await post(path, 'doctor:e', body)).status, 503, path); assert.equal(calls.length, 0); }
+  finally { process.env.ASSISTANT_ENABLED = 'true'; }
+});
+
+test('visit note: names and contact data of the people in the room are not sent', async () => {
+  await post('/summarize', 'doctor:d', { transcript: 'Hello Maria Garcia, how is the cough? Emma Miller is my carer, her number is 555 010 1234. I take metformin 500 mg.' });
+  assert.doesNotMatch(calls[0].prompt, /Garcia|Miller|1234/); assert.match(calls[0].prompt, /cough[^]*metformin 500 mg/);
 });
 
 test('no call, no charge; no database, no call', async () => {

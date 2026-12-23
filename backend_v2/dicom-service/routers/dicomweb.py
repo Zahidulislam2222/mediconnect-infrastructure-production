@@ -39,7 +39,7 @@ from services.dicom_store import send_to_pacs
 from services.fhir_mapper import dicom_to_fhir_imaging_study
 from services.pixel_processor import extract_thumbnail
 from services.transfer_syntaxes import get_supported_transfer_syntaxes, get_supported_sop_classes
-from utils.s3_client import get_s3_client, upload_to_s3
+from utils.s3_client import dicom_file, get_s3_client, upload_to_s3
 from utils.audit import write_audit_log
 
 logger = logging.getLogger("dicomweb")
@@ -788,7 +788,7 @@ async def _process_single_instance(
         s3_jpg_key = s3_dcm_key.replace(".dcm", ".jpg")
 
         s3_dcm_url = upload_to_s3(
-            safe_dataset.to_json_dict(), s3_dcm_key, "application/dicom", region
+            dicom_file(safe_dataset), s3_dcm_key, "application/dicom", region
         )
         s3_jpg_url = ""
         if jpeg_bytes:

@@ -65,8 +65,11 @@ async function harness({ user, route, usage }) {
     const row = rows.get(key);
     if (name === 'GetCommand') return { Item: row };
     // A saved turn is one transaction of two conditional puts.
+    const rowOf = ({ Item }) => JSON.stringify({ sessionId: Item.sessionId, messageIndex: Item.messageIndex });
+    if (input.TransactItems?.some(({ Put }) => rows.has(rowOf(Put)))) throw Object.assign(new Error('taken'), { name: 'TransactionCanceledException' });
     for (const { Put } of input.TransactItems ?? []) {
-      assert.ok(Put.ConditionExpression, 'a message never overwrites another'); writes.push({ name, table: Put.TableName, item: Put.Item });
+      assert.equal(Put.ConditionExpression, 'attribute_not_exists(sessionId)', 'a message never overwrites another');
+      rows.set(rowOf(Put), Put.Item); writes.push({ name, table: Put.TableName, item: Put.Item });
     }
     if (input.TransactItems) return {};
     writes.push({ name, table: input.TableName, update: input.UpdateExpression, item: input.Item });
