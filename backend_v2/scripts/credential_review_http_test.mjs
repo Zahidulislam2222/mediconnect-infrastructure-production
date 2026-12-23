@@ -1,5 +1,6 @@
 // A new doctor becomes bookable only through an administrator's credential review (found 2026-12-23: no route could ever
 // approve one). Real HTTP through the doctor-service router; the table evaluates the conditions the code sends.
+import './fixtures/no-cloud.mjs';
 import { test, mock, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

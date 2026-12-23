@@ -1,3 +1,4 @@
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -117,6 +118,62 @@ test('HTTP approved erasure completes every stage before identity removal; repea
     assert.equal(h.cognito.mock.callCount(), 1);
   }, { approved: true, analyticsAvailable: true });
 });
+// Review of 9ec0cf7: scans were stored under patient/<id>/ in the imaging bucket, and erasure looked there for other folders only.
+// The two services are in two languages, so this reads the folders and the setting out of the imaging service's source.
+test('HTTP erasure clears every folder the imaging service writes to, in the bucket it writes to', async t => {
+  withSettings(t, { BUCKET_NAME_DICOM: 'test-scans', BUCKET_NAME: 'test-other' });
+  const read = path => readFile(new URL(`../dicom-service/${path}`, import.meta.url), 'utf8');
+  const sources = (await Promise.all(['routers/imaging.py', 'routers/dicomweb.py', 'utils/s3_client.py'].map(read))).join('\n');
+  const folders = new Set([...sources.matchAll(/f"([\w-]+)\/\{(?:x_)?user_id\}\//g)].map(match => match[1]));
+  assert.ok(folders.has('patient'), [...folders].join()); assert.deepEqual([...sources.matchAll(/["'](BUCKET\w*)["']/g)].map(match => match[1]), ['BUCKET_NAME_DICOM']);
+  await scenario(async h => {
+    assert.equal((await fetch(`${h.base}/me`, { method: 'DELETE' })).status, 200);
+    const cleared = h.s3Commands.filter(({ input }) => input.Bucket === 'test-scans-eu').map(({ input }) => input.Prefix);
+    for (const folder of folders) assert.ok(cleared.includes(`${folder}/test-patient/`), `${folder}: ${cleared}`);
+  }, { approved: true, analyticsAvailable: true });
+});
+
+test('HTTP erasure clears the place where a health document is uploaded, in both regions', async t => {
+  withSettings(t, { EHR_BUCKET_US: 'test-ehr-us', EHR_BUCKET_EU: 'test-ehr-eu' });
+  const from = createRequire(new URL('../doctor-service/package.json', import.meta.url));
+  const { getUploadUrl } = from('./dist/doctor-service/src/modules/clinical/ehr.controller.js');
+  const uploadTo = async region => {
+    mock.method(from('./dist/shared/audit.js'), 'writeAuditLog', async () => {});
+    mock.method(from('./dist/shared/aws-config.js'), 'getRegionalClient', () => ({ send: async () => ({ Item: { patientId: 'test-patient', isIdentityVerified: true, status: 'ACTIVE' } }) }));
+    const body = await new Promise((resolve, reject) => getUploadUrl({ headers: { 'x-user-region': region }, user: { sub: 'test-patient', id: 'test-patient', region }, body: { patientId: 'test-patient', fileName: 'x.pdf', fileType: 'application/pdf', fileSize: 10 } },
+      { set() { return this; }, status() { return this; }, json: resolve }).catch(reject));
+    mock.restoreAll(); assert.ok(body.uploadUrl, JSON.stringify(body)); const url = new URL(body.uploadUrl);
+    return { bucket: url.host.split('.')[0], key: decodeURIComponent(url.pathname).slice(1) };
+  };
+  const eu = await uploadTo('EU'), us = await uploadTo('US'); assert.deepEqual([eu.bucket, us.bucket], ['test-ehr-eu', 'test-ehr-us']);
+  await scenario(async h => {
+    assert.equal((await fetch(`${h.base}/me`, { method: 'DELETE' })).status, 200);
+    const cleared = h.s3Commands.map(({ input }) => [input.Bucket, input.Prefix]);
+    assert.ok(cleared.some(([bucket, prefix]) => bucket === eu.bucket && prefix.endsWith('/') && eu.key.startsWith(prefix)), `${eu.key} in ${eu.bucket}: ${JSON.stringify(cleared)}`);
+  }, { approved: true, analyticsAvailable: true });
+});
+
+// Two kinds of files stayed after an erasure because they were stored where nobody looked. Whoever adds a place that stores
+// files says here how an erasure reaches them.
+test('every place that stores files is known, with the way an erasure reaches it', async () => {
+  const KNOWN = {
+    'booking-service/src/utils/pdf-generator.ts': 'receipts/<bill or payment>.pdf: transactions stage, by bill, visit and payment',
+    'communication-service/src/controllers/video.controller.ts': 'recordings/<visit>/: recordings stage',
+    'dicom-service/utils/s3_client.py': 'patient/<id>/ in the imaging bucket: dicom-images stage (tested above)',
+    'doctor-service/src/controllers/doctor.controller.ts': 'identity photos and diplomas of doctors: not a patient record',
+    'doctor-service/src/modules/clinical/ehr.controller.ts': '<id>/ in the health-records bucket: ehr-objects stage (tested above)',
+    'doctor-service/src/utils/pdf-generator.ts': 'prescriptions/<prescription>.pdf: prescriptions stage, by prescription',
+    'patient-service/src/controllers/patient.controller.ts': 'patient/<id>/ in the identity bucket: biometrics stage',
+  };
+  const { readdirSync, readFileSync } = await import('node:fs'), root = new URL('../', import.meta.url), found = [];
+  const walk = folder => { for (const entry of readdirSync(new URL(folder, root), { withFileTypes: true })) {
+    if (entry.isDirectory()) { if (!/^(node_modules|dist|tests|__tests__|venv|\.venv|__pycache__)$/.test(entry.name)) walk(`${folder}${entry.name}/`); }
+    else if (/\.(ts|py|mjs)$/.test(entry.name) && /new (PutObject|CopyObject|CreateMultipartUpload)Command\(|createPresignedPost\(|new Upload\(|put_object\(|upload_file(obj)?\(|copy_object\(|generate_presigned_post\(|SinkArn:/.test(readFileSync(new URL(folder + entry.name, root), 'utf8'))) found.push(folder + entry.name);
+  } };
+  for (const entry of readdirSync(root, { withFileTypes: true })) if (entry.isDirectory() && (entry.name.endsWith('-service') || entry.name === 'shared')) walk(`${entry.name}/`);
+  assert.deepEqual(found.sort(), Object.keys(KNOWN).sort());
+});
+
 test('HTTP partial failure persists the failed stage and never claims deletion; retry skips successful stage', async () => {
   await scenario(async h => {
     const first = await fetch(`${h.base}/me`, { method: 'DELETE' });

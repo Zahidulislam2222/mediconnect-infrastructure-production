@@ -1,5 +1,6 @@
 // T8-80 (e): the admin payout review names the doctor from the decrypted profile name, never its ciphertext.
 // payout.controller is not mounted yet; this drives its handler directly. DynamoDB and KMS are test doubles.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

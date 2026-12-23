@@ -38,6 +38,30 @@ interface ConsentRecord {
 const extractRegion = (req: Request): string => requestJurisdiction(req);
 
 /**
+ * Every consent record of a person, newest first. The table is sorted by a random consentId, so its own order says nothing
+ * about time: until 2026-12-23 the first row counted as the latest and a withdrawn consent could still count as given.
+ * At the same moment a withdrawal counts as the later one.
+ */
+const consentHistory = async (dynamicDb: ReturnType<typeof getRegionalClient>, patientId: string): Promise<ConsentRecord[]> => {
+    const history: ConsentRecord[] = [];
+    let ExclusiveStartKey: Record<string, unknown> | undefined;
+    do {
+        const page = await dynamicDb.send(new QueryCommand({ TableName: CONSENT_TABLE, KeyConditionExpression: 'patientId = :pid',
+            ExpressionAttributeValues: { ':pid': patientId }, ConsistentRead: true, ExclusiveStartKey }));
+        history.push(...(page.Items ?? []) as ConsentRecord[]);
+        ExclusiveStartKey = page.LastEvaluatedKey;
+    } while (ExclusiveStartKey);
+    return history.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp) || Number(b.status === 'withdrawn') - Number(a.status === 'withdrawn'));
+};
+
+/** The latest record of each type: it alone says whether the consent counts. */
+const latestConsents = (history: ConsentRecord[]): ConsentRecord[] => {
+    const latest = new Map<string, ConsentRecord>();
+    for (const record of history) if (!latest.has(record.consentType)) latest.set(record.consentType, record);
+    return [...latest.values()];
+};
+
+/**
  * GET /me/consent
  * Returns the patient's current active consents and full version history.
  * GDPR Article 7(1): The controller must be able to demonstrate that the
@@ -53,30 +77,14 @@ export const getConsent = async (req: Request, res: Response) => {
             return res.status(401).json({ error: 'Unauthorized' });
         }
 
-        // Query all consent records for this patient (append-only ledger)
-        const result = await dynamicDb.send(new QueryCommand({
-            TableName: CONSENT_TABLE,
-            KeyConditionExpression: 'patientId = :pid',
-            ExpressionAttributeValues: { ':pid': patientId },
-            ScanIndexForward: false // newest first
-        }));
-
-        const history: ConsentRecord[] = (result.Items || []) as ConsentRecord[];
-
-        // Derive current active consents: for each consentType, the latest
-        // record determines whether it is currently granted or withdrawn.
-        const latestByType = new Map<string, ConsentRecord>();
-        for (const record of history) {
-            if (!latestByType.has(record.consentType)) {
-                latestByType.set(record.consentType, record);
-            }
-        }
+        const history = await consentHistory(dynamicDb, patientId);
+        const latest = latestConsents(history);
 
         const now = new Date().toISOString();
-        const activeConsents = Array.from(latestByType.values()).filter(
+        const activeConsents = latest.filter(
             (r) => r.status === 'granted' && (!r.expiresAt || r.expiresAt > now)
         );
-        const expiredConsents = Array.from(latestByType.values()).filter(
+        const expiredConsents = latest.filter(
             (r) => r.status === 'granted' && r.expiresAt && r.expiresAt <= now
         );
 
@@ -239,26 +247,8 @@ export const withdrawConsent = async (req: Request, res: Response) => {
 
         const { consentType } = req.body || {};
 
-        // Fetch current consent records to determine what needs to be withdrawn
-        const result = await dynamicDb.send(new QueryCommand({
-            TableName: CONSENT_TABLE,
-            KeyConditionExpression: 'patientId = :pid',
-            ExpressionAttributeValues: { ':pid': patientId },
-            ScanIndexForward: false
-        }));
-
-        const history: ConsentRecord[] = (result.Items || []) as ConsentRecord[];
-
-        // Identify the latest record per consentType to find active grants
-        const latestByType = new Map<string, ConsentRecord>();
-        for (const record of history) {
-            if (!latestByType.has(record.consentType)) {
-                latestByType.set(record.consentType, record);
-            }
-        }
-
         // Filter to only currently-granted consents that match the requested type
-        const toWithdraw = Array.from(latestByType.values()).filter((r) => {
+        const toWithdraw = latestConsents(await consentHistory(dynamicDb, patientId)).filter((r) => {
             if (r.status !== 'granted') return false;
             if (consentType) return r.consentType === consentType;
             return true; // withdraw all if no specific type given

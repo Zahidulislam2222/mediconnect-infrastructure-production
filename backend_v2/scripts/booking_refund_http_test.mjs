@@ -1,3 +1,4 @@
+import './fixtures/no-cloud.mjs';
 import { controllerHttpHarness } from './helpers/controller-http.mjs';
 // Drives the real booking controllers (patient cancel, doctor cancel, no-show cleanup, booking compensation) with an
 // in-memory DynamoDB that evaluates conditions and a Stripe double that models idempotency keys. No provider requests.

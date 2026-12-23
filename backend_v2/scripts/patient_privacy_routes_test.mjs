@@ -1,5 +1,6 @@
 // T8-28 / T8-29: the actual patient router lets an authenticated, not yet photo-ID-verified patient export and erase
 // their own data, keeps the ID gate on clinical routes, and no longer registers the unreachable directory search.
+import './fixtures/no-cloud.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

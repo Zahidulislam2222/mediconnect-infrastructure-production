@@ -19,14 +19,14 @@ const READING_BEFORE = /(?<!\p{L})(?:fevers?|temps?|temperatures?|peak flows?|fl
 /** "I have a fever, call me at 612 345 678": after such a word a number is a phone number again. */
 const CONTACT_WORD = /(?<!\p{L})(?:call|phone|telephone|tel|ring|text|sms|whatsapp|mobile|cell|contact|reach|number|anrufen|ruf\p{L}*|telefon\p{L}*|handy\p{L}*|mobil|erreich\p{L}*|nummer|appele[rz]|appelle|t[eé]l\p{L}*|portable|joindre|num[eé]ro|ll[aá]m\p{L}*|tel[eé]fono|m[oó]vil|celular|n[uú]mero)(?!\p{L})/iu;
 /** Only such words stand between the two: "glucose was around 110 125 130", "results of today: 610 580 605". */
-const LINKED = /^(?:[\s:=,;(~-]|(?<!\p{L})(?:readings?|levels?|values?|counts?|results?|werte?|valeurs?|valores?|average|was|were|is|are|of|at|about|around|between|from|and|today|yesterday|now|war|waren|ist|sind|lag|lagen|bei|von|zwischen|etwa|heute|gestern|[eé]tait|[eé]taient|est|sont|de|entre|environ|hier|era|eran|es|son|fue|unos|hoy|ayer)(?!\p{L}))*$/iu;
+const LINKED = /^(?:[\s:=,;(~-]|(?<!\p{L})(?:readings?|levels?|values?|counts?|results?|werte?|valeurs?|valores?|average|was|were|is|are|of|at|about|around|between|from|and|today|yesterday|now|war|waren|ist|sind|lag|lagen|bei|von|zwischen|etwa|heute|gestern|[eé]tait|[eé]taient|est|sont|de|entre|environ|hier|era|eran|es|son|fue|unos|hoy|ayer|on|this|last|past|week|month|morning|evening|night|diese|dieser|letzte|woche|monat|morgen|abend|am|ce|cette|semaine|mois|matin|soir|cet|le|esta|semana|mes|ma[nñ]ana|noche|el|monday|tuesday|wednesday|thursday|friday|saturday|sunday|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo)(?!\p{L}))*$/iu;
 /** Grouped like a phone number: with an area code in brackets, a group that starts with 0, or 3-3-4. */
 const PHONE_FORM = /\(|(?<!\d)0\d|(?<!\d)\d{3}[ .-]?\d{3}[ .-]?\d{4}(?!\d)/;
-/** Numbers right after a word like "glucose", or further away when all of them could be one ("results this week 110 125 130"). */
+/** Numbers right after a word like "glucose", or further away in the same part of the sentence when all of them could be one. */
 const isReading = (before: string, digits: string): boolean => {
     const found = READING_BEFORE.exec(before);
     if (!found || CONTACT_WORD.test(found.groups!.between) || PHONE_FORM.test(digits)) return false;
-    return LINKED.test(found.groups!.between) || (digits.match(/\d+/g) ?? []).every(group => Number(group) <= 500);
+    return LINKED.test(found.groups!.between) || !/[,;]/.test(found.groups!.between) && (digits.match(/\d+/g) ?? []).every(group => Number(group) <= 500);
 };
 /** A six-digit number is taken for a one-time code only next to one of these words, or when it is the whole text. */
 const CODE_WORD = /\b(?:code|codes|otp|pin|passcode|token|verification|sms|c[oó]digo|kode|best[aä]tigungscode)\b/iu;

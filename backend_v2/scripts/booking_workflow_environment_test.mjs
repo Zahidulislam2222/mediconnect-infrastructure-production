@@ -1,4 +1,5 @@
 // Both regions must supply the actual typed startup contract before any deployment.
+import './fixtures/no-cloud.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

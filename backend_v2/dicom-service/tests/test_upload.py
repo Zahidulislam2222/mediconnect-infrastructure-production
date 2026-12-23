@@ -123,6 +123,64 @@ class Table:
         return {"Items": [TypeDeserializer().deserialize(row) for row in self.rows.values()]}
 
 
+def tagged(name):
+    """Every kind of place in a scan that can hold a name."""
+    from pydicom.dataset import Dataset
+    from pydicom.sequence import Sequence
+    inner = Dataset(); inner.PatientName = name; inner.CodeMeaning = name; inner.DerivationDescription = name
+    return {"OtherPatientNames": name, "OtherPatientIDs": name, "PatientComments": name, "AdditionalPatientHistory": name, "PhysiciansOfRecord": name,
+            "NameOfPhysiciansReadingStudy": name, "StudyDescription": name, "SeriesDescription": name, "ProtocolName": name, "ImageComments": name,
+            "InstitutionalDepartmentName": name, "DeviceSerialNumber": name, "ReferencedImageSequence": Sequence([inner]), "SharedFunctionalGroupsSequence": Sequence([inner])}
+
+
+def test_nothing_of_the_person_is_stored(client, mock_require_auth, stored, sample_dicom_dataset_with_pixels):
+    ds = sample_dicom_dataset_with_pixels
+    for keyword, value in tagged("MUSTERMANN").items():
+        setattr(ds, keyword, value)
+    ds.private_block(0x0009, "MUSTERMANN", create=True).add_new(1, "LO", "MUSTERMANN")
+    ds.SliceThickness, ds.PixelSpacing, ds.WindowCenter = "2.5", ["0.5", "0.5"], "40"
+    ds.preamble = b"MUSTERMANN".ljust(128, b" ")
+    ds.file_meta = FileMetaDataset()
+    ds.file_meta.TransferSyntaxUID, ds.file_meta.MediaStorageSOPClassUID, ds.file_meta.MediaStorageSOPInstanceUID = ExplicitVRLittleEndian, ds.SOPClassUID, ds.SOPInstanceUID
+    ds.file_meta.SourceApplicationEntityTitle = "MUSTERMANN"
+    buffer = io.BytesIO(); ds.save_as(buffer, write_like_original=False)
+    original = [str(ds.StudyInstanceUID), str(ds.SeriesInstanceUID), str(ds.SOPInstanceUID)]
+    for sent in (dict(url="/api/v1/upload", files={"file": ("MUSTERMANN.dcm", buffer.getvalue(), "application/dicom")}),
+                 dict(url="/dicomweb/stow-rs/studies", content=buffer.getvalue(), headers={"content-type": "application/dicom"})):
+        answer = client.post(**sent)
+        assert answer.status_code == 200 and "MUSTERMANN" not in answer.text, answer.text
+        file = stored()["dcm"]
+        assert file["Bucket"] == "test-scans"
+        assert not [text for text in ["MUSTERMANN", *original] if text.encode() in file["Body"]]
+        scan = dcmread(io.BytesIO(file["Body"]))
+        assert (scan.SliceThickness, scan.WindowCenter, list(scan.PixelSpacing), scan.pixel_array.shape) == (2.5, 40, [0.5, 0.5], (8, 8)), "the picture can still be shown"
+
+
+def test_a_report_keeps_its_findings_but_not_the_people_and_dates(sample_dicom_dataset):
+    from pydicom.dataset import Dataset
+    from services.deidentify import apply_hipaa_safe_harbor
+    from services.structured_report import extract_sr_content
+    def entry(kind, **fields):
+        item = Dataset(); item.ValueType = kind; concept = Dataset(); concept.CodeMeaning = "Finding"; item.ConceptNameCodeSequence = [concept]
+        for keyword, value in fields.items():
+            setattr(item, keyword, value)
+        return item
+    ds = sample_dicom_dataset; ds.SOPClassUID = "1.2.840.10008.5.1.4.1.1.88.11"; ds.OtherPatientNames = "MUSTERMANN"; ds.VerifyingObserverName = "MUSTERMANN"
+    ds.ContentSequence = [entry("CONTAINER", ContentSequence=[entry("TEXT", TextValue="No fracture"), entry("PNAME", PersonName="MUSTERMANN"), entry("DATE", Date="20261223")])]
+    safe = apply_hipaa_safe_harbor(ds, "secure-user-id")
+    assert [one["value"] for one in extract_sr_content(safe)["findings"]] == ["No fracture"]
+    assert "MUSTERMANN" not in str(safe) and "20261223" not in str(safe)
+
+
+def test_a_file_without_a_picture_is_refused(client, mock_require_auth, stored, sample_dicom_dataset):
+    ds = sample_dicom_dataset; ds.file_meta = FileMetaDataset()
+    ds.file_meta.TransferSyntaxUID, ds.file_meta.MediaStorageSOPClassUID, ds.file_meta.MediaStorageSOPInstanceUID = ExplicitVRLittleEndian, ds.SOPClassUID, ds.SOPInstanceUID
+    buffer = io.BytesIO(); ds.save_as(buffer, write_like_original=False)
+    assert client.post("/api/v1/upload", files={"file": ("x.dcm", buffer.getvalue(), "application/dicom")}).status_code == 400
+    assert client.post("/dicomweb/stow-rs/studies", content=buffer.getvalue(), headers={"content-type": "application/dicom"}).status_code != 200
+    assert stored() == {}
+
+
 # D-49, 2026-12-23: the search answered 500 for everybody who had a study. It stayed hidden because no upload ever worked.
 def test_an_uploaded_scan_is_found_and_opened_again(client, mock_require_auth, dicom_file):
     s3, files, table = MagicMock(), {}, Table()

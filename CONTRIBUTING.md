@@ -23,9 +23,9 @@ before speed.
 ## Checks to run before opening a pull request
 
 ```bash
-cd backend_v2 && npm install && npm test --workspaces --if-present
+(cd backend_v2 && npm ci && npm test)
 bash verify_app_vs_iac.sh
-terraform validate   # plan only; never apply without owner review
+(cd environments/prod && terraform init -backend=false && terraform validate)   # never apply without owner review
 ```
 
 The security workflow (Gitleaks, Semgrep, Bandit) runs on every pull request. New findings in your change must be fixed, never suppressed. Third-party libraries vendored into retired bundles under `legacy_lambdas/` are excluded from scanning (see `.semgrepignore`); all other code is scanned and findings block the change.

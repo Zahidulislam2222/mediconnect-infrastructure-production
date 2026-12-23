@@ -2,6 +2,7 @@
 // root). Local tests run against the full dev install, so an undeclared import that only resolved through another
 // package's hoisted copy passes every test and then crashes the production container (2026-12-05: removing
 // firebase-admin took the hoisted form-data with it and patient-service failed to start).
+import './fixtures/no-cloud.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs';

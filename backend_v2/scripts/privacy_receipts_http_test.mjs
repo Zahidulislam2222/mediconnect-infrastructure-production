@@ -1,5 +1,6 @@
 // E1-E3 (memory/erasure-receipts-acceptance-20260925.md): approved erasure must remove every receipt PDF that
 // booking-service writes for the subject, including cancellation/on-demand receipts keyed by paymentId or appointmentId.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

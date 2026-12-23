@@ -1,6 +1,7 @@
 // T3-2 (memory/phase0-20261204), updated for M4 (memory/bigquery-load-20261204): every revenue analytics event is one
 // BigQuery load job whose job id is derived from the ledger event, so a repeated event is refused by BigQuery as an
 // existing job instead of inflating revenue. Local doubles only; no Google or BigQuery requests.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

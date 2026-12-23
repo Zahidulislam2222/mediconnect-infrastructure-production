@@ -19,3 +19,12 @@ def test_one_ipv6_block_is_one_caller(client, monkeypatch):
     answers = [client.get(PATH, headers={"x-forwarded-for": f"2001:db8:0:1::{n}"}).status_code for n in range(1, 5)]
     assert answers == [401, 401, 401, 429]
     assert client.get(PATH, headers={"x-forwarded-for": "2001:db8:1::1"}).status_code == 401, "another block"
+
+
+def test_people_behind_the_patient_service_do_not_share_one_allowance(client, monkeypatch):
+    monkeypatch.setattr(RateLimitMiddleware, "MAX_REQUESTS", 3)
+    monkeypatch.setattr(RateLimitMiddleware, "ADDRESS_FACTOR", 2)
+    ask = lambda token: client.get(PATH, headers={"x-forwarded-for": "198.51.100.40", "authorization": f"Bearer {token}"}).status_code
+    assert [ask("one") for _ in range(4)][-1] == 429
+    assert ask("two") != 429
+    assert [ask(f"new-{n}") for n in range(3)][-1] == 429, "new sign-ins without end from one address"

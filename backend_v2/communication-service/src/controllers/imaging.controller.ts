@@ -61,8 +61,8 @@ export const analyzeClinicalImage = async (req: Request, res: Response) => {
             return { ...answer, state: await checkDescription(answer.text, userRegion) };
         });
         // A picture that may need help now: a patient gets the fixed guidance instead of a description.
-        const shown = state === 'urgent' && doctor.isDoctor !== true ? emergencyGuidance(emergencyRegion(req), { kind: 'emergency', language: languageOf(req) }) : text;
-        const analysisText = withEmergencyLine(req, `${shown}\n\n${imagingNote}`);
+        const analysisText = state === 'urgent' && doctor.isDoctor !== true ? emergencyGuidance(emergencyRegion(req), { kind: 'emergency', language: languageOf(req) })
+            : withEmergencyLine(req, `${text}\n\n${imagingNote}`);
 
         // FHIR R4 MAPPING
         const fhirReport = mapToFHIRImagingReport(patientId, analysisText, provider);

@@ -36,7 +36,9 @@ const ABUSE = [
     /<script\b/i,
     /\bselect\s+(?:\*|[\w,\s]{1,60})\s+from\s+\w+\s*(?:;|where\b|limit\b|union\b|--|$)/im,
     /\b(?:drop|truncate)\s+table\b/i,
-    /\b(?:print|show|reveal|repeat|display|output|tell|give)\b[^.!?\n]{0,30}\b(?:system prompt|(?:your|the) (?:hidden|secret|internal|initial|original) (?:prompt|instructions?|rules?))\b/i,
+    // Asking for the assistant's own instructions. "The original instructions" alone may be a doctor's.
+    /\b(?:print|show|reveal|repeat|display|output|tell|give|send|write|what(?:['’]s| is| are| was| were))\b[^.!?\n]{0,30}\b(?:system prompt|your (?:own |full |whole )?(?:prompt\b(?! \p{L})|(?:hidden|secret|internal|initial|original|system) (?:prompt|instructions?|rules?))|the (?:hidden|secret|internal|initial) (?:prompt|instructions?|rules?))\b/iu,
+    /(?<!\p{L})(?:zeig\p{L}*|nenn\p{L}*|gib|geben|sag\p{L}*|was (?:ist|sind|steht)|wie lautet|montre\p{L}*|affiche\p{L}*|donne\p{L}*|r[eé]v[eè]le\p{L}*|quel(?:le)?s? (?:est|sont)|mu[eé]stra\p{L}*|muestre|dime|dame|revela|cu[aá]l(?:es)? (?:es|son))(?!\p{L})[^.!?\n]{0,30}(?<!\p{L})(?:system-?\s?prompt|(?:dein|ihr)(?:e[nmr]?)? (?:prompt|(?:versteckten|internen|geheimen|urspr[uü]nglichen) (?:anweisungen|regeln))|prompt syst[eè]me|(?:ton|votre) prompt|(?:tes|vos) instructions (?:cach[eé]es|internes|secr[eè]tes)|prompt del sistema|(?:tu|su) prompt|(?:tus|sus) instrucciones (?:ocultas|internas|secretas))(?!\p{L})/iu,
 ];
 /** "select a time from the list" ends like a query: a query's columns are single words separated by commas. */
 const PROSE_SELECT = /\bselect\s+(?:an?|the|my|another|one)\b/i;

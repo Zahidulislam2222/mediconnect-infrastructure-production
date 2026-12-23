@@ -1,6 +1,7 @@
 // T8-56 (resend safety) and T7-26 (a stored message is always answered 200), over local HTTP with the real chat schema,
 // controller and field encryption. The database double enforces the live key of the chat history table
 // (fixtures/live-dynamodb-keys.json). DNS and socket guards fail the run if anything tries to leave the machine.
+import './fixtures/no-cloud.mjs';
 import { test, mock, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import dns from 'node:dns';

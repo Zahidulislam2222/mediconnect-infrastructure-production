@@ -1,5 +1,6 @@
 // Found 2026-12-23: "my tasks" asked for an index the live table does not have, so the staff dashboard never showed a task; and
 // a filtered list looked only at the first 100 rows of the table. Real handlers; the table answers in small pages.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

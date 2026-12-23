@@ -125,7 +125,7 @@ describe('Consent — Type and status model', () => {
     );
 
     assert(
-        consentController.includes('latestByType'),
+        consentController.includes('latestConsents('),
         'Derives current status from latest record per consent type'
     );
 });

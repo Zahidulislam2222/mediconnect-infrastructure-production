@@ -1,6 +1,7 @@
 // Chatbot turns without a trusted model answer (assistant review 2 #7): a fallback text is never cached, never saved to
 // the session history and a turn with no model answer does not use up a daily message. Local HTTP with every store,
 // model and event boundary faked; DNS and outbound fetch guards fail the run if anything tries to leave the machine.
+import './fixtures/no-cloud.mjs';
 import { test, mock, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import dns from 'node:dns';
@@ -28,7 +29,7 @@ const metrics = require('./dist/shared/metrics.js');
 const { modelRouter } = require('./dist/communication-service/src/utils/model-router.js');
 const { AIUnavailableError } = require('./dist/communication-service/src/utils/clinical-assessment.js');
 const { answerCacheKey } = require('./dist/communication-service/src/services/assistant-turn.js');
-const { markAiReservation } = require('./dist/communication-service/src/utils/ai-provider.js');
+const { addAiCost, markAiReservation } = require('./dist/communication-service/src/utils/ai-provider.js');
 const redis = require('./dist/shared/redis.js');
 const answerCache = new Map();
 const chatbot = require('./dist/communication-service/src/controllers/chatbot.controller.js');
@@ -184,18 +185,18 @@ test('round 5 (8): a cached answer costs no daily message, because no model was 
 });
 
 test('T8-58: the token budget is claimed before the model call, so parallel turns cannot all pass the same reading', async () => {
-  const world = await harness({ user: PATIENT, usage: { messagesUsed: 2, tokensUsed: 11000 }, route: async () => {
-    markAiReservation();
+  const world = await harness({ user: PATIENT, usage: { messagesUsed: 2, tokensUsed: 75000 }, route: async () => {
+    markAiReservation(); addAiCost(4000);
     await new Promise(resolve => setTimeout(resolve, 50));
     throw new AIUnavailableError();
   } });
   try {
-    // Free tier: 15000 tokens, 1500 set aside per turn: 11000 -> 12500 -> 14000, and no room for a third.
+    // Free tier: 100000 tokens, 10000 set aside per turn: 75000 -> 85000 -> 95000, and no room for a third.
     const results = await Promise.all(Array.from({ length: 6 }, (_, index) => world.send(`How do I book appointment number ${index}?`)));
     assert.deepEqual(tally(results), { 200: 2, TOKEN_LIMIT_EXCEEDED: 4 });
     const row = world.usageRow('test-patient');
     assert.equal(row.messagesUsed, 4, 'a refused turn uses no message');
-    assert.ok(row.tokensUsed > 11000 && row.tokensUsed < 14000, `settled to what was used: ${row.tokensUsed}`);
+    assert.equal(row.tokensUsed, 83000, 'settled to what the calls cost');
   } finally { await world.close(); }
 });
 

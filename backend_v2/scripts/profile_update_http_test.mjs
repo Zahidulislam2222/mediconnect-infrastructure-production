@@ -1,6 +1,7 @@
 // Found by the local journeys of 2026-12-23: a patient who signed up without a phone could never save the profile page
 // (D-24, DynamoDB refused the path), and the postal address was stored readable (D-25). Also D-28: the breach alert was
 // sent to the host sns.us.amazonaws.com, which does not exist. No AWS call is made.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';

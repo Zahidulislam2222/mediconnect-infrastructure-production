@@ -2,6 +2,7 @@
 // doctor-service router (auth, doctor role, credential verification, body validation) against an in-memory DynamoDB
 // double. No provider requests: Cognito verification, audit and events are test doubles; fetch is limited to loopback.
 // The subscription table settings are removed before the router loads: the doctor service must not need them.
+import './fixtures/no-cloud.mjs';
 import { test, mock, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -253,6 +254,14 @@ test('PUT /doctors/me/rate: a doctor without a fee sets the first one; a started
   assert.equal((await call('doc-1', 'PUT', '/doctors/me/rate', { newRate: 52 })).status, 409, 'an erasure that starts meanwhile wins');
   for (const [method, path, body] of ROUTES) assert.ok([403, 404].includes((await call('doc-1', method, path, body)).status), `${method} ${path} after erasure started`);
   assert.equal(doctors.get('doc-1').consultationFee, 50);
+});
+
+test('a failed refund that nobody made again is held back, once, also when the cancellation says the same', () => {
+  const fee = { type: 'BOOKING_FEE', referenceId: 'a', amount: 50, status: 'PAID', refundOwedMinor: 5000 };
+  for (const rows of [[fee], [fee, { type: 'REFUND', referenceId: 'a', amount: -50, status: 'FAILED_REQUIRES_MANUAL_REFUND' }]]) {
+    const { onHold, netCollected, totalEarnings } = tier.summarizeDoctorLedger(rows, 80); assert.deepEqual([onHold, netCollected, totalEarnings], [50, 0, 0]);
+  }
+  assert.equal(tier.summarizeDoctorLedger([{ ...fee, status: 'PARTIALLY_REFUNDED', refundedAmountMinor: 1000, refundOwedMinor: 2000 }], 80).netCollected, 20);
 });
 
 test('summarizeDoctorLedger never counts a refund twice and never earns more than was collected', () => {

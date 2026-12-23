@@ -1,6 +1,7 @@
 // T8-31: the doctor registration schema must accept exactly what the hub sends on a doctor's first sign-in
 // (mediconnect-hub src/pages/Auth.tsx strictVerifyAndRedirect -> POST /register-doctor). createDoctor defaults a
 // missing specialization, so requiring it rejected every new doctor with 400 "Validation Failed".
+import './fixtures/no-cloud.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

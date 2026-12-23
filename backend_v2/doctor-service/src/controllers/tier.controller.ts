@@ -192,8 +192,8 @@ const money = (value: unknown): number => {
 /**
  * Summarises a doctor's booking ledger. Each consultation fee is matched with the refund rows for the same appointment;
  * the larger of the Stripe-confirmed refund (refundedAmountMinor on the fee) and the recorded refunds counts, so a
- * refund is never subtracted twice, and a refund still awaiting Stripe's confirmation already counts. Disputed fees and
- * refunds that need manual review are held back, not earned.
+ * refund is never subtracted twice, and a refund still awaiting Stripe's confirmation already counts. Disputed fees, refunds
+ * that need manual review and failed refunds that were not made again (refundOwedMinor) are held back, not earned.
  */
 export function summarizeDoctorLedger(rows: LedgerRow[], doctorPercentage: number): EarningsSummary {
     const refundsByAppointment = new Map<string, { processed: number; review: number }>();
@@ -219,7 +219,7 @@ export function summarizeDoctorLedger(rows: LedgerRow[], doctorPercentage: numbe
         const confirmed = !disputeLost && typeof row.refundedAmountMinor === 'number' ? row.refundedAmountMinor / 100
             : row.status === LEDGER.refunded ? gross : 0;
         const returned = Math.min(gross, Math.max(confirmed, recorded?.processed ?? 0));
-        const held = row.status === LEDGER.disputed ? gross - returned : Math.min(gross - returned, recorded?.review ?? 0);
+        const held = row.status === LEDGER.disputed ? gross - returned : Math.min(gross - returned, Math.max(recorded?.review ?? 0, (row.refundOwedMinor ?? 0) / 100));
         const kept = gross - returned - held;
         grossCollected += gross; refunded += returned; onHold += held; netCollected += kept;
         if (kept > 0) totalVisits++;
@@ -253,7 +253,7 @@ export const getDoctorEarnings = async (req: Request, res: Response) => {
                 TableName: transactionsTable(),
                 IndexName: 'DoctorIndex',
                 KeyConditionExpression: 'doctorId = :did',
-                ProjectionExpression: 'billId, referenceId, #t, amount, #s, refundedAmountMinor, disputeOutcome',
+                ProjectionExpression: 'billId, referenceId, #t, amount, #s, refundedAmountMinor, refundOwedMinor, disputeOutcome',
                 ExpressionAttributeNames: { '#t': 'type', '#s': 'status' },
                 ExpressionAttributeValues: { ':did': doctorId },
                 ExclusiveStartKey: page,

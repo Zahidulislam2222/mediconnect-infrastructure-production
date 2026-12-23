@@ -46,6 +46,8 @@ async def process_dicom(
             dataset = dcmread(io.BytesIO(file_bytes))
         except InvalidDicomError:
             raise HTTPException(status_code=400, detail="This is not a DICOM file.")
+        if not is_structured_report(dataset) and "PixelData" not in dataset:
+            raise HTTPException(status_code=400, detail="This DICOM file holds no picture and no report.")
         scan_id = str(uuid.uuid4())
 
         # 2. HIPAA De-identification (applies to both images and SRs)

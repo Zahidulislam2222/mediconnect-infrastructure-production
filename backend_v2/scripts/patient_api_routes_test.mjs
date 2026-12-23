@@ -2,6 +2,7 @@
 // POST /emergency reach their own handlers (the patient router's GET /:id alias used to answer GET /vitals with 403),
 // profile reads still reach getPatientById, and the public SMART routes pass no authentication layer.
 // Dispatch is simulated over Express 4's layer stack, which is how Express itself picks the handler.
+import './fixtures/no-cloud.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

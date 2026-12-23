@@ -1,4 +1,5 @@
 #!/bin/bash
+echo "Retired: this script releases to targets that are no longer used. See docs/OPERATIONS.md."; exit 1
 # MediConnect Enterprise Azure Deploy
 # Optimization: Pre-builds TypeScript on Host to save Docker RAM
 set -e

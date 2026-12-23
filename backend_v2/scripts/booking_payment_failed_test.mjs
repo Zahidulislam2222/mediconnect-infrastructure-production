@@ -1,5 +1,6 @@
 // S6 (memory/safe-followups-acceptance-20260925.md): payment_intent.payment_failed changes only a bill that is still
 // payable. Genuinely signed local test events and an in-memory DynamoDB double; no provider requests.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

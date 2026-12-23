@@ -1,6 +1,7 @@
 // Review of 544fe28, 2026-12-23: a sign-in from before an erasure stays valid until it expires. With it, the identity check
 // put a face photo and a verified identity back on the erased row, and nothing would ever have removed them. Real handlers,
 // one stored row, conditions evaluated the way DynamoDB does. No AWS call is made.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

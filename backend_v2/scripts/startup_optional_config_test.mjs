@@ -1,5 +1,6 @@
 // Optional settings (release 20261204-free-01 pre-deploy finding): the MPI soundex index is optional by design (no
 // index = full-scan matching), but a required read made the patient service fail at module load when it was unset.
+import './fixtures/no-cloud.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

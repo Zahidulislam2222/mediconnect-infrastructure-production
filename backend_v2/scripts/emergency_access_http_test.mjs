@@ -1,5 +1,6 @@
 // T8-48: break-glass overrides live in the table, so they survive a restart, hold on every instance and end everywhere
 // when revoked. Two copies of the module stand for two instances; the table evaluates the conditions the code sends.
+import './fixtures/no-cloud.mjs';
 import { test, mock, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

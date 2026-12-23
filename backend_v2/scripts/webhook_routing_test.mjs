@@ -1,5 +1,6 @@
 // T8-35: which regional booking service owns a verified Stripe event. One endpoint per region receives every event of
 // a Stripe account that other applications share, so ownership must come from MediConnect's own metadata.
+import './fixtures/no-cloud.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

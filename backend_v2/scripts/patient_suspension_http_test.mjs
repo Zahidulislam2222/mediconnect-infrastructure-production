@@ -1,5 +1,6 @@
 // Found 2026-12-23: an administrator could suspend a patient and nothing changed for them. Real routers of four services; the
 // patients table answers with a suspended, verified patient.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

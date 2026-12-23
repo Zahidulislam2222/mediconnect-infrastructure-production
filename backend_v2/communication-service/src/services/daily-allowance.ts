@@ -17,7 +17,7 @@ export const planOf = async (store: Pick<AssistantStore, 'plan'>, settings: Assi
  * Every AI tool outside the chat takes one of the person's daily assistant messages before its model call, so nobody can
  * use up the calls the whole service shares (AI_DAILY_CALL_CAP). The message comes back when no call was made. Throws
  * DailyAllowanceUsed, or AIUnavailableError when the store fails or the assistant is switched off: without a claim there is
- * no paid call. `inputTokens` is what the call will at least use; what it really cost is counted at the end.
+ * no paid call. `inputTokens` is what the call will at least use; what it really cost is counted at the end, nothing when the provider failed.
  */
 export async function withDailyAllowance<T>(person: Person, region: string, inputTokens: number, call: () => Promise<T>): Promise<T> {
     const settings = getAssistantSettings(), store = createAssistantStore(region, settings);
@@ -33,7 +33,7 @@ export async function withDailyAllowance<T>(person: Person, region: string, inpu
     try {
         return await runAiTurn(usage, call);
     } finally {
-        await store.settle(person.sub, date, reserved, usage.reserved ? { messages: 1, tokens: Math.ceil(usage.tokens ?? inputTokens) } : { messages: 0, tokens: 0 });
+        await store.settle(person.sub, date, reserved, usage.reserved ? { messages: 1, tokens: Math.ceil(usage.tokens ?? 0) } : { messages: 0, tokens: 0 });
     }
 }
 

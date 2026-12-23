@@ -1,5 +1,6 @@
 // The symptom checker over local HTTP with its real controller, checks and allowance; the model and the database are scripted.
 // The model only picks one of six results; every word a person reads is ours (content/assistant-copy.json).
+import './fixtures/no-cloud.mjs';
 import { test, mock, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -15,7 +16,7 @@ const require = createRequire(new URL('../communication-service/package.json', i
 const audit = require('./dist/shared/audit.js');
 const aws = require('./dist/shared/aws-config.js');
 const sink = require('./dist/shared/analytics-sink.js');
-const { markAiReservation } = require('./dist/communication-service/src/utils/ai-provider.js');
+const { addAiCost, markAiReservation } = require('./dist/communication-service/src/utils/ai-provider.js');
 const { AIUnavailableError } = require('./dist/communication-service/src/utils/clinical-assessment.js');
 const { AICircuitBreaker } = require('./dist/communication-service/src/utils/ai-circuit-breaker.js');
 const { assistantCopy } = require('./dist/communication-service/src/utils/assistant-content.js');
@@ -37,6 +38,7 @@ mock.method(aws, 'getRegionalClient', () => ({ send: async ({ constructor: { nam
 mock.method(AICircuitBreaker.prototype, 'generateResponse', async (prompt, _logs, _region, system) => {
   prompts.push({ prompt, system }); if (reserved) markAiReservation();
   if (reply instanceof Error) throw reply;
+  if (reserved) addAiCost(900);
   return { text: typeof reply === 'string' ? reply : JSON.stringify(reply), provider: 'test-provider', model: 'test-model' };
 });
 const express = require('express');
@@ -110,9 +112,9 @@ test('not enough information is a clear request to say more, with the line', asy
 
 test('M1: a check uses one of the daily messages of the person; at the limit no model is asked and the line stays', async () => {
   await check(TEXT.en, { result: 'self_care' });
-  assert.equal(usage.messagesUsed, 1); assert.ok(usage.tokensUsed > 0 && usage.tokensUsed < 1500, `settled: ${usage.tokensUsed}`);
+  assert.equal(usage.messagesUsed, 1); assert.equal(usage.tokensUsed, 900, 'settled to what the call cost');
   await check(TEXT.en, { result: 'self_care' }, { keep: true }); assert.equal(usage.messagesUsed, 2);
-  for (const used of [{ messagesUsed: 10, tokensUsed: 100 }, { messagesUsed: 1, tokensUsed: 15000 }]) {
+  for (const used of [{ messagesUsed: 10, tokensUsed: 100 }, { messagesUsed: 1, tokensUsed: 100000 }]) {
     const { status, body } = await check(TEXT.de, { result: 'self_care' }, { used, region: 'EU' });
     assert.deepEqual([status, body.error, prompts.length], [429, 'RATE_LIMIT_EXCEEDED', 0]); assert.equal(body.message, `${assistantCopy.symptoms.de.limit}\n\n${emergencyLine('EU', 'de')}`);
   }

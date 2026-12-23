@@ -31,6 +31,7 @@ def no_live_aws(monkeypatch, tmp_path):
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-credentials"))
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no-config"))
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    monkeypatch.setenv("BUCKET_NAME_DICOM", "test-scans")
     # Older botocore credential sources: AWS_CREDENTIAL_FILE and boto2 config files (~/.boto, /etc/boto.cfg).
     monkeypatch.delenv("AWS_CREDENTIAL_FILE", raising=False)
     monkeypatch.setenv("BOTO_CONFIG", str(tmp_path / "no-boto"))

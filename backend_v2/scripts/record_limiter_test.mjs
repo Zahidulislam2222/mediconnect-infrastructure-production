@@ -1,5 +1,6 @@
 // D-45, 2026-12-23: the limits for records said "per user" but ran before the sign-in check, so everybody at one address
 // shared 20 (doctor) or 15 (patient) requests a minute, and a few page loads locked a doctor out.
+import './fixtures/no-cloud.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

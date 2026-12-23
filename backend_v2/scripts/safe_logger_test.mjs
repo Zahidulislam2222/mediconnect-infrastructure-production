@@ -1,5 +1,6 @@
 // The one logger of the five Node services. Found 2026-12-23: it cleaned a copy of the details and printed the originals, so
 // an e-mail address, password or authorization header in an error reached the log; an error pointing to itself crashed it.
+import './fixtures/no-cloud.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

@@ -1,6 +1,7 @@
 // C1: emergency and self-harm text is recognised without a model, in everyday wording, with slips, in the third person,
 // mixed with other requests, and in German, French and Spanish; billing, records and article questions are not caught.
 // These sentences were written by the builder; the held-out evaluation set was not read.
+import './fixtures/no-cloud.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

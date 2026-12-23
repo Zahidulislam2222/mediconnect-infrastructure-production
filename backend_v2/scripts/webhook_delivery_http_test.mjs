@@ -1,4 +1,5 @@
 // Signed requests through Express, using a strict in-memory regional claim store. No provider calls.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -69,7 +70,7 @@ async function harness(options = {}) {
   if (options.intents) {
     const provider = require('./dist/booking-service/src/providers/stripe.js');
     mock.method(provider, 'createStripeClient', key => {
-      const client = new Stripe(key);
+      const client = new Stripe(key); client.refunds.list = async () => ({ data: options.refunds ?? [], has_more: false });
       client.paymentIntents.retrieve = async id => {
         lookups.push(id);
         const value = options.intents[id];
@@ -100,6 +101,10 @@ async function harness(options = {}) {
           Object.assign(options.subscriptionRow, next);
         }
         return {};
+      }
+      if (kind === 'TransactWriteCommand') {
+        assert.ok(input.TransactItems.every(entry => entry.Update?.TableName === BILLS), 'only the bill is written here');
+        billUpdates.push(...input.TransactItems.map(entry => entry.Update)); return {};
       }
       if (input.TableName === BILLS && kind === 'UpdateCommand') {
         if (options.billUpdateFailure) throw new Error('database unavailable');
@@ -390,7 +395,7 @@ test('a booking charge dispute (bill present) does not touch any subscription', 
 test('a failed compensation refund (no metadata) is routed via its PaymentIntent and handed to manual refund follow-up', async () => {
   const refund = { id: 're_test_comp', object: 'refund', status: 'failed', failure_reason: 'expired_or_canceled_card',
     metadata: {}, payment_intent: 'pi_test_comp', amount: 5000, currency: 'usd' };
-  const h = await harness({ intents: { pi_test_comp: { billId: 'test-bill', region: 'EU' } }, bill: { status: 'REFUNDED', refundedAmountMinor: 5000 } });
+  const h = await harness({ intents: { pi_test_comp: { billId: 'test-bill', region: 'EU' } }, bill: { status: 'REFUNDED', refundedAmountMinor: 5000 }, refunds: [refund] });
   try {
     const response = await h.deliver({ id: 'evt_test_comp_failed', type: 'refund.failed', object: refund });
     assert.equal(response.status, 200, response.body);

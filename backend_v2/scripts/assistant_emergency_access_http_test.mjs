@@ -1,5 +1,6 @@
 // C1 through the real service app (index.ts) and its real middleware order: an emergency is answered for a signed-in person
 // whatever their identity check, the database, the request limits or the request form say; everything else keeps its checks.
+import './fixtures/no-cloud.mjs';
 import { test, mock, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

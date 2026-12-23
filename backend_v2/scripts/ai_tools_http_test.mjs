@@ -1,5 +1,6 @@
 // The AI tools beside the chat (review of 93afd16, M1): a patient could ask the visit-note tool anything, without rules, and
 // use up the calls of the whole service. Real controllers and allowance over HTTP; the model and the database are scripted.
+import './fixtures/no-cloud.mjs';
 import { test, mock, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -13,7 +14,7 @@ for (const line of readFileSync(new URL('../.env.example', import.meta.url), 'ut
 Object.assign(process.env, { AWS_EC2_METADATA_DISABLED: 'true', NODE_ENV: 'test', REDIS_URL: '', DOCTOR_SERVICE_URL: '', TABLE_CHATBOT_USAGE: 'test-usage', TABLE_SUBSCRIPTIONS: 'test-subscriptions' });
 const require = createRequire(new URL('../communication-service/package.json', import.meta.url));
 const load = path => require(`./dist/${path}.js`), service = path => load(`communication-service/src/${path}`);
-const { markAiReservation } = service('utils/ai-provider'), { AICircuitBreaker } = service('utils/ai-circuit-breaker');
+const { addAiCost, markAiReservation } = service('utils/ai-provider'), { AICircuitBreaker } = service('utils/ai-circuit-breaker');
 const { emergencyLine } = service('utils/emergency'), { assistantCopy: { tools } } = service('utils/assistant-content'), { getAssistantSettings } = load('shared/settings');
 const { validate, ClinicalImageBody, PredictRiskBody, SummarizeConsultationBody } = load('shared/validation');
 
@@ -80,7 +81,7 @@ test('picture: the question is ours, advice is withheld, and the answer says tha
     }
   }
   reply = 'A deep open wound with a lot of fresh blood.'; verdict = 'Urgent.';
-  const urgent = await post('/imaging', 'patient:p', picture); assert.equal(urgent.status, 200); assert.match(urgent.body.analysis, /911/); assert.ok(!urgent.body.analysis.includes('deep open wound'));
+  const urgent = await post('/imaging', 'patient:p', picture); assert.equal(urgent.status, 200); assert.match(urgent.body.analysis, /911/); assert.ok(!urgent.body.analysis.includes(tools.imagingNote.slice(0, 40)), 'no note about a description that is not there'); assert.ok(!urgent.body.analysis.includes('deep open wound'));
   const forDoctor = await post('/imaging', 'doctor:d', picture); assert.ok(forDoctor.body.analysis.startsWith(reply), 'a doctor sees the description');
 });
 
@@ -98,9 +99,9 @@ test('every tool counts against the daily allowance of the person, and one perso
 });
 
 test('what a tool really cost counts, output included; a long visit is refused before the call when too little is left; the switch stops every tool', async () => {
-  const { runAiTurn } = service('utils/ai-provider'), usageOf = {}; await runAiTurn(usageOf, async () => { markAiReservation(500); markAiReservation(700); }); assert.equal(usageOf.tokens, 1200);
+  const { runAiTurn } = service('utils/ai-provider'), usageOf = {}; await runAiTurn(usageOf, async () => { markAiReservation(); addAiCost(500); addAiCost(700); }); assert.deepEqual(usageOf, { reserved: true, tokens: 1200 });
   const { withDailyAllowance } = service('services/daily-allowance'), { tokens } = getAssistantSettings().limits.clinician;
-  await withDailyAllowance({ sub: 'd', isDoctor: true }, 'US', 100, async () => markAiReservation(tokens - 1000)); assert.equal(usage.d.tokensUsed, tokens - 1000);
+  await withDailyAllowance({ sub: 'd', isDoctor: true }, 'US', 100, async () => { markAiReservation(); addAiCost(tokens - 1000); }); assert.equal(usage.d.tokensUsed, tokens - 1000);
   assert.equal((await post('/summarize', 'doctor:d', { transcript: 'word '.repeat(2000) })).status, 429); assert.equal(calls.length, 0);
   process.env.ASSISTANT_ENABLED = 'false';
   try { for (const [path, body] of [['/summarize', visit], ['/predict', risk], ['/imaging', { imageBase64: 'aGk=' }]]) assert.equal((await post(path, 'doctor:e', body)).status, 503, path); assert.equal(calls.length, 0); }

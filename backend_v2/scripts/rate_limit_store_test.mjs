@@ -1,4 +1,5 @@
 // The request counter of every service with a scripted Redis client: working, failing at the start, slow, given up.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

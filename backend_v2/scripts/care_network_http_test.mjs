@@ -1,4 +1,5 @@
 // GET /relationships: the patient and an approved doctor who treats them see the care network; a refusal is audited.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

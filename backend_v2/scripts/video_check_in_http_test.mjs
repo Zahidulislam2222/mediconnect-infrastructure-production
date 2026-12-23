@@ -1,6 +1,7 @@
 // Joining the video visit and the patient's check-in: refunds and no-shows depend on patientArrived, so only the
 // appointment's patient records it, only as true and only inside the booking service's check-in window
 // (shared/check-in.ts). Real schema and handler over local HTTP; database and Chime are in-memory doubles.
+import './fixtures/no-cloud.mjs';
 import { test, mock, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

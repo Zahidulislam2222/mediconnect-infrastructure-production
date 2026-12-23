@@ -1,5 +1,6 @@
 // S2 (memory/safe-followups-acceptance-20260925.md): booking-service refuses to start without its cancellation settings,
 // instead of failing every check-in (claim TTL) or silently queueing every refund for manual review (page bound).
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

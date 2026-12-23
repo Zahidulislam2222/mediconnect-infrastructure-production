@@ -2,6 +2,7 @@
 // The other privacy tests answer every command, so code that queried indexes the tables do not have passed them while
 // every live export failed with 503. Fixture: scripts/fixtures/live-dynamodb-keys.json, recorded read-only with
 // DescribeTable in both regions (memory/privacy-tables-20261205/record_live_keys.py).
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -218,6 +219,8 @@ const OWN_FILTER = new Set([PATIENT_ROWS_TABLES.videoSessions, PATIENT_ROWS_TABL
 
 test('export reads every patient table the way its live schema allows and returns only this patient', async () => {
   await scenario(async h => {
+    const scans = LIVE_TABLES.TABLE_DICOM_STUDIES, keys = [`patient/${PATIENT}/scans/a.dcm`, `patient/${PATIENT}/scans/b.dcm`];
+    h.store.set(scans, [...(h.store.get(scans) ?? []), { patientId: PATIENT, studyInstanceUID: 'test-study-files', s3Keys: keys }]);
     const response = await fetch(`${h.base}/me/export`);
     assert.deepEqual(h.rejected, []);
     assert.equal(response.status, 200);
@@ -230,6 +233,9 @@ test('export reads every patient table the way its live schema allows and return
     const bundle = await response.json();
     const decoded = bundle.entry.map(({ resource }) => Buffer.from(resource.data, 'base64').toString('utf8')).join('\n');
     assert.ok(decoded.includes(PATIENT), 'this patient rows exported');
+    const study = JSON.parse(Buffer.from(bundle.entry.map(entry => entry.resource.data).find(data => Buffer.from(data, 'base64').toString().startsWith('{"collection":"dicomStudies"')), 'base64')).records.find(one => one.studyInstanceUID === 'test-study-files');
+    assert.deepEqual(study.downloadUrls.map(url => decodeURIComponent(new URL(url).pathname).slice(-keys[0].length)), keys, 'one link for every file of the study');
+    assert.ok(study.downloadUrls.every(url => new URL(url).host.startsWith(`${process.env.BUCKET_NAME_DICOM}-eu.`)), study.downloadUrls[0]);
     assert.ok(!decoded.includes(OTHER), 'no other patient rows exported');
     assert.ok(decoded.includes('refused-request') && decoded.includes(`test-mpiId-${PATIENT}`),
       'the refused decision and the record link (its own key, review 6) are exported');

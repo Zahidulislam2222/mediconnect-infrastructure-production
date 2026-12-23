@@ -38,8 +38,9 @@ from services.deidentify import apply_hipaa_safe_harbor
 from services.dicom_store import send_to_pacs
 from services.fhir_mapper import dicom_to_fhir_imaging_study
 from services.pixel_processor import extract_thumbnail
+from services.structured_report import is_structured_report
 from services.transfer_syntaxes import get_supported_transfer_syntaxes, get_supported_sop_classes
-from utils.s3_client import dicom_file, get_s3_client, upload_to_s3
+from utils.s3_client import bucket_name, dicom_file, get_s3_client, upload_to_s3
 from utils.audit import write_audit_log
 
 logger = logging.getLogger("dicomweb")
@@ -48,14 +49,6 @@ router = APIRouter()
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
-
-def _get_bucket_name(region: str) -> str:
-    """Resolve S3 bucket name with EU suffix when needed."""
-    base_bucket = os.getenv("BUCKET_NAME", "mediconnect-medical-images")
-    if region.upper() in ("EU", "EU-CENTRAL-1") and not base_bucket.endswith("-eu"):
-        return f"{base_bucket}-eu"
-    return base_bucket
-
 
 def _build_s3_prefix(user_id: str) -> str:
     """Build the S3 key prefix for a user's DICOM files."""
@@ -107,8 +100,8 @@ async def dicomweb_metadata():
         "transfer_syntaxes": get_supported_transfer_syntaxes(),
         "sop_classes": get_supported_sop_classes(),
         "de_identification": {
-            "method": "HIPAA Safe Harbor (PS3.15 Annex E)",
-            "tags_removed": 18,
+            "method": "Keeps the picture and listed technical fields; removes every other field",
+            "burned_in_text_removed": False,
             "uids_regenerated": 3,
         },
         "storage": {
@@ -252,7 +245,7 @@ async def retrieve_instance(
     # Retrieve from S3
     try:
         s3 = get_s3_client(region)
-        bucket = _get_bucket_name(region)
+        bucket = bucket_name(region)
         response = s3.get_object(Bucket=bucket, Key=s3_key)
         body = response["Body"].read()
 
@@ -301,7 +294,7 @@ async def retrieve_rendered(
     jpg_key = first_key.replace(".dcm", ".jpg")
 
     s3 = get_s3_client(region)
-    bucket = _get_bucket_name(region)
+    bucket = bucket_name(region)
 
     try:
         response = s3.get_object(Bucket=bucket, Key=jpg_key)
@@ -632,7 +625,7 @@ async def delete_study(
     metadata = await _verify_study_ownership(user_id, study_uid, region)
 
     s3_keys = metadata.get("s3Keys", [])
-    bucket = _get_bucket_name(region)
+    bucket = bucket_name(region)
     s3 = get_s3_client(region)
 
     # 1. Delete all S3 objects for this study (DICOM files + thumbnails)
@@ -764,6 +757,8 @@ async def _process_single_instance(
 
     try:
         dataset = dcmread(io.BytesIO(dicom_bytes))
+        if not is_structured_report(dataset) and "PixelData" not in dataset:
+            raise ValueError("This DICOM file holds no picture and no report.")
         scan_id = str(uuid.uuid4())
 
         # 1. HIPAA De-identification

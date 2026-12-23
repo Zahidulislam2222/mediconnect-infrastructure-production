@@ -1,6 +1,7 @@
 // T8-52: the communication AI tools (imaging, risk prediction, scribe) check the shared patient access rule before any
 // AI provider call or report write. Route wiring is read from the real router; the rule runs against an in-memory
 // DynamoDB double. No network, no AI provider.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

@@ -720,7 +720,7 @@ export const getAppointments = catchAsync(async (req: Request, res: Response) =>
 
     let exclusiveStartKey: any = undefined;
     if (startKey) {
-        try { exclusiveStartKey = JSON.parse(decodeURIComponent(startKey as string)); } catch { logger.warn('BOOKING_COMPENSATION_FAILED'); }
+        try { exclusiveStartKey = JSON.parse(decodeURIComponent(startKey as string)); } catch { logger.warn('APPOINTMENT_CURSOR_INVALID'); }
     }
 
     if (patientId) {

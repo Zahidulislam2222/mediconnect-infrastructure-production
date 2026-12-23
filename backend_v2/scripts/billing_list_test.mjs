@@ -1,5 +1,6 @@
 // GET /billing. Found 2026-12-23 with a patient of 63 entries: one arbitrary page of 50 was read, so open bills were missing from
 // the balance and the pharmacy page could not tell which bill to pay. The table answers in small unsorted pages here.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

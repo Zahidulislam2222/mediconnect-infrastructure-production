@@ -16,6 +16,18 @@ Reviewed 2026-12-23. These procedures define required operation. Staffing, alert
 
 A successful branch push, build or health endpoint alone does not complete deployment. Recheck remote SHA and workflow results separately. Infrastructure/state changes require native inventory, a reviewed plan and operator execution. Paid actions require a separate explicit cost approval.
 
+### Commands of a release
+
+The live services run on Cloud Run as `<service>-us-backup` in `us-central1` and `<service>-eu-backup` in `europe-west3` (the ending is historical, they are not backups). The commands below are the procedure of the December releases. They change the live system and can cost money, so only the operator runs them. The `deploy_*.sh` scripts in the root are retired.
+
+1. Set the permissions and settings listed in [release status](RELEASE-STATUS.md) under "Before the next release".
+2. Build and push the image to the registry of that region.
+3. Give the version that serves now a tag, so that it can be used again: `gcloud run services update-traffic <service>-us-backup --region us-central1 --update-tags prev=<revision>`.
+4. Start the new version without visitors: `gcloud run deploy <service>-us-backup --region us-central1 --image <image> --no-traffic --tag next`.
+5. Check the address of the tag `next`: `/health`, `/ready`, a request without sign-in (401) and the changed flow.
+6. Send the visitors to it: `gcloud run services update-traffic <service>-us-backup --region us-central1 --to-tags next=100`.
+7. Repeat for the EU. Then delete images that no version needs.
+
 ## Monitoring and ownership
 
 | Signal | Required action path |
@@ -50,7 +62,30 @@ Record backup identifier/time, source/configuration/image references, destinatio
 
 For an incident, assign an owner and severity, contain the affected boundary, preserve restricted evidence and determine customer/data impact. Use the jurisdiction-specific notification matrix from [law](COMPLIANCE-AND-LAW.md). Communicate verified facts and the next update time through the approved channel.
 
+Back to the version before: `gcloud run services update-traffic <service>-us-backup --region us-central1 --to-tags prev=100`, then the EU. This works only while that version has a tag. Without one, Cloud Run drops its copy of the image and the version cannot start: push its image again first.
+
 Rollback to a previously verified artifact only after checking data/schema compatibility and configuration. Pause irreversible writes when necessary; reconcile partially completed payments/jobs rather than replaying blindly. Verify restored service, privacy and neighboring workloads. Add escaped defects and the missing preventive gate to the defect record, and retain the incident lesson.
+
+### Find a payment that went wrong
+
+Look in the transactions table of the region (`TABLE_TRANSACTIONS`), then search the payment at Stripe by its `billId` or `appointmentId`.
+
+| In the bill | Meaning | What to do |
+|---|---|---|
+| `PROCESSING`, older than ten minutes | It is not known whether the money was taken | Look at the payment at Stripe. The next event of that payment repairs the bill; send it again from the Stripe dashboard if none came |
+| `PAID` with a `reviewReason` | Money was taken, and a visit or prescription could not follow | Check the visit or prescription; refund if there is none |
+| `FAILED_REQUIRES_MANUAL_REFUND` | A refund could not be made | Refund at Stripe; the bill follows the refund event |
+| `refundOwedMinor` | A refund failed at the bank; this amount is still owed | Refund again at Stripe; the value goes when it succeeds |
+
+The log says `CRITICAL` or `manual refund` for the same cases. No alert is sent for them yet.
+
+### Switch the assistant off
+
+`gcloud run services update communication-service-us-backup --region us-central1 --update-env-vars ASSISTANT_ENABLED=false`, then the EU. This makes a new version, so the image must be in the registry. The version that was live on 2026-12-23 (`5fd7117`) does not know this switch; there, `AI_DAILY_COST_CAP_USD=0` stops all calls.
+
+### Bring a table back to an earlier moment
+
+43 tables per region have point-in-time recovery. `aws dynamodb restore-table-to-point-in-time --source-table-name <table> --target-table-name <table>-restored --use-latest-restorable-time --region us-east-1` makes a new table and costs money. Expiry settings, alarms and permissions are not copied. Compare the counts, apply erasures that were made after that moment again, and only then copy rows back or point the table setting at the new table. This has not been exercised on the live system.
 
 ## Recovery from interrupted maintenance
 

@@ -1,5 +1,6 @@
 // Drives the real Stripe webhook handler with genuinely signed test events and an in-memory DynamoDB
 // double. No provider requests: signatures are generated locally with Stripe's test-header helper.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

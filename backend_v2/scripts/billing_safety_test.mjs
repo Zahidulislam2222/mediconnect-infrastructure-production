@@ -1,3 +1,4 @@
+import './fixtures/no-cloud.mjs';
 import { controllerHttpHarness } from './helpers/controller-http.mjs';
 // Exercise the actual controller with isolated database/Stripe boundaries. No provider requests.
 import { test, mock } from 'node:test';

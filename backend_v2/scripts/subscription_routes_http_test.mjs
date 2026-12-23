@@ -1,5 +1,6 @@
 // B5 / T3-9 (memory/phase34-finish-20261212/ACCEPTANCE.md): the mounted /subscriptions routes over HTTP through the real
 // booking app. Cognito, DynamoDB, Parameter Store and the Stripe SDK resources are test doubles; no provider requests.
+import './fixtures/no-cloud.mjs';
 import { test, mock, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

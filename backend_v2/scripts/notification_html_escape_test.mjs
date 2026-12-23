@@ -1,6 +1,7 @@
 // F1k (memory/followups-2-acceptance-20260926.md): the HTML part of every notice escapes the subject and message, so
 // patient- or doctor-written text (a custom reminder, a reason) cannot add markup or links to the email. Newlines
 // become <br>. The plain-text part is sent exactly as given. Uses the booking-service build; no provider requests.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

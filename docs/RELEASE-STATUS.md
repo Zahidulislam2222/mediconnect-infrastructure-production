@@ -29,10 +29,16 @@ Read from the hosting platforms on 2026-12-23 unless a date is given.
 | 4. Identity, privacy and clinical data | Earlier version live; current version built | Release, one complete live erasure, signed-in checks in both regions |
 | 5. Content operations | Built and rehearsed against a copy | Backup, restore and upgrade on the server |
 | 6. Assistant and symptom checker | Earlier version live; current version in review | Review, release, live check |
-| 7. Integrated journeys | Tested on a local copy of the whole platform with synthetic accounts | The same journeys on the released version |
+| 7. Integrated journeys | Tested on a local copy of the whole platform with synthetic accounts (that tooling is kept by the maintainer, not in this repository) | The same journeys on the released version |
 | 8. Security, recovery and handover | In progress | Off-server restore, alert delivery, handover review |
 | 9. Android app | Built | Remaining keyboard tests, device acceptance, signing |
 | 10. iOS app | Built; unit and interface tests passed on simulators for both regions | Device acceptance, signing |
+
+## Before the next release
+
+- Permissions: the five under `phases_3_8_access_20261223.needed_before_release` in `resource-registry.yaml`. Without them image uploads are refused, a consent cannot be saved and an EU account erasure does not finish.
+- New settings: `BUCKET_NAME_DICOM` for the imaging service with the value the patient service has, `DICOM_UPLOAD_TIMEOUT_MS` for the patient and doctor services, all `ASSISTANT_*` settings of `.env.example` for the communication service. `PACS_HOST` stays unset.
+- The payment provider must also send `payment_intent.canceled`.
 
 ## Limits of this evidence
 

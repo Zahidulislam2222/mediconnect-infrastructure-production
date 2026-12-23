@@ -45,10 +45,11 @@ npm ci
 npm test
 npm run lint
 npm run typecheck:cognito
+npm run typecheck --workspaces --if-present
 npm run build --workspaces --if-present
 ```
 
-From the infrastructure root, run `bash verify_app_vs_iac.sh`. Infrastructure/state work also requires `bash verify_migration.sh` and a reviewed native cloud inventory. Configuration comes from typed settings and documented environment variables; a client-supplied role or region never replaces server authorization.
+From the infrastructure root, run `bash verify_app_vs_iac.sh`. Infrastructure/state work also requires `bash verify_migration.sh` (it reads the live accounts; operator only) and a reviewed native cloud inventory. Configuration comes from typed settings and documented environment variables; a client-supplied role or region never replaces server authorization.
 
 ## Release and operation
 

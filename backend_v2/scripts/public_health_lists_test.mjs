@@ -1,5 +1,6 @@
 // Lab and case report lists (GET /public-health/elr and /ecr). Found 2026-12-23: a Limit is applied before the filter, so a
 // clinician's reports past the first 50 rows of the table were never listed. The table answers in small pages here.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

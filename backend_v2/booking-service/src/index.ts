@@ -149,7 +149,10 @@ async function loadSecrets() {
         process.env.COGNITO_USER_POOL_ID = process.env.COGNITO_USER_POOL_ID_US;
         process.env.COGNITO_CLIENT_ID = process.env.COGNITO_CLIENT_ID_US_PATIENT;
         safeLog('Booking Vault Complete.');
-    } catch (e: any) { process.exit(1); }
+    } catch (e: any) {
+        safeError('FATAL: Parameter Store could not be read', { error: e?.name });
+        process.exit(1);
+    }
 }
 
 /** Settings whose absence would otherwise surface only mid-request (a 500 on check-in, or refunds silently queued). */

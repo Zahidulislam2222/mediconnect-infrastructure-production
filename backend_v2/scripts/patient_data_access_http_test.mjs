@@ -1,3 +1,4 @@
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -329,9 +330,14 @@ for (const service of ['patient', 'doctor']) test(`${service}-service: a scan re
   const awsOf = from('./dist/shared/aws-config.js'), auditOf = from('./dist/shared/audit.js'), stored = [];
   const { uploadDicom } = from(`./dist/${service}-service/src/modules/clinical/imaging.controller.js`);
   mock.method(auditOf, 'writeAuditLog', async () => {});
-  mock.method(awsOf, 'getRegionalClient', region => ({ send: async ({ input }) => { stored.push([region, input.Item]); return {}; } }));
+  let closed = false;
+  mock.method(awsOf, 'getRegionalClient', region => ({ send: async ({ input }) => {
+    const [{ ConditionCheck }, { Put }] = input.TransactItems; assert.deepEqual([ConditionCheck.TableName, ConditionCheck.Key], [process.env.TABLE_PATIENTS, { patientId: 'test-patient' }]);
+    if (closed) throw Object.assign(new Error('test'), { name: 'TransactionCanceledException', CancellationReasons: [{ Code: 'ConditionalCheckFailed' }, { Code: 'None' }] });
+    stored.push([region, Put.Item]); return {};
+  } }));
   let answer = [200, { success: true, fhirResource: { resourceType: 'ImagingStudy' } }]; const seen = [];
-  const imaging = web(); imaging.post('/api/v1/upload', multer().single('file'), (req, res) => { seen.push([req.headers.authorization, req.headers['x-user-region'], req.file?.buffer.toString(), req.file?.originalname]); res.status(answer[0]).json(answer[1]); });
+  const imaging = web(); imaging.post('/api/v1/upload', multer().single('file'), (req, res) => { seen.push([req.headers.authorization, req.headers['x-user-region'], req.file?.buffer.toString(), req.file?.originalname]); if (answer) res.status(answer[0]).json(answer[1]); });
   const app = web(); app.post('/upload-scan', (req, _res, next) => { req.user = { sub: 'test-patient', id: 'test-patient', region: 'EU' }; next(); }, multer().single('dicom'), uploadDicom);
   const servers = await Promise.all([imaging, app].map(async one => { const server = one.listen(0, '127.0.0.1'); await once(server, 'listening'); return server; }));
   process.env.DICOM_SERVICE_URL = `http://127.0.0.1:${servers[0].address().port}`;
@@ -343,6 +349,9 @@ for (const service of ['patient', 'doctor']) test(`${service}-service: a scan re
     answer = [403, { detail: 'ACCOUNT_CLOSING' }]; assert.deepEqual(await send(), [403, { error: 'ACCOUNT_CLOSING' }]);
     answer = [400, { detail: 'This is not a DICOM file.' }]; assert.equal((await send())[0], 400);
     for (answer of [[500, { detail: 'secret detail' }], [200, {}]]) { const [status, body] = await send(); assert.deepEqual([status, body], [500, { error: 'Failed to process DICOM' }]); }
+    answer = [429, { error: 'Too many requests.' }]; assert.deepEqual(await send(), [429, { error: 'Too many requests.' }]);
+    answer = [200, { fhirResource: { resourceType: 'ImagingStudy' } }]; closed = true; assert.deepEqual([(await send())[0]], [403], 'closed while the scan was stored'); closed = false;
+    process.env.DICOM_UPLOAD_TIMEOUT_MS = '50'; answer = undefined; assert.equal((await send())[0], 500, 'an imaging service that never answers'); process.env.DICOM_UPLOAD_TIMEOUT_MS = '60000';
     assert.equal((await send(false))[0], 400); assert.equal(stored.length, 1, 'only the accepted scan is recorded');
   } finally { for (const server of servers) { server.closeAllConnections(); server.close(); } mock.restoreAll(); }
 });

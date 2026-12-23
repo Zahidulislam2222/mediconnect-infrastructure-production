@@ -16,8 +16,9 @@ It is not a claim that every represented cloud service is currently provisioned.
 
 ## Current operating mode
 
-The owner intentionally removed costly cloud resources. The retained definitions are therefore
-`SHOWCASE_REFERENCE` unless a dated native-provider inventory proves otherwise.
+The owner intentionally removed costly cloud resources: the Kubernetes and Lambda deployments are off, and their
+definitions are `SHOWCASE_REFERENCE`. The Cloud Run services and their data stores are live; see
+[release status](docs/RELEASE-STATUS.md).
 
 The cloud deployment workflow is disabled in GitHub. Its source is preserved, but automatic push
 deployment has been removed, GCP/AKS/EKS/Lambda targets default off, and a deliberate manual cost

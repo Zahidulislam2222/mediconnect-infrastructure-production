@@ -1,4 +1,5 @@
 // Signed Express HTTP subscription deliveries; strict synthetic DynamoDB/provider boundaries only.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import { holds } from './fixtures/dynamodb-conditions.mjs';
 import assert from 'node:assert/strict';

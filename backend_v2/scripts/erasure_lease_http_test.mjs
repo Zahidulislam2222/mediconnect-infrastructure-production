@@ -1,6 +1,7 @@
 // Only one worker may run an approved erasure at a time, and a worker that lost its claim may write nothing more.
 // The other privacy tests accept every update to the patient row, so nothing executed these conditions. Here the row is
 // stored and every condition on it is evaluated; scripts/dynamodb_local_shadow_run.mjs repeats it on the real engine.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

@@ -186,6 +186,8 @@ for (const file of frontendRoot === null ? [] : walk(path.join(frontendRoot, "sr
 const backendExample = envKeys(path.join(backendRoot, ".env.example"));
 const frontendExample = frontendRoot === null ? new Set() : envKeys(path.join(frontendRoot, ".env.example"));
 
+// NODE_OPTIONS belongs to Node itself: scripts/fixtures/no-cloud.mjs passes the network lock to child processes with it.
+backendReferences.delete("NODE_OPTIONS");
 for (const name of backendReferences) {
   if (!backendExample.has(name)) failures.push(`backend .env.example is missing ${name}`);
 }

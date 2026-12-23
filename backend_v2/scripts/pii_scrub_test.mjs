@@ -1,5 +1,6 @@
 // scrubPII runs before any text reaches a model provider or the assistant's history: personal details go, ordinary medical
 // numbers stay. All people, numbers and addresses are invented; the IBANs are the published documentation examples.
+import './fixtures/no-cloud.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -147,6 +148,8 @@ test('review of a80a78d (N3): a phone number stays a phone number after a word l
     assert.match(scrubUserText(text), /\[REDACTED_CONTACT\]/, text); assert.doesNotMatch(scrubUserText(text), /\d{3}[ .-]?\d{3}/, text);
   }
   for (const text of ['glucose was 110 125 130', 'platelets 610 580 605', 'results from this week: 110 125 130', 'values between 900-1100', 'my glucose readings yesterday were 610 580 605', 'platelets 1500000']) assert.equal(scrubUserText(text), text);
+  for (const text of ['my fever is back, I am on 212 345 412', 'glucose is fine; I can be found under 212 345 412']) assert.match(scrubUserText(text), /REDACTED_CONTACT/, text);
+  for (const text of ['peak flow this week 510 520 530', 'platelets on Monday 610 580 605', 'Thrombozyten am Montag 610 580 605', 'glycémie ce matin 510 520 530', 'glucosa esta semana 510 520 530']) assert.equal(scrubUserText(text), text);
   const visit = `Doctor: Hello Maria Garcia. ${'The cough is better. '.repeat(2000)}The end.`, clean = scrubUserText(visit, null);
   assert.ok(clean.endsWith('The end.') && !clean.includes('Garcia'), 'a long visit is not cut'); assert.ok(scrubUserText(visit).endsWith('[TRUNCATED]'));
 });

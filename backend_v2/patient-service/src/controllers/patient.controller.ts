@@ -1176,8 +1176,8 @@ await workflow.stage('recordings', async () => {
 await workflow.stage('dicom-images', async () => {
     const storage = getRegionalS3Client(region);
     const bucket = regionalBucket(setting('BUCKET_NAME_DICOM'), region);
-    await eraseS3Versions(storage, bucket, `dicom/${userId}/`, config);
-    await eraseS3Versions(storage, bucket, `dicom-de-identified/${userId}/`, config);
+    // patient/: where the imaging service puts scans, previews and reports. The other two are from before it.
+    for (const folder of ['patient', 'dicom', 'dicom-de-identified']) await eraseS3Versions(storage, bucket, `${folder}/${userId}/`, config);
 });
 await workflow.stage('dicom-metadata', async () => {
 
@@ -1302,8 +1302,10 @@ await workflow.stage('biometrics', async () => {
 });
 await workflow.stage('ehr-objects', async () => {
     const storage = getRegionalS3Client(region);
-    const bucket = setting(region === 'EU' ? 'S3_BUCKET_UPLOADS_EU' : 'S3_BUCKET_UPLOADS');
-    await eraseS3Versions(storage, bucket, `ehr/${userId}/`, config);
+    // Where the doctor service signs uploads to (ehr.controller getUploadUrl). Until 2026-12-23 only the second place was
+    // cleared, which nothing writes to any more, so every uploaded document stayed.
+    await eraseS3Versions(storage, setting(region === 'EU' ? 'EHR_BUCKET_EU' : 'EHR_BUCKET_US'), `${userId}/`, config);
+    await eraseS3Versions(storage, setting(region === 'EU' ? 'S3_BUCKET_UPLOADS_EU' : 'S3_BUCKET_UPLOADS'), `ehr/${userId}/`, config);
 });
         await workflow.stage('completion-audit', async () => {
             await writeAuditLog(userId, userId, 'ERASURE_DATA_STAGES_COMPLETE', 'Approved erasure stages complete; retained records remain subject to the reviewed retention policy', { region, requirePersistence: true });
@@ -1806,14 +1808,10 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     // DICOM study download URLs
     for (const ds of dicomStudies) {
         try {
-            if (ds.s3Key || ds.studyInstanceUID) {
-                const dicomBucket = isEUExport
-                    ? (setting("BUCKET_NAME_DICOM_EU"))
-                    : (setting("BUCKET_NAME_DICOM"));
-                const key = ds.s3Key || `dicom/${userId}/${ds.studyInstanceUID}`;
-                const url = await getSignedUrl(regionalS3Export, new GetObjectCommand({ Bucket: dicomBucket, Key: key }), { expiresIn: 3600 });
-                ds.downloadUrl = url;
-            }
+            // The imaging service lists the files of a study in s3Keys; older rows name one file, or none.
+            const keys: string[] = ds.s3Keys?.length ? ds.s3Keys : ds.s3Key ? [ds.s3Key] : [];
+            const Bucket = regionalBucket(setting('BUCKET_NAME_DICOM'), region);
+            ds.downloadUrls = await Promise.all(keys.map(Key => getSignedUrl(regionalS3Export, new GetObjectCommand({ Bucket, Key }), { expiresIn: 3600 })));
         }
         catch {
             throw new Error("PRIVACY_EXPORT_INCOMPLETE");

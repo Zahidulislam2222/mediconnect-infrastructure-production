@@ -2,6 +2,7 @@
 // daily counter with a call cap and a spend cap, fail closed. Every model client, key store and counter is a fake (or
 // the real SDK with a fake fetch); DNS and global fetch guards fail the run if any code tries to reach the network, so
 // these tests can never call a paid API.
+import './fixtures/no-cloud.mjs';
 import { test, mock, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import dns from 'node:dns';
@@ -178,6 +179,18 @@ test('a timeout within AI_TIMEOUT_TOLERANCE_MS of the limit counts as a request 
   const { state, provider } = world({ script: { anthropic: [delayed(new Anthropic.APIConnectionTimeoutError(), 20)], openrouter: [textMessage('never')] } });
   await assert.rejects(provider.generate('Synthetic prompt', 'US', generation()), AIUnavailableError);
   assert.deepEqual(providersOf(state), ['anthropic'], '20 ms >= 60 - 50 ms: abandoned, not retried');
+});
+
+test('what counts for one person: the real cost of every answered call, output at its price; an outage costs nothing', async () => {
+  const { runAiTurn } = providerModule, price = Number(process.env.AI_PRICE_INPUT_USD_PER_MTOK), perOutput = Number(process.env.AI_PRICE_OUTPUT_USD_PER_MTOK) / price;
+  const { state, provider } = world({ script: { anthropic: [textMessage('One'), textMessage('Two', { usage: { input_tokens: 1000, output_tokens: 200 } })] } }), usage = { reserved: false };
+  await runAiTurn(usage, async () => { await provider.generate('Synthetic prompt', 'US', generation()); await provider.generate('Synthetic prompt', 'US', generation()); });
+  assert.equal(Math.round(usage.tokens), Math.round(1011 + 207 * perOutput)); assert.equal(Math.round(state.cost), Math.round(usage.tokens * price), 'the same as on the ledger');
+  const down = world({ script: { anthropic: [apiError(500), apiError(500)], openrouter: [apiError(500)] } }), failed = { reserved: false };
+  await assert.rejects(runAiTurn(failed, () => down.provider.generate('Synthetic prompt', 'US', generation())), AIUnavailableError);
+  assert.deepEqual([failed.reserved, failed.tokens], [true, undefined]); assert.ok(down.state.cost > 0, 'the service keeps its reservation');
+  const silent = world({ script: { anthropic: [textMessage('No usage', { usage: undefined })] } }), unknown = { reserved: false };
+  await runAiTurn(unknown, () => silent.provider.generate('Synthetic prompt', 'US', generation())); assert.equal(Math.round(unknown.tokens), Math.round(reserveFor('Synthetic prompt') / price));
 });
 
 test('cache tokens: writes priced at AI_CACHE_WRITE_PRICE_MULTIPLIER, reads at the full input price', async () => {

@@ -1,6 +1,7 @@
 // F1 (memory/followups-2-acceptance-20260926.md): appointment reminders reach only the appointment's own patient, at the
 // decrypted contact on their profile, are sent once per 24h/1h type, and only the appointment's doctor or patient can
 // send or read them. Drives the real reminder controller with an in-memory DynamoDB and SNS/SES doubles; no provider requests.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

@@ -1,6 +1,7 @@
 // Regression: every Node service image must build from the workspace lockfile on the centrally
 // maintained Node version. Earlier, CI passed the version only to booking/doctor, and the patient,
 // staff and communication images deleted the lockfile and ran npm install on node:20-alpine.
+import './fixtures/no-cloud.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

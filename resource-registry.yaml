@@ -1331,4 +1331,5 @@ phases_3_8_access_20261223:
     - {role: mediconnect-admin-role, action: "ssm:GetParameter", resource: /mediconnect/prod/crypto/phi_data_key, reason: readable names on admin pages}
     - {role: mediconnect-patient-role, action: "dynamodb:ConditionCheckItem", resource: mediconnect-patients, reason: a consent and a Blue Button link are stored with a check of the account state; without it storing either fails}
     - {role: mediconnect-dicom-role, action: "dynamodb:GetItem", resource: mediconnect-patients, reason: account state before an image upload; without it every upload is refused}
+    - {role: mediconnect-patient-role, action: "s3:ListBucketVersions, s3:DeleteObject, s3:DeleteObjectVersion", resource: mediconnect-consultation-recordings-eu, reason: an account erasure in the EU stops at the recordings step without it (simulated 2026-12-23; the US bucket is allowed)}
   kubernetes: Node services read mediconnect-<service>-settings ConfigMaps (envFrom); AKS and EKS deployment stays off

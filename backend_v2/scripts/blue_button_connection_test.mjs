@@ -1,6 +1,7 @@
 // Found 2026-12-23 by holding every request against the recorded keys: the live connections table is keyed by connection AND
 // patient, so asking it by patient alone always failed: a connection could be made but never used or ended. Real handlers, a
 // table that enforces its key; the provider is a stand-in.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

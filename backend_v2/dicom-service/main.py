@@ -2,6 +2,7 @@
 from utils.safe_logger import setup_safe_logging
 setup_safe_logging()
 
+import hashlib
 import ipaddress
 import os
 import logging
@@ -82,11 +83,13 @@ def caller_address(request: Request) -> str:
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """
-    Sliding window rate limiter: 120 requests per 15 minutes per address. A clinic shares one address, so 30 was too few.
+    Sliding window: 120 requests per 15 minutes for one sign-in, or for one address without a sign-in. The website's uploads
+    all come from the patient service, and a clinic shares one address, so an address with sign-ins has ten times as much.
     Uses Redis for distributed rate limiting when available, falls back to in-memory.
     """
     WINDOW_SECONDS = 15 * 60
     MAX_REQUESTS = 120
+    ADDRESS_FACTOR = 10
     REDIS_PREFIX = "rl:dicom:"
 
     def __init__(self, app):
@@ -94,55 +97,44 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         # In-memory fallback store
         self._requests: dict = defaultdict(list)
 
-    def _check_redis(self, client_ip: str, now: float) -> bool | None:
+    def _check_redis(self, key: str, limit: int, now: float) -> bool | None:
         """Check rate limit via Redis. Returns True if limited, False if OK, None if Redis failed."""
         global _redis_available
         if not _redis_available or _redis_client is None:
             return None
         try:
-            key = f"{self.REDIS_PREFIX}{client_ip}"
-            cutoff = now - self.WINDOW_SECONDS
+            key = f"{self.REDIS_PREFIX}{key}"
             pipe = _redis_client.pipeline()
-            pipe.zremrangebyscore(key, 0, cutoff)
+            pipe.zremrangebyscore(key, 0, now - self.WINDOW_SECONDS)
             pipe.zcard(key)
             pipe.zadd(key, {str(now): now})
             pipe.expire(key, self.WINDOW_SECONDS)
-            results = pipe.execute()
-            count = results[1]
-            return count >= self.MAX_REQUESTS
+            return pipe.execute()[1] >= limit
         except Exception as e:
             logger.warning(f"Redis rate-limit error ({e}) — falling back to in-memory")
             _redis_available = False
             return None
 
+    def _limited(self, key: str, limit: int, now: float) -> bool:
+        answer = self._check_redis(key, limit, now)
+        if answer is not None:
+            return answer
+        # Fallback: in-memory sliding window
+        self._requests[key] = [t for t in self._requests[key] if t > now - self.WINDOW_SECONDS]
+        if len(self._requests[key]) >= limit:
+            return True
+        self._requests[key].append(now)
+        return False
+
     async def dispatch(self, request: Request, call_next):
         if request.url.path in ("/health", "/dicomweb/metadata"):
             return await call_next(request)
-
-        client_ip = caller_address(request)
-        now = time.time()
-
-        # Try Redis first
-        redis_result = self._check_redis(client_ip, now)
-        if redis_result is True:
-            return JSONResponse(
-                status_code=429,
-                content={"error": "Rate limit exceeded. Maximum 120 requests per 15 minutes."}
-            )
-        elif redis_result is False:
-            return await call_next(request)
-
-        # Fallback: in-memory sliding window
-        cutoff = now - self.WINDOW_SECONDS
-        self._requests[client_ip] = [t for t in self._requests[client_ip] if t > cutoff]
-
-        if len(self._requests[client_ip]) >= self.MAX_REQUESTS:
-            return JSONResponse(
-                status_code=429,
-                content={"error": "Rate limit exceeded. Maximum 120 requests per 15 minutes."}
-            )
-
-        self._requests[client_ip].append(now)
+        address, sign_in, now = caller_address(request), request.headers.get("authorization"), time.time()
+        # The sign-in is checked later; until then it is only a name, kept as a hash.
+        limits = [(f"signed:{address}", self.MAX_REQUESTS * self.ADDRESS_FACTOR), (hashlib.sha256(sign_in.encode()).hexdigest(), self.MAX_REQUESTS)] if sign_in \
+            else [(address, self.MAX_REQUESTS)]
+        if any(self._limited(key, limit, now) for key, limit in limits):
+            return JSONResponse(status_code=429, content={"error": "Too many requests. Please try again in 15 minutes."})
         return await call_next(request)
 
 

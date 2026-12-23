@@ -1,5 +1,7 @@
 // Every key written out in the source must be the key of the live table. A wrong one passes a test with a stand-in database
-// and fails only in production (T8-45). This reads the source, so it also covers handlers no route test can reach.
+// and fails only in production (T8-45). This reads the source, so it also covers handlers no route test can reach. Not covered:
+// a key that is built elsewhere (a variable, or a helper such as rowPrimaryKey).
+import './fixtures/no-cloud.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
@@ -36,15 +38,18 @@ test('keys in the source are the keys of the live tables', () => {
   const wrong = [], unknown = []; let checked = 0;
   for (const file of files) {
     const source = readFileSync(file, 'utf8').replace(/\r/g, ''), service = relative(root, file).split('-')[0];
-    for (const match of source.matchAll(/\bKey: \{([^{}]*)\}/g)) {
+    for (const match of source.matchAll(/\bKey: \{((?:[^{}]|\$\{[^{}]*\})*)\}/g)) {
       if (/\bBucket\b/.test(source.slice(Math.max(0, match.index - 120), match.index))) continue;
-      const names = match[1].replace(/\([^()]*\)/g, '').split(',').map(part => part.split(':')[0].trim()).filter(Boolean).sort();
+      const names = match[1].replace(/`[^`]*`/g, '').replace(/\([^()]*\)/g, '').split(',').map(part => part.split(':')[0].trim()).filter(Boolean).sort();
       const before = source.slice(Math.max(0, match.index - 400), match.index), behind = source.slice(match.index, match.index + 300);
       // A batch names its table as the property: { [TABLE]: [{ DeleteRequest: { Key } }] }, before the keys or after them.
       const batch = before.endsWith('DeleteRequest: { ') ? before.match(/\[(\w+)\]: \w+\.map\([^[]*$/) ?? behind.match(/RequestItems: \{ \[([^\]]+)\]/) : undefined;
       const near = [...before.matchAll(/TableName(?::\s*([^,\n]+(?:\([^)]*\))?)|\s*,)/g)].at(-1);
       const expression = (batch?.[1] ?? (near ? near[1] ?? 'TableName' : behind.match(/TableName:\s*([^,\n]+)/)?.[1]) ?? '').trim(), where = `${relative(root, file)}:${source.slice(0, match.index).split('\n').length}`;
-      const tables = tablesOf(expression, source, service).filter(name => live[name]);
+      // The drug cache is optional and has no live table.
+      if (expression === 'TableName' && /const TableName = drugCacheTable\(\)/.test(before)) continue;
+      // prescription-access.ts gets the graph table as a parameter of that name.
+      const tables = (expression === 'graphTable' ? [env.TABLE_GRAPH] : tablesOf(expression, source, service)).filter(name => live[name]);
       if (!tables.length || names.some(name => !/^\w+$/.test(name))) { unknown.push(`${where} ${expression}`); continue; }
       checked++;
       for (const table of tables) if (names.join() !== [...live[table].key].sort().join()) wrong.push(`${where}: ${table} has the key ${live[table].key}, not ${names}`);

@@ -1,6 +1,7 @@
 // T8-10: the integrity verifier must rebuild exactly the bytes the prescription signer covered. Local keys only.
 // Stored rows go through the real DynamoDB marshaller with the service's options (shared/aws-config.ts), so empty
 // and omitted fields are stored exactly as in production.
+import './fixtures/no-cloud.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

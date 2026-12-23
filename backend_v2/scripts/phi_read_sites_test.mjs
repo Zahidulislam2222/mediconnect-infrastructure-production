@@ -2,6 +2,7 @@
 // numbers and emails are field-encrypted at rest ("phi:" + ciphertext). Each site below must decrypt (or, where the
 // service holds no data key, hide) the value; none may answer or mail ciphertext. In-memory doubles only: decryptPHI
 // is replaced, DynamoDB is a fake, notifications are captured; no provider request is made.
+import './fixtures/no-cloud.mjs';
 import { test, mock, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

@@ -1,6 +1,7 @@
 // B1 / T8-85 (memory/phase34-finish-20261212/ACCEPTANCE.md): the transactional and payment limiters run after sign-in and
 // key on the account, so two accounts behind one address are limited independently; the limit comes from
 // BOOKING_RATE_LIMIT_PER_MINUTE. Drives the real booking app over HTTP with test doubles for Cognito and DynamoDB only.
+import './fixtures/no-cloud.mjs';
 import { test, mock, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

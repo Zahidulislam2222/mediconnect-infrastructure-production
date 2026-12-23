@@ -1,5 +1,6 @@
 // M5: the real service app with a configured Redis that cannot be reached. Emergencies are answered at once, other requests
 // soon, the limits still count (in this process), and the process survives Redis giving up. Nothing leaves this computer.
+import './fixtures/no-cloud.mjs';
 import { test, mock, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

@@ -4,6 +4,7 @@
 // order lookup used Scan + Limit 1 (the limit applies before the filter). The same change made the reads work, so
 // each patient-scoped route must also refuse a caller who may not see the patient: those cases are asserted too.
 // Every command the fake rejects is recorded, so a handler that swallows the error still fails the test.
+import './fixtures/no-cloud.mjs';
 import { test, mock, beforeEach, afterEach } from 'node:test';
 import dns from 'node:dns';
 import assert from 'node:assert/strict';

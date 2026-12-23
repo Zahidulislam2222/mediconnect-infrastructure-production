@@ -1,10 +1,10 @@
 /**
- * Which appointment statuses each cancellation path may claim. REFUNDED is what the charge.refunded webhook writes
- * for our own refund, so a cancellation whose refund went through but whose save failed can still be finished.
+ * Which appointment statuses each cancellation path may claim. REFUNDED was written by
+ * older versions of the charge.refunded webhook, which today changes the payment status only. Old rows still carry it, so a cancellation whose refund went through but whose save failed can still be finished.
  */
 export const REFUNDED_STATUS = "REFUNDED";
 /**
- * charge.refunded also marks a FINISHED cancellation REFUNDED, so REFUNDED is claimable only while no cancellation has
+ * That webhook also marked a FINISHED cancellation REFUNDED, so REFUNDED is claimable only while no cancellation has
  * finished: cancellation writers record a refundId or cancellationId or set the FHIR resource status to "cancelled",
  * and the webhook changes none of them. Known gap: a legacy patient cancel of a row with no resource left no marker;
  * count such rows (REFUNDED, no refundId, cancellationId or resource.status) before deploying.

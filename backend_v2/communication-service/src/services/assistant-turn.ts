@@ -278,9 +278,8 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
         safeError(`AI generation failed: ${err.message}`);
     }
     const trace: AssistantTrace = { outcome: 'unavailable', offered: offered.map(source => source.id), rawAnswer };
-    const settle = (count: boolean, answer: string) => count
-        ? store.settle(patientId, date, reservedTokens, { messages: 1, tokens: Math.ceil((prompt.length + answer.length) / 4) })
-        : store.settle(patientId, date, reservedTokens, { messages: 0, tokens: 0 });
+    // What all calls of this turn cost, the check of the answer included (AiTurnUsage).
+    const settle = (count: boolean) => store.settle(patientId, date, reservedTokens, count ? { messages: 1, tokens: Math.ceil(aiUsage.tokens ?? 0) } : { messages: 0, tokens: 0 });
 
     let answerText = safe(fixed.unavailable);
     let sources: AnswerSource[] = [];
@@ -293,7 +292,7 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
         trace.health = health;
         if (answer.signal === 'emergency' || answer.signal === 'self_harm') {
             // The word lists did not see it, the model did: the same fixed guidance answers.
-            await settle(true, '');
+            await settle(true);
             await store.saveTurn({ sessionId, patientId, startedAt, question: scrubbedMessage, intent, cached: false });
             return answerEmergency({ kind: answer.signal, language }, trace);
         }
@@ -324,7 +323,7 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
     // ── Save and count
     const persist = turnPersistence({ shown, trusted: validation.trusted, reserved: aiUsage.reserved });
     if (persist.cache && cacheKey) await deps.cache.set(cacheKey, JSON.stringify({ message: answerText, sources }), settings.cacheTtlSeconds);
-    await settle(persist.countUsage, answerText);
+    await settle(persist.countUsage);
     await store.saveTurn({ sessionId, patientId, startedAt, question: scrubbedMessage, ...(persist.saveAnswer ? { answer: answerText } : {}), intent, cached: false });
 
     const responseTimeMs = Date.now() - startedAt;

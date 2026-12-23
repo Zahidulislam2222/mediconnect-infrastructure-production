@@ -1,7 +1,7 @@
 # ============================================================================
 # MediConnect IaC Migration — Status Tracker
 # ============================================================================
-# This is the SINGLE SOURCE OF TRUTH for migration progress.
+# History of the migration up to 2026-12-04. What runs now: docs/RELEASE-STATUS.md.
 # Agents MUST update this file (not just memory) after completing work.
 # Run `bash verify_migration.sh` to verify claims in this file.
 # ============================================================================

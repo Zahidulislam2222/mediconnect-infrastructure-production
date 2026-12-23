@@ -1,6 +1,7 @@
 // T8-50: an EHR upload link is issued only for allowlisted content types, and binds the declared type (and the size,
 // when the client states it) into the signature, so S3 refuses a different or larger upload. Presigning is local:
 // fake credentials, no network request.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

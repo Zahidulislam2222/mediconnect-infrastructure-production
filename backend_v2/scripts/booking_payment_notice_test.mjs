@@ -1,11 +1,13 @@
 // F3 (memory/followups-2-acceptance-20260926.md): payment notices go to the decrypted email on the patient profile,
 // never to a field no writer sets; a notice that cannot be addressed is logged and never breaks the webhook.
 // Genuinely signed local test events and an in-memory DynamoDB double; no provider requests.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import { holds } from './fixtures/dynamodb-conditions.mjs';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { readFile } from 'node:fs/promises';
+import { providerRefunds } from './fixtures/provider-refunds.mjs';
 for (const line of (await readFile(new URL('../.env.example', import.meta.url), 'utf8')).split(/\r?\n/)) {
   const match = line.match(/^([A-Z][A-Z0-9_]*)=(.*)$/);
   if (match) process.env[match[1]] = /^(TABLE_|DYNAMO_TABLE)/.test(match[1])
@@ -32,8 +34,8 @@ const PATIENT_EMAIL = 'patient@example.test';
 const rowKey = (table, key) => `${table}|${JSON.stringify(Object.entries(key).sort())}`;
 function apply(item, expression, names = {}, values = {}) {
   const [set, remove] = expression.split(/\sREMOVE\s+/i);
-  if (remove) { apply(item, set, names, values); return apply(item, `REMOVE ${remove}`); }
-  if (/^REMOVE\s/i.test(expression)) { for (const name of expression.replace(/^REMOVE\s+/i, '').split(',')) delete item[name.trim()]; return; }
+  if (remove) { apply(item, set, names, values); return apply(item, `REMOVE ${remove}`, names); }
+  if (/^REMOVE\s/i.test(expression)) { for (const name of expression.replace(/^REMOVE\s+/i, '').split(',').map(one => one.trim())) delete item[names[name] ?? name]; return; }
   for (const assignment of expression.replace(/^SET\s+/i, '').split(',')) {
     const [target, source] = assignment.split('=').map(s => s.trim());
     if (!/^:\w+$/.test(source)) throw new Error(`Test double cannot apply update: ${assignment}`);
@@ -55,8 +57,8 @@ function harness({ profile = { email: `phi:kms:${PATIENT_EMAIL}` }, failDecrypt 
   mock.method(logger, 'safeLog', () => {});
   mock.method(audit, 'writeAuditLog', async () => {});
   const revenue = mock.method(billing, 'pushRevenueToBigQuery', async () => {}), refunds = [];
-  const { createStripeClient } = provider;
-  mock.method(provider, 'createStripeClient', key => { const client = createStripeClient(key); mock.method(client.refunds, 'create', async (body, options) => { refunds.push([body.payment_intent, options.idempotencyKey]); return refund(options.idempotencyKey); }); return client; });
+  const { createStripeClient } = provider, payment = providerRefunds();
+  mock.method(provider, 'createStripeClient', key => { const client = createStripeClient(key); mock.method(client.refunds, 'list', payment.list); mock.method(client.refunds, 'create', async (body, options) => { refunds.push([body.payment_intent, options.idempotencyKey]); return refund(options.idempotencyKey); }); return client; });
   mock.method(billing, 'pushAppointmentToBigQuery', async () => {});
   mock.method(notifications, 'sendNotification', async notice => { notices.push(notice); });
   mock.method(kms, 'decryptPHI', async (fields, keyRegion) => {
@@ -100,6 +102,7 @@ function harness({ profile = { email: `phi:kms:${PATIENT_EMAIL}` }, failDecrypt 
   const stripe = new Stripe('sk_test_key');
   let sequence = 0;
   async function deliver(type, object, created) {
+    payment.observe(type, object);
     const payload = JSON.stringify({ id: `evt_test_${++sequence}`, object: 'event', api_version: '2023-10-16', type, created: created ?? 1772323200 + sequence, data: { object } });
     const signature = stripe.webhooks.generateTestHeaderString({ payload, secret: WEBHOOK_SECRET });
     const result = { status: 200 };
@@ -109,7 +112,7 @@ function harness({ profile = { email: `phi:kms:${PATIENT_EMAIL}` }, failDecrypt 
     return result;
   }
   const notLogged = () => errors.mock.calls.some(call => /not notified/i.test(String(call.arguments[0])));
-  return { deliver, notices, decryptRegions, notLogged, refunds, revenue: () => revenue.mock.calls, errors: () => errors.mock.calls.map(call => String(call.arguments[0])), bill: () => get(BILLS, { billId: 'test-bill' }), visit: () => get(APPOINTMENTS, { appointmentId: 'test-apt' }) };
+  return { payment, deliver, notices, decryptRegions, notLogged, refunds, revenue: () => revenue.mock.calls, errors: () => errors.mock.calls.map(call => String(call.arguments[0])), bill: () => get(BILLS, { billId: 'test-bill' }), visit: () => get(APPOINTMENTS, { appointmentId: 'test-apt' }) };
 }
 
 // EU differs from the default AWS_REGION, so the decrypt region comes from the event's own metadata.
@@ -187,7 +190,7 @@ test('a refund of a payment without a visit that fails later adds no income, and
     assert.deepEqual([h.revenue().length, h.bill().status, h.bill().refundedAmountMinor], [0, 'PAID', undefined]);
     assert.ok(h.errors().some(text => /a person must return the money/.test(text)));
     assert.equal((await h.deliver('charge.refunded', refunded)).status, 200, 'the refund made by hand');
-    assert.equal((await h.deliver('refund.updated', failed)).status, 200, 'the old failure, delivered again');
+    h.payment.follow = false; assert.equal((await h.deliver('refund.updated', failed)).status, 200, 'the old failure, delivered again');
     assert.deepEqual([h.bill().status, h.revenue().length], ['REFUNDED', 0]);
   } finally { mock.restoreAll(); }
 });
@@ -232,10 +235,10 @@ test('a refund without a visit that fails before its own event arrives, or fails
   try {
     const h = harness({ bill: { status: 'PAID', paymentIntentId: 'pi_test', reviewReason: 'BOOKING_NOT_SAVED' }, withoutVisit: true });
     const failed = (id, created) => ({ id, object: 'refund', amount: 5000, status: 'failed', payment_intent: 'pi_test', metadata: paid.metadata, created });
-    assert.equal((await h.deliver('refund.failed', failed('re_1', 1000), 1300)).status, 200);
+    assert.equal((await h.deliver('refund.failed', failed('re_1', 1000), 1300)).status, 200); h.payment.follow = false;
     assert.equal((await h.deliver('charge.refunded', refunded, 1001)).status, 200, 'the older event, delivered later');
     assert.deepEqual([h.bill().status, h.bill().refundedAmountMinor], ['PAID', undefined]);
-    assert.equal((await h.deliver('charge.refunded', refunded, 2001)).status, 200, 'refunded again by hand'); assert.equal(h.bill().status, 'REFUNDED');
+    h.payment.follow = true; assert.equal((await h.deliver('charge.refunded', refunded, 2001)).status, 200, 'refunded again by hand'); assert.equal(h.bill().status, 'REFUNDED');
     assert.equal((await h.deliver('refund.failed', failed('re_2', 2000), 2300)).status, 200, 'that one fails too');
     assert.deepEqual([h.bill().status, h.bill().refundedAmountMinor, h.revenue().length], ['PAID', undefined, 0]);
   } finally { mock.restoreAll(); }

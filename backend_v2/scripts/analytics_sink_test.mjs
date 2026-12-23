@@ -1,5 +1,6 @@
 // Analytics through free BigQuery load jobs (memory/bigquery-load-20261204/ACCEPTANCE.md B1–B5 and the fresh-review
 // findings D1–D7). Runs against the built services, which compile the shared modules. Local doubles only.
+import './fixtures/no-cloud.mjs';
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

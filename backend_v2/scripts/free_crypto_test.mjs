@@ -1,6 +1,7 @@
 // Field encryption and prescription signing without paid KMS keys (memory/kms-replacement-20261204/ACCEPTANCE.md
 // A1–A5 and the fresh-review findings). Runs against the built doctor-service, which compiles the shared modules.
 // Keys are cached per parameter path and region, so every scenario gets its own parameter paths.
+import './fixtures/no-cloud.mjs';
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

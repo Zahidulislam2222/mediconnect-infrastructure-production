@@ -85,6 +85,8 @@ export const createShift = catchAsync(async (req: Request, res: Response) => {
     res.status(201).json({ message: "Shift created", shiftId });
 });
 
+const byNewest = <T extends { createdAt?: string }>(rows: T[]): T[] => rows.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+
 /**
  * The newest rows with these values. Every page is read before the list is cut: a Limit on the scan would pick arbitrary
  * rows before the filter, and the live tables have no index for these fields (found 2026-12-23).
@@ -99,7 +101,7 @@ async function newestRows(docClient: Parameters<typeof allItems>[0], TableName: 
             ExpressionAttributeValues: Object.fromEntries(wanted.map(([, value], i) => [`:f${i}`, value])),
         }),
     }));
-    return rows.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')).slice(0, limit);
+    return byNewest(rows).slice(0, limit);
 }
 
 export const getShifts = catchAsync(async (req: Request, res: Response) => {
@@ -110,16 +112,16 @@ export const getShifts = catchAsync(async (req: Request, res: Response) => {
     const { staffId, department } = req.query;
 
     if (staffId) {
-        const response = await docClient.send(new QueryCommand({
+        // The index has no sort key, so a Limit would pick arbitrary shifts: every page is read, then the newest 50 are kept.
+        const shifts = await allItems(docClient, ExclusiveStartKey => new QueryCommand({
             TableName: TABLE_SHIFTS,
             IndexName: "StaffIndex",
             KeyConditionExpression: "staffId = :sid",
             ExpressionAttributeValues: { ":sid": staffId },
-            ScanIndexForward: false,
-            Limit: 50,
+            ExclusiveStartKey,
         }));
 
-        return res.json({ shifts: response.Items || [] });
+        return res.json({ shifts: byNewest(shifts).slice(0, 50) });
     }
 
     res.json({ shifts: await newestRows(docClient, TABLE_SHIFTS, { department }, 100) });

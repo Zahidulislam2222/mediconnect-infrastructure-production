@@ -4,6 +4,7 @@
 // then proves nothing), and a key or an index that the table does not have (the live table would refuse the request). Added 2026-12-23: prescribing, lab reports, HL7, patient search and bulk
 // export had no such check. Not covered: routes defined in a service's index.ts (health, the signed payment webhook, the
 // emergency-first symptom route) and the Python services, which have their own tests.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -14,7 +15,7 @@ for (const line of readFileSync(new URL('../.env.example', import.meta.url), 'ut
   const match = line.match(/^([A-Z][A-Z0-9_]*)=(.*)$/);
   if (match) process.env[match[1]] = /^(TABLE_|DYNAMO_TABLE)/.test(match[1]) ? `test-${match[1].toLowerCase()}` : match[2] || `test-${match[1].toLowerCase()}`;
 }
-// The live names, so that every request can be held against the recorded keys of its table. Nothing leaves this process.
+// The live names, so that every request can be held against the recorded keys of its table. Nothing leaves this computer (fixtures/no-cloud.mjs).
 Object.assign(process.env, JSON.parse(readFileSync(new URL('./fixtures/live-table-settings.json', import.meta.url), 'utf8')).settings, { // and those the recorded releases did not set yet
   TABLE_DOCTORS: 'mediconnect-doctors', DYNAMO_TABLE_PATIENTS: 'mediconnect-patients', TABLE_DOCTOR_PAYOUTS: 'mediconnect-doctor-payouts', TABLE_CLINICAL_NOTES: 'mediconnect-clinical-notes',
   TABLE_SCHEDULES: 'mediconnect-doctor-schedules', TABLE_SHIFTS: 'mediconnect-staff-shifts', TABLE_TASKS: 'mediconnect-staff-tasks', TABLE_ANNOUNCEMENTS: 'mediconnect-staff-announcements' });
@@ -193,7 +194,11 @@ for (const [service, { routers }] of Object.entries(SERVICES)) {
     mock.method(audit, 'writeAuditLog', async () => undefined);
     mock.method(crypto, 'encryptPHI', async fields => ({ ...fields })); mock.method(crypto, 'decryptPHI', async fields => ({ ...fields }));
     mock.method(require('./dist/shared/event-bus.js'), 'publishEvent', async (...event) => { outbound.push(event); });
-    mock.method(require('./dist/shared/notifications.js'), 'sendNotification', async (...message) => { outbound.push(message); });
+    // Not every service compiles the notifications, and the video controller builds its meeting clients itself.
+    if (existsSync(new URL(`../${service}-service/dist/shared/notifications.js`, import.meta.url))) mock.method(require('./dist/shared/notifications.js'), 'sendNotification', async (...message) => { outbound.push(message); });
+    if (service === 'communication') for (const client of [require('@aws-sdk/client-chime-sdk-meetings').ChimeSDKMeetingsClient, require('@aws-sdk/client-chime-sdk-media-pipelines').ChimeSDKMediaPipelinesClient]) {
+      mock.method(client.prototype, 'send', async command => { outbound.push([command.constructor.name, command.input]); return { Meeting: { MeetingId: 'test-meeting' }, Attendee: { AttendeeId: 'test-attendee' } }; });
+    }
     globalThis.fetch = async url => { outbound.push(['fetch', String(url)]); throw new Error('test: no network'); };
     const app = express(); app.use(express.json());
     const routes = [];

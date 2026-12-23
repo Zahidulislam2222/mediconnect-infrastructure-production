@@ -3,6 +3,7 @@
 // schedule save, the patient list still showed them, and the booking failed at payment with 404. These tests run the
 // real handlers over a fake table: unchanged identity fields keep the approval, real changes still suspend, and the
 // patient list holds only bookable (APPROVED) doctors, across Scan pages.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

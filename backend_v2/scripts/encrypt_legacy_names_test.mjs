@@ -1,6 +1,7 @@
 // T8-84: scripts/ops/encrypt_legacy_names.mjs against an in-memory DynamoDB double and a fake encrypter. No AWS call:
 // the client, encrypter and table names are injected. Checks the dry-run default, conditional writes, skips, counts-only
 // output, paging, idempotency and that plain text is never written back.
+import './fixtures/no-cloud.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

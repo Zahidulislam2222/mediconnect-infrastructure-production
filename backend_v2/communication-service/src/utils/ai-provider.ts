@@ -275,7 +275,10 @@ export const defaultProviderDependencies: ProviderDependencies = {
 /** Per-request record of whether any model attempt reserved on a ledger (the chatbot counts such turns; review 3 #2). */
 export interface AiTurnUsage {
     reserved: boolean;
-    /** What the turn cost, in input tokens: output counts at its price, and a call of unknown outcome at its reservation. */
+    /**
+     * What the answered calls of the turn cost, in input tokens: output and cache writes count at their price. A call that failed
+     * costs the person nothing, or one outage would use up a whole day; the service's own ledger keeps its full reservation.
+     */
     tokens?: number;
 }
 
@@ -287,11 +290,15 @@ export function runAiTurn<T>(usage: AiTurnUsage, work: () => Promise<T>): Promis
 }
 
 /** Marks the current request as having reserved on a ledger (no-op outside runAiTurn). */
-export function markAiReservation(tokens = 0): void {
+export function markAiReservation(): void {
     const usage = turnUsage.getStore();
-    if (!usage) return;
-    usage.reserved = true;
-    if (tokens) usage.tokens = (usage.tokens ?? 0) + tokens;
+    if (usage) usage.reserved = true;
+}
+
+/** Adds what an answered call cost to the current request (no-op outside runAiTurn). */
+export function addAiCost(tokens: number): void {
+    const usage = turnUsage.getStore();
+    if (usage) usage.tokens = (usage.tokens ?? 0) + tokens;
 }
 
 /**
@@ -389,7 +396,7 @@ export class AIProvider {
                 safeLog(`AI ${this.purpose} call or spend cap reached; no model call made`);
                 throw new AIUnavailableError();
             }
-            markAiReservation(reserveMicroUsd / runtime.inputMicroUsdPerToken);
+            markAiReservation();
 
             let message: Anthropic.Message;
             const startedAt = Date.now();
@@ -428,9 +435,11 @@ export class AIProvider {
                 const plainInput = usage.input_tokens + (usage.cache_read_input_tokens ?? 0);
                 const actual = Math.ceil((plainInput + cacheWrite * runtime.cacheWritePriceMultiplier) * runtime.inputMicroUsdPerToken
                     + usage.output_tokens * runtime.outputMicroUsdPerToken);
+                addAiCost(actual / runtime.inputMicroUsdPerToken);
                 await this.settle(runtime, reservation, plainInput + cacheWrite, usage.output_tokens, actual);
             } else {
                 safeError(`AI ${attempt.provider.name} answer carried no token usage; full reservation kept`);
+                addAiCost(reserveMicroUsd / runtime.inputMicroUsdPerToken);
             }
             if (!ANSWER_STOP_REASONS.has(message?.stop_reason ?? '') || !Array.isArray(message.content)) {
                 safeLog(`AI answer withheld: stop_reason ${message?.stop_reason} (${attempt.provider.name})`);
@@ -449,8 +458,6 @@ export class AIProvider {
 
     /** Settles a reservation to the actual cost; waits at most settleTimeoutMs. On failure the reservation stays. */
     private async settle(runtime: ProviderRuntime, reservation: Reservation, inputTokens: number, outputTokens: number, actual: number) {
-        const usage = turnUsage.getStore();
-        if (usage?.tokens) usage.tokens += (actual - reservation.reserveMicroUsd) / runtime.inputMicroUsdPerToken;
         let timer: NodeJS.Timeout | undefined;
         const timeout = new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), runtime.settleTimeoutMs); });
         try {
