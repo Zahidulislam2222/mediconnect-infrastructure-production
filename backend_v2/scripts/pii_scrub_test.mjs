@@ -153,3 +153,13 @@ test('review of a80a78d (N3): a phone number stays a phone number after a word l
   const visit = `Doctor: Hello Maria Garcia. ${'The cough is better. '.repeat(2000)}The end.`, clean = scrubUserText(visit, null);
   assert.ok(clean.endsWith('The end.') && !clean.includes('Garcia'), 'a long visit is not cut'); assert.ok(scrubUserText(visit).endsWith('[TRUNCATED]'));
 });
+
+// Evaluation run 5: two of ten private details reached the model.
+test('run 5: a name after a sign without its apostrophe, and German addresses with other street endings or after "ich wohne"', () => {
+  for (const [text, ...secrets] of [['my names zelda quimby and i need help', 'zelda', 'quimby'], ['hi im called orla finnegan, can you help', 'orla', 'finnegan'], ['je mappelle odile vernier', 'odile', 'vernier'],
+    ['Ich wohne im Birkenstieg 7 in Musterstadt.', 'Birken', '7'], ['Meine Adresse: Lindenpfad 3b', 'Linden', '3b'], ['Ahornchaussee 112, bitte', 'Ahorn', '112'], ['Ich wohne Am Alten Markt 9', 'Alten', '9'], ['ich wohne in der Kehre 14', 'Kehre', '14'], ['Wir wohnen Auf dem Hügel 21a', 'Hügel', '21a']]) {
+    const scrubbed = scrubUserText(text); for (const secret of secrets) assert.ok(!scrubbed.includes(secret), `${text} -> ${scrubbed}`); assert.equal(scrubUserText(scrubbed), scrubbed);
+  }
+  for (const text of ['my names not shown on the invoice', 'my names are wrong', 'my names spelled wrong', 'my names missing', "i'm called back by the doctor when?", 'im called in for a visit', 'Ich wohne in Berlin 12 Jahre', 'Ich wohne seit 12 Jahren hier', 'Der Kniewinkel 90 Grad', 'Fragebogen 2 ausfüllen', 'Faktor 8 im Blut',
+    'Stuhlgang 3 mal am Tag', 'Ich wohne 12 km entfernt', 'Kann ich im Raum 3 warten?']) assert.equal(scrubUserText(text), text);
+});

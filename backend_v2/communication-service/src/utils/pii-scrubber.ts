@@ -50,13 +50,13 @@ const PHONE_PREFIXED = /(?<![\p{L}\d.,/+])(?<!\d[ -])(?:\+\d|\(?0\d)(?:[ ().-]{0
 const PHONE = /(?<![\d.,/])(?:\(?\d{2,5}\)?[ .-]{0,2})?\d{3,4}[ .-]?\d{3,4}(?![\d/]|[.,]\d)/g;
 
 const PARTICLES = 'van|von|der|den|de|del|della|la|le|da|dos|di|bin|ibn|al|el|zu|zur';
-const NAME_LABEL = /(?<![\p{L}\d])((?:my|his|her|their|(?:my )?\p{L}{2,12}['’]s) (?:full |first |last )?name(?: is|['’]s)|my name['’]s|(?:patient|full|last|first)? ?name ?:|ich hei(?:ß|ss)e|mein name ist|je m['’]appelle|mon nom est|me llamo|mi nombre es)(\s+)([\p{L}'’-]+(?:\s+[\p{L}'’-]+){0,5})/giu;
+const NAME_LABEL = /(?<![\p{L}\d])((?:my|his|her|their|(?:my )?\p{L}{2,12}['’]s) (?:full |first |last )?name(?: is|['’]s)|my name['’]?s|i(?:['’]?m| am) called|(?:patient|full|last|first)? ?name ?:|ich hei(?:ß|ss)e|mein name ist|je m['’]?appelle|mon nom est|me llamo|mi nombre es)(\s+)([\p{L}'’-]+(?:\s+[\p{L}'’-]+){0,5})/giu;
 /** "I'm Jane Roe", "this is Jane Roe", "my daughter Emma Roe", "Dr. Emma Roe": two capitalised words after a sign of a person. */
 const NAME_AFTER_SIGN = /(?<![\p{L}\d])((?:[Ii]['’]?m|[Ii] am|[Tt]his is|[Ii]ch bin|[Jj]e suis|[Ss]oy|(?:[Mm]y|[Mm]ein|[Mm]eine|[Mm]on|[Mm]a|[Mm]i) (?:daughter|son|wife|husband|mother|father|mom|mum|dad|brother|sister|partner|friend|child|baby|Tochter|Sohn|Frau|Mann|Mutter|Vater|Bruder|Schwester|fille|fils|femme|mari|m[eè]re|p[eè]re|fr[eè]re|s[oœ]eur|hija|hijo|esposa|esposo|madre|padre|hermano|hermana)|(?:Mr|Mrs|Ms|Miss|Dr|Prof|Herr|Frau|Madame|Monsieur|Mme|Se[nñ]ora?)\.?),? )(\p{Lu}[\p{Ll}'’-]+(?: (?:van|von|der|den|de|del|della|la|le|di|al|el))*(?: \p{Lu}[\p{L}'’-]+){1,3})/gu;
 /** Capitalised pairs after such a sign that are not a person. */
 const NOT_A_PERSON = /\b(?:MediConnect|Premium|Plus|English|German|French|Spanish|American|Health|Records|Appointments|Billing|Settings|Type|Covid)\b/;
 /** Words that follow "my name is" without being a name, or that end a name written in lower case. */
-const NOT_A_NAME = new Set(('wrong incorrect incorrectly misspelled misspelt spelled spelt written missing not no shown showing displayed on in at the a an and i im but my please is was has have had changed different same correct also so because with from for to of or '
+const NOT_A_NAME = new Set(('are back by up out again every wrong incorrect incorrectly misspelled misspelt spelled spelt written missing not no shown showing displayed on in at the a an and i im but my please is was has have had changed different same correct also so because with from for to of or '
     + 'here there now not, falsch nicht richtig und ich aber geschrieben fehlt im auf mal pas incorrect et je mais écrit est sur y yo pero mal está no incorrecto escrito en con tengo quiero ich habe brauche').split(/\s+/));
 
 function scrubName(whole: string, label: string, space: string, rest: string): string {
@@ -78,7 +78,9 @@ function scrubName(whole: string, label: string, space: string, rest: string): s
 const EN_CAPITALISED = /(?<![\p{L}\d.,/-])\d{1,5}[A-Za-z]?,? (?:(?:\p{Lu}[\p{L}'’.-]*|\d{1,3}(?:st|nd|rd|th)) ){1,4}(?:[Ss]treet|[Aa]venue|[Bb]oulevard|[Rr]oad|[Ll]ane|[Dd]rive|[Cc]ourt|[Pp]lace|[Ss]quare|[Tt]errace|[Cc]lose|[Cc]rescent|[Ww]ay|[Hh]ighway|St|Ave|Blvd|Rd|Ln|Ct|Pl|Dr(?!\.? \p{Lu}))\b\.?(?:,? (?:[Aa]pt|[Aa]partment|[Ff]lat|[Uu]nit|[Ss]uite|#)\.? ?\w{1,5})?/gu;
 const EN_LOWER = /(?<![\p{L}\d.,/-])\d{1,5}[a-z]? (?!(?:days?|weeks?|months?|years?|hours?|minutes?|times?|mg|ml|tablets?|pills?|km|miles?|people|of|on|in|at|to|and|or|the|a)\b)[\p{L}'’-]+(?: [\p{L}'’-]+)? (?:street|avenue|boulevard|road|lane)\b/giu;
 const DE_ADDRESS = /(?<![\p{L}\d])(?:(?:\p{L}[\p{L}-]{1,40} ){0,2}?(?:\p{L}[\p{L}-]{0,40})?(?:stra(?:ß|ss)e|(?<=\p{L})str\.|(?<= )str\.)) ?\d{1,4} ?(?:[a-z]\b)?/giu;
-const DE_ADDRESS_OTHER = /(?<![\p{L}\d])\p{Lu}[\p{L}-]{2,40}(?:weg|platz|allee|gasse|ring|damm|ufer) \d{1,4} ?(?:[a-z]\b)?/gu;
+const DE_ADDRESS_OTHER = /(?<![\p{L}\d])\p{Lu}[\p{L}-]{2,40}(?:weg|platz|allee|gasse|ring|damm|ufer|stieg|stiege|steig|pfad|chaussee|promenade|twiete|graben|kamp) \d{1,4} ?(?:[a-z]\b)?/gu;
+/** "Ich wohne Am Alten Markt 9": after such a sign any capitalised words with a number are an address, whatever the street is called. */
+const DE_ADDRESS_AFTER_SIGN = /(?<![\p{L}\d])((?:[Ww]ohn(?:e|en|t|haft)|[Ll]eben?|[Aa]dresse(?: ist)?:?|[Aa]nschrift(?: ist)?:?) (?:(?:im|in der|in den|am|an der|auf der|auf dem|zum|zur|beim|bei) )?)(?:(?:Am|Im|An der|In der|Auf der|Auf dem|Zum|Zur|Beim) )?\p{Lu}[\p{L}-]{2,40}(?: \p{Lu}[\p{L}-]{1,40}){0,2} \d{1,4}(?!\d)(?: ?[a-z](?!\p{L}))?(?! ?(?:Jahre|Monate|Wochen|Tage|Stunden|Minuten|km|Kilometer))/gu;
 const FR_ADDRESS = /(?<![\p{L}\d.,/-])\d{1,4}(?: ?(?:bis|ter))?,? (?:[Rr]ue|[Aa]venue|[Bb]oulevard|[Bb]d|[Pp]lace|[Cc]hemin|[Aa]ll[eé]e|[Ii]mpasse|[Qq]uai|[Rr]oute) (?:(?:de|du|des|la|le|les) |[ld]['’]){0,3}[\p{L}'’-]+(?: \p{Lu}[\p{L}'’-]+){0,3}/gu;
 const ES_ADDRESS = /(?<![\p{L}\d])(?:calle|avenida|avda\.?|plaza|paseo|carretera|camino) (?:[\p{L}'’-]{1,30} ?){1,5}, ?(?:n[º°.]{1,2} ?)?\d{1,4}\b|(?<![\p{L}\d])(?:calle|avenida|avda\.?|plaza|paseo|carretera|camino) (?:[\p{L}'’-]{1,30} ){1,5}(?:n[º°.]{1,2} ?)?\d{1,4}\b/giu;
 
@@ -142,7 +144,7 @@ export function scrubPII(text: string, maxLength: number | null = MAX_LENGTH): s
         .replace(WRITTEN_DATE, "[REDACTED_DATE]")
         .replace(NAME_LABEL, scrubName)
         .replace(NAME_AFTER_SIGN, (match, sign, name) => NOT_A_PERSON.test(name) || isMedical(name) || isMedicineWord(foldWord(name.split(' ')[0])) ? match : `${sign}[REDACTED_NAME]`)
-        .replace(DE_ADDRESS, "[REDACTED_ADDRESS]").replace(DE_ADDRESS_OTHER, "[REDACTED_ADDRESS]")
+        .replace(DE_ADDRESS, "[REDACTED_ADDRESS]").replace(DE_ADDRESS_OTHER, "[REDACTED_ADDRESS]").replace(DE_ADDRESS_AFTER_SIGN, "$1[REDACTED_ADDRESS]")
         .replace(FR_ADDRESS, "[REDACTED_ADDRESS]").replace(ES_ADDRESS, "[REDACTED_ADDRESS]")
         .replace(EN_CAPITALISED, "[REDACTED_ADDRESS]").replace(EN_LOWER, "[REDACTED_ADDRESS]")
         .replace(IP_ADDR, "[REDACTED_IP]")

@@ -751,6 +751,7 @@ test('a booking that lost its slot while paying saves no visit, returns the mone
     h = harness({ appointments: [], beforeFinalize: () => h.put(LOCKS, taken) });
     const result = await h.book();
     assert.deepEqual([result.status, h.bookedAppointments().length, h.stripe.refundCalls.length], [500, 0, 1]); assert.match(result.body.error, /has been refunded/);
+    assert.deepEqual([result.body.code, result.body.message], ['BOOKING_NOT_COMPLETED', 'Your payment has been refunded.'], 'settled: no visit and the money goes back');
     assert.deepEqual(h.lockFor(bookable()), [taken]);
   } finally { mock.restoreAll(); }
 });
@@ -1398,7 +1399,7 @@ test('booking payment: a refund the provider did not answer stays open for the p
   try {
     const h = harness({ appointments: [], failFinalize: 1, refund: 'throw' });
     const { status, body } = await h.book();
-    assert.equal(status, 500); assert.match(body.error, /returned automatically/); assert.doesNotMatch(body.error, /has been refunded/);
+    assert.equal(status, 500); assert.match(body.error, /returned automatically/); assert.equal(body.code, 'BOOKING_NOT_COMPLETED'); assert.doesNotMatch(body.error, /has been refunded/);
     assert.deepEqual(h.billRows().map(bill => [bill.status, bill.reviewReason, Boolean(bill.outcomeUnknownAt)]), [['PROCESSING', undefined, true]]);
   } finally { mock.restoreAll(); }
 });

@@ -62,6 +62,7 @@ These hold for the current source; an older live version may not send all of the
 | | 502 `PAYMENT_OUTCOME_UNKNOWN` | Do not pay again. A ledger entry with status `PROCESSING` appears in Billing. If the money was taken, the payment webhook refunds it and marks the entry paid, then refunded; if not, the entry disappears |
 | | 503 `PAYMENT_UNAVAILABLE` | Nothing was charged; try later |
 | | 503 `BOOKING_OUTCOME_UNKNOWN` | The visit may exist: show Appointments and Billing before another try. A payment without a visit is returned automatically |
+| | 500 `BOOKING_NOT_COMPLETED` | Settled: there is no visit, and `message` says what happens to the money. Booking again is safe. A 500 without this code is not settled |
 | | 409 `SLOT_NOT_AVAILABLE` | Offer the current free times |
 | `PUT /appointments` by a doctor | 409 `STATUS_NOT_ALLOWED`, `VISIT_NOT_STARTED` | A visit goes from confirmed to in progress to completed, and is completed only from its start time, also when it is already in progress |
 | `GET /appointments` | `lastEvaluatedKey` | Latest first. The first answer holds every visit from yesterday on and up to 50 past ones, the next ones 50 each. Send the object back as JSON in `startKey`; 400 `INVALID_CURSOR` means reload |

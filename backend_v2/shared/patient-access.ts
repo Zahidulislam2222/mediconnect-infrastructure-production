@@ -63,7 +63,10 @@ export async function isPatientRecordOpen(db: { send(command: GetCommand): Promi
   return profile.Item?.isIdentityVerified === true && (!['IN_PROGRESS', 'RETRY_REQUIRED', 'COMPLETED'].includes(erasure?.state) || waitsForRefund(erasure));
 }
 
-/** Stopped at the owed refund with only the subscription ended: the record is still whole. */
+/**
+ * Stopped at the owed refund, and only the subscription is finished. Visits may already be cancelled when an earlier run stopped
+ * among them; nothing else of the record is gone yet, and that stage starts again from the beginning.
+ */
 const waitsForRefund = (erasure: Record<string, any> | undefined): boolean => erasure?.state === 'RETRY_REQUIRED'
   && erasure.failedStage === 'refund-owed' && Array.isArray(erasure.completed) && erasure.completed.every((stage: string) => stage === 'subscription');
 

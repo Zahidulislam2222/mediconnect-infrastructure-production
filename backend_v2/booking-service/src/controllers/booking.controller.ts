@@ -642,7 +642,8 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
             : compensationRefund === "ISSUED" ? "Your payment has been refunded."
             : compensationRefund === "PENDING" ? "A refund of your payment has been requested and is being processed."
             : "Your booking was not completed and the automatic refund did not go through. Support will refund your payment.";
-        res.status(500).json({ error: `System Error. ${outcome}` });
+        // The code tells a client that this is settled: there is no visit, and the money is on its way back or was never taken.
+        res.status(500).json({ code: 'BOOKING_NOT_COMPLETED', error: `System Error. ${outcome}`, message: outcome });
     }
 });
 
