@@ -28,7 +28,7 @@ Read from the hosting platforms on 2026-12-23 unless a date is given.
 | 3. Booking, billing and pharmacy | Earlier version live; current version built | Release, then the sandbox payment journeys on the live system |
 | 4. Identity, privacy and clinical data | Earlier version live; current version built | Release, one complete live erasure, signed-in checks in both regions |
 | 5. Content operations | Built and rehearsed against a copy | Backup, restore and upgrade on the server |
-| 6. Assistant and symptom checker | Earlier version live; current version in review | Review, release, live check |
+| 6. Assistant and symptom checker | Earlier version live; current version reviewed. On 150 questions it had not seen, 136 answers passed the automatic grading, including all 48 on emergencies and self-harm (2026-12-23) | Release, live check, clinical review of the emergency texts before real patients |
 | 7. Integrated journeys | Tested on a local copy of the whole platform with synthetic accounts (that tooling is kept by the maintainer, not in this repository) | The same journeys on the released version |
 | 8. Security, recovery and handover | In progress | Off-server restore, alert delivery, handover review |
 | 9. Android app | Built | Remaining keyboard tests, device acceptance, signing |
