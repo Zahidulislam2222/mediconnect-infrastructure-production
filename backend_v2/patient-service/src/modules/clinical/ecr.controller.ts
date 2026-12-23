@@ -8,6 +8,7 @@ import { requestJurisdiction } from '../../../../shared/region-context';
 import { Request, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { PutCommand, QueryCommand, GetCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
+import { allItems } from '../../../../shared/patient-data-tables';
 import { getRegionalClient } from '../../../../shared/aws-config';
 import { writeAuditLog } from '../../../../shared/audit';
 import { safeError } from '../../../../shared/logger';
@@ -15,6 +16,8 @@ import { validateUSCore } from '../../../../shared/us-core-profiles';
 import { setting } from '../../../../shared/settings';
 
 const TABLE = setting("TABLE_ECR");
+/** Reports in one list answer. */
+const MAX_LISTED = 50;
 const TABLE_PATIENTS = setting("DYNAMO_TABLE");
 
 const extractRegion = (req: Request): string => requestJurisdiction(req);
@@ -313,7 +316,6 @@ export const listECRs = async (req: Request, res: Response) => {
 
         const params: any = {
             TableName: TABLE,
-            Limit: 50,
         };
 
         if (filterParts.length > 0) {
@@ -321,12 +323,13 @@ export const listECRs = async (req: Request, res: Response) => {
             params.ExpressionAttributeValues = values;
         }
 
-        const { Items = [] } = await db.send(new ScanCommand(params));
+        // Every page is read: a Limit is applied before the filter and would hide reports. The newest ones are returned.
+        const Items = await allItems(db, ExclusiveStartKey => new ScanCommand({ ...params, ExclusiveStartKey }));
 
         // Sort by date descending
         const sorted = Items.sort((a: any, b: any) =>
             new Date(b.reportDate).getTime() - new Date(a.reportDate).getTime()
-        );
+        ).slice(0, MAX_LISTED);
 
         res.json({
             total: sorted.length,

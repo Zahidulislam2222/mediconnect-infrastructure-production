@@ -14,6 +14,7 @@ export function controllerHttpHarness(){
   if(!fixture)return res.sendStatus(404);
   req.user=fixture.fields.user;
   req.params=fixture.fields.params??{};
+  if(fixture.fields.query)req.query=fixture.fields.query;
   try{Promise.resolve(fixture.handler(req,res,next)).catch(next);}catch(error){next(error);}
  });
  app.use((error,req,res,next)=>res.status(500).json({error:error.message}));

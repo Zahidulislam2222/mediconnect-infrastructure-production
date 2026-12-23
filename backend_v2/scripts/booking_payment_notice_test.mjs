@@ -30,6 +30,7 @@ const PATIENT_EMAIL = 'patient@example.test';
 
 const rowKey = (table, key) => `${table}|${JSON.stringify(Object.entries(key).sort())}`;
 function apply(item, expression, names = {}, values = {}) {
+  if (/^REMOVE\s/i.test(expression)) { for (const name of expression.replace(/^REMOVE\s+/i, '').split(',')) delete item[name.trim()]; return; }
   for (const assignment of expression.replace(/^SET\s+/i, '').split(',')) {
     const [target, source] = assignment.split('=').map(s => s.trim());
     if (!/^:\w+$/.test(source)) throw new Error(`Test double cannot apply update: ${assignment}`);
@@ -37,13 +38,13 @@ function apply(item, expression, names = {}, values = {}) {
   }
 }
 
-function harness({ profile = { email: `phi:kms:${PATIENT_EMAIL}` }, failDecrypt = false } = {}) {
+function harness({ profile = { email: `phi:kms:${PATIENT_EMAIL}` }, failDecrypt = false, bill = null, withoutVisit = false } = {}) {
   const rows = new Map();
   const put = (table, key, item) => rows.set(rowKey(table, key), structuredClone({ ...item, ...key }));
   const get = (table, key) => rows.get(rowKey(table, key));
   if (profile) put(PATIENTS, { patientId: 'test-patient' }, profile);
-  put(APPOINTMENTS, { appointmentId: 'test-apt' }, { patientId: 'test-patient', status: 'PENDING_PAYMENT' });
-  put(BILLS, { billId: 'test-bill' }, { referenceId: 'test-apt', patientId: 'test-patient', amount: 50, type: 'BOOKING_FEE', status: 'PENDING' });
+  if (!withoutVisit) put(APPOINTMENTS, { appointmentId: 'test-apt' }, { patientId: 'test-patient', status: 'PENDING_PAYMENT' });
+  put(BILLS, { billId: 'test-bill' }, { referenceId: 'test-apt', patientId: 'test-patient', amount: 50, type: 'BOOKING_FEE', status: 'PENDING', ...bill });
   put(SUBS, { patientId: 'test-patient' }, { stripeSubscriptionId: 'sub_test', status: 'active', planId: 'premium', cycleStart: '2026-01-01T00:00:00.000Z' });
   const notices = [], decryptRegions = [];
   mock.method(aws, 'getSSMParameter', async name => name.includes('webhook') ? WEBHOOK_SECRET : 'sk_test_key');
@@ -78,6 +79,8 @@ function harness({ profile = { email: `phi:kms:${PATIENT_EMAIL}` }, failDecrypt 
           if (!holds(get(spec.TableName, spec.Key), spec.ConditionExpression, spec.ExpressionAttributeNames, spec.ExpressionAttributeValues)) throw Object.assign(new Error('test conditional'), { name: 'TransactionCanceledException' });
         }
       }
+      const missing = input.TransactItems.map(({ Update: spec }) => spec?.TableName === APPOINTMENTS && spec.ConditionExpression && !get(spec.TableName, spec.Key));
+      if (missing.some(Boolean)) throw Object.assign(new Error('test conditional'), { name: 'TransactionCanceledException', CancellationReasons: missing.map(gone => ({ Code: gone ? 'ConditionalCheckFailed' : 'None' })) });
     }
     const updates = kind === 'TransactWriteCommand' ? input.TransactItems.filter(entry => entry.Update).map(entry => entry.Update)
       : kind === 'UpdateCommand' ? [input] : null;
@@ -103,7 +106,7 @@ function harness({ profile = { email: `phi:kms:${PATIENT_EMAIL}` }, failDecrypt 
     return result;
   }
   const notLogged = () => errors.mock.calls.some(call => /not notified/i.test(String(call.arguments[0])));
-  return { deliver, notices, decryptRegions, notLogged };
+  return { deliver, notices, decryptRegions, notLogged, bill: () => get(BILLS, { billId: 'test-bill' }), visit: () => get(APPOINTMENTS, { appointmentId: 'test-apt' }) };
 }
 
 // EU differs from the default AWS_REGION, so the decrypt region comes from the event's own metadata.
@@ -148,5 +151,17 @@ test('payment_intent.succeeded: the bill\'s own patient is notified, not the pat
     const [, , object] = EVENTS_UNDER_TEST[1];
     assert.equal((await h.deliver('payment_intent.succeeded', { ...object, metadata: { ...metadata, patientId: 'test-other-patient' } })).status, 200);
     assert.deepEqual(h.notices.map(n => n.recipientEmail), [PATIENT_EMAIL]);
+  } finally { mock.restoreAll(); }
+});
+
+// Phase 3-4 re-review 2026-12-23 #2: the answer to a booking payment was lost, so the ledger row still says PROCESSING.
+test('a booking payment whose answer was lost is recorded as paid, for review, and its refund creates no visit', async () => {
+  try {
+    const h = harness({ bill: { status: 'PROCESSING', paymentIntentId: 'pi_test' }, withoutVisit: true });
+    const { referenceId: _none, ...sent } = metadata; // the booking's payment carries no reference
+    assert.equal((await h.deliver('payment_intent.succeeded', { ...EVENTS_UNDER_TEST[1][2], metadata: sent })).status, 200);
+    assert.deepEqual([h.bill().status, h.bill().reviewReason, h.bill().paymentIntentId], ['PAID', 'APPOINTMENT_NOT_PAYABLE', 'pi_test']);
+    assert.equal((await h.deliver('charge.refunded', { id: 'ch_test', object: 'charge', amount: 5000, amount_refunded: 5000, refunded: true, currency: 'usd', payment_intent: 'pi_test', metadata: sent })).status, 200);
+    assert.equal(h.bill().status, 'REFUNDED'); assert.equal(h.visit(), undefined);
   } finally { mock.restoreAll(); }
 });

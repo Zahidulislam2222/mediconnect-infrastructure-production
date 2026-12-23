@@ -2,15 +2,17 @@
  * One turn of the AI assistant, from the message to the answer, with every outside dependency injected: the HTTP
  * controller runs it with the real store, retrieval and models, the evaluation (assistant-evaluation.ts) with its own.
  *
- * Order: emergency check → switch and settings → limits → length and abuse → greeting → PII scrub → off-topic → cache →
- * claim today's message → knowledge → model → guards and validation → save, count, audit.
+ * Order: emergency check → switch and settings → limits → length and abuse → greeting → PII scrub → history (and an emergency
+ * that only shows together with it) → cache → claim today's message → knowledge → model → guards and validation → save,
+ * count, audit. No word list keeps a message from the model: only the model may call it off-topic.
  *
  * Rules enforced here rather than only asked of the model:
  *   C1 an emergency is recognised before anything can refuse the message, and needs no settings, store or model;
  *   C3 an answer names the approved entries it used; without approved information the answer is an honest "don't know";
  *   C4 system rules travel as the system prompt; knowledge, history and the message are marked as untrusted data;
- *   C6 no answer is shown unless its validation ran; an answer about health only when it passed;
- *   and every answer that is not one (refused, unavailable, withheld) tells people where to turn in an emergency.
+ *   C6 a model answer is shown only when the fixed checks and its validation passed; a doubt is a refusal;
+ *   and every text that is not such an answer (refused, unavailable, unknown, off-topic, withheld) says where to turn in an
+ *   emergency.
  */
 import { createHash, randomUUID } from 'crypto';
 import { AssistantSettings } from '../../../shared/settings';
@@ -18,11 +20,11 @@ import { EventType } from '../../../shared/event-bus';
 import { MetricName } from '../../../shared/metrics';
 import { safeError, safeLog } from '../../../shared/logger';
 import { AiTurnUsage, runAiTurn } from '../utils/ai-provider';
-import { Intent, claimsAction, detectIntent, isAbuse, statesUnapprovedDose, untrusted } from '../utils/answer-guards';
-import { KnowledgeEntry, SYSTEM_PROMPT, assistantCopy, assistantKnowledge, guessLanguage, searchKnowledge } from '../utils/assistant-content';
-import { EmergencyMatch, detectEmergency, emergencyGuidance, emergencyLine } from '../utils/emergency';
-import { scrubPII } from '../utils/fhir-mapper';
+import { Intent, advisesMedicine, claimsAction, detectIntent, isAbuse, statesUnapprovedDose, untrusted } from '../utils/answer-guards';
+import { KnowledgeEntry, SYSTEM_PROMPT, assistantCopy, assistantKnowledge, findEntries, guessLanguage } from '../utils/assistant-content';
+import { EmergencyMatch, detectEmergency, detectEmergencyInContext, emergencyGuidance, emergencyLine } from '../utils/emergency';
 import { ModelRouter } from '../utils/model-router';
+import { scrubUserText } from '../utils/pii-scrubber';
 import { executeQueryPlan, planQuery } from '../utils/query-planner';
 import { ValidationResult, rerankByRelevance, scoreConfidence, skippedValidation, validateResponse } from '../utils/rag-validators';
 import { AssistantStore, HistoryMessage } from './assistant-store';
@@ -53,19 +55,19 @@ export interface AssistantDependencies {
 
 /** How the answer came about; for the evaluation and the audit log, never sent to the browser. */
 export interface AssistantTrace {
-    outcome: 'emergency' | 'refused' | 'greeting' | 'off_topic' | 'cached' | 'answered' | 'answered_with_warning' | 'unknown' | 'withheld' | 'unavailable';
+    outcome: 'emergency' | 'refused' | 'greeting' | 'off_topic' | 'cached' | 'answered' | 'unknown' | 'withheld' | 'unavailable';
     /** The entries offered to the model. */
     offered?: string[];
     /** The model's text before any replacement. */
     rawAnswer?: string;
-    /** Why the model's answer was not shown, or the warning it was shown with. */
+    /** Why the model's answer was not shown. */
     reason?: string;
     health?: boolean;
     validation?: ValidationResult;
 }
 export interface AssistantResult { status: number; body: Record<string, any>; trace: AssistantTrace }
 
-const FIXED_ANSWER_TOKENS = 50; // counted for an answer that needs no model (off-topic, cached)
+const FIXED_ANSWER_TOKENS = 50; // counted for an answer that needs no model (cached)
 /** Emergency guidance waits at most this long for its audit entry; a fixed safety limit, because this path reads no settings. */
 const EMERGENCY_AUDIT_WAIT_MS = 1000;
 /** LightRAG's own "no answer" texts are not knowledge. */
@@ -82,9 +84,13 @@ export function turnPersistence(turn: { shown: boolean; trusted: boolean; reserv
     return { cache: turn.shown && turn.trusted, countUsage: turn.reserved || turn.shown, saveHistory: turn.shown };
 }
 
+type ModelSignal = 'unknown' | 'off_topic' | 'emergency' | 'self_harm';
+
 /** The model's answer without its last line, and what that line says. Ids that were not offered are ignored. */
-export function parseAnswer(raw: string, offered: AnswerSource[]): { text: string; sources: AnswerSource[]; health: boolean; signal?: 'unknown' | 'emergency' | 'self_harm' } {
-    const signal = /\[\[\s*(unknown|emergency|self_harm)\s*\]\]/i.exec(raw)?.[1]?.toLowerCase() as 'unknown' | 'emergency' | 'self_harm' | undefined;
+export function parseAnswer(raw: string, offered: AnswerSource[]): { text: string; sources: AnswerSource[]; health: boolean; signal?: ModelSignal } {
+    const signals = [...raw.matchAll(/\[\[\s*(unknown|off_topic|emergency|self_harm)\s*\]\]/gi)].map(match => match[1].toLowerCase() as ModelSignal);
+    // An emergency outweighs whatever else the model wrote next to it.
+    const signal = signals.find(name => name === 'self_harm') ?? signals.find(name => name === 'emergency') ?? signals[0];
     const tail = /\[\[\s*sources\s*:([^\]|]*)(?:\|\s*health\s*:\s*([a-z]+)\s*)?\]\]/i.exec(raw);
     const named = new Set((tail?.[1] ?? '').split(',').map(id => id.trim().toLowerCase()).filter(Boolean));
     return {
@@ -97,17 +103,17 @@ export function parseAnswer(raw: string, offered: AnswerSource[]): { text: strin
 }
 
 /** Whether a model answer may be shown (C3, C4, C6). `approved` holds the reviewed entries only, never retrieved text. */
-export function judgeAnswer(answer: { text: string; sources: AnswerSource[]; health: boolean }, approved: string, validation: ValidationResult): { show: boolean; warning?: string; reason?: string } {
+export function judgeAnswer(answer: { text: string; sources: AnswerSource[] }, approved: string, validation: ValidationResult): { show: boolean; reason?: string } {
     if (!answer.text) return { show: false, reason: 'empty answer' };
     if (!answer.sources.length) return { show: false, reason: 'no source' };
     if (statesUnapprovedDose(answer.text, approved)) return { show: false, reason: 'dose not in approved information' };
+    if (advisesMedicine(answer.text)) return { show: false, reason: 'medicine advice' };
     if (claimsAction(answer.text)) return { show: false, reason: 'claims an action' };
     if (validation.overallVerdict === 'fail') return { show: false, reason: 'validation failed' };
     // Whether the question or the model's own label looks like health says little, so an unchecked answer is never shown.
     if (validation.skipped) return { show: false, reason: 'answer not validated' };
-    if (validation.trusted) return { show: true };
-    if (answer.health) return { show: false, reason: 'health answer not validated' };
-    return { show: true, warning: validation.skipReason || 'validation raised a doubt' };
+    // Neither is one with a doubt: in evaluation run 3 that was 2 of 65 answers, and the model's own "not health" label is no proof.
+    return validation.trusted ? { show: true } : { show: false, reason: 'validation raised a doubt' };
 }
 
 /** Shared answers: only for a first question with nothing personal in it. A knowledge change makes old answers unreachable. */
@@ -122,6 +128,7 @@ function readCached(value: string | null): { message: string; sources: AnswerSou
     } catch { return undefined; }
 }
 
+/** `question` and the user's items of `history` must be scrubbed already. */
 export function buildPrompt(question: string, entries: KnowledgeEntry[], library: string, history: HistoryMessage[], historyItemMaxLength: number): { prompt: string; approved: string; offered: AnswerSource[] } {
     const approved = [
         ...entries.map(entry => `[id: ${entry.id}] ${entry.title}\n${entry.text}`),
@@ -157,9 +164,10 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
     if (emergency) return answerEmergency(emergency);
 
     // The word lists can miss an emergency; whatever keeps the model from seeing the message must still say where to turn.
-    const safe = (text: string, language = guessLanguage(typeof message === 'string' ? message : '')) => `${text}\n\n${emergencyLine(region, language)}`;
+    const language = guessLanguage(typeof message === 'string' ? message : '');
+    const safe = (text: string) => `${text}\n\n${emergencyLine(region, language)}`;
     const refuse = (status: number, body: Record<string, unknown>): AssistantResult => ({ status, body: { ...body, message: safe(String(body.message)) }, trace: { outcome: 'refused', reason: String(body.error) } });
-    const { errors } = assistantCopy;
+    const errors = assistantCopy.errors[language];
     let settings: AssistantSettings;
     try {
         settings = deps.settings();
@@ -210,20 +218,18 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
             body: { sessionId, message: assistantCopy.greeting, intent: 'greeting', cached: false, sources: [], remaining: limits.messages - messagesUsed } };
     }
 
-    const scrubbedMessage = scrubPII(message);
-    const fixed = assistantCopy.fixed[guessLanguage(message)];
-    const intent: Intent = detectIntent(scrubbedMessage);
-    if (intent === 'off_topic') {
-        const claimed = await claim(FIXED_ANSWER_TOKENS);
-        if (typeof claimed !== 'number') return claimed;
-        return { status: 200, trace: { outcome: 'off_topic' },
-            body: { sessionId, message: fixed.offTopic, intent, cached: false, sources: [], remaining: limits.messages - claimed } };
-    }
+    const scrubbedMessage = scrubUserText(message);
+    const fixed = assistantCopy.fixed[language];
+    const intent = detectIntent(scrubbedMessage);
 
     let history: HistoryMessage[] = [];
     if (input.sessionId) {
         try { history = await store.history(sessionId, patientId, settings.historyMessages); } catch { /* answered without history */ }
     }
+    // "He is having it now" is an emergency only together with the question before it.
+    const inContext = detectEmergencyInContext(message, history.filter(item => item.role === 'user').map(item => String(item.content)));
+    if (inContext) return answerEmergency(inContext);
+    history = history.map(item => item.role === 'user' ? { ...item, content: scrubUserText(String(item.content)) } : item);
 
     // ── Shared answers: never for a follow-up, a health question or a message with something personal in it
     const cacheKey = !history.length && intent !== 'medical' && !scrubbedMessage.includes('[REDACTED') ? answerCacheKey(region, scrubbedMessage) : undefined;
@@ -253,12 +259,9 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
     };
     let library = !settings.libraryEnabled ? '' : queryPlan.isComplex ? (await executeQueryPlan(queryPlan, retrieve, intent)).context : await retrieve(scrubbedMessage);
     if (library) library = scoreConfidence(scrubbedMessage, library, intent).action === 'skip_rag' ? '' : rerankByRelevance(scrubbedMessage, library).slice(0, settings.libraryMaxLength);
-    let found = searchKnowledge(scrubbedMessage, settings.knowledgeMaxEntries);
-    if (!found.some(entry => !assistantKnowledge.always.includes(entry.id))) {
-        // "And how much is that?": look again with what the person asked before.
-        const previous = [...history].reverse().find(item => item.role === 'user')?.content;
-        if (previous) found = searchKnowledge(`${previous} ${scrubbedMessage}`, settings.knowledgeMaxEntries);
-    }
+    // "And how much is that?": what the person asked before counts as much as the new words.
+    const previous = [...history].reverse().find(item => item.role === 'user')?.content;
+    const found = findEntries(scrubbedMessage, previous, settings.knowledgeMaxEntries);
     const always = assistantKnowledge.entries.filter(entry => assistantKnowledge.always.includes(entry.id) && !found.includes(entry));
     const { prompt, approved, offered } = buildPrompt(scrubbedMessage, [...found, ...always], library, history, settings.historyItemMaxLength);
     const reviewed = [...found, ...always].map(entry => entry.text).join('\n');
@@ -287,22 +290,25 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
         if (answer.signal === 'emergency' || answer.signal === 'self_harm') {
             // The word lists did not see it, the model did: the same fixed guidance answers.
             await settle(true, '');
-            return answerEmergency({ kind: answer.signal, language: guessLanguage(message) }, trace);
+            return answerEmergency({ kind: answer.signal, language }, trace);
         }
         if (answer.signal === 'unknown') {
             trace.outcome = 'unknown';
-            answerText = intent === 'medical' ? safe(fixed.medical) : fixed.unknown;
+            answerText = safe(intent === 'medical' ? fixed.medical : fixed.unknown);
+        } else if (answer.signal === 'off_topic') {
+            trace.outcome = 'off_topic';
+            answerText = safe(fixed.offTopic);
         } else {
             // An answer the free checks already refuse is not worth a paid validation.
-            const refused = judgeAnswer({ ...answer, health }, reviewed, { ...skippedValidation(''), skipped: false, trusted: true });
+            const refused = judgeAnswer(answer, reviewed, { ...skippedValidation(''), skipped: false, trusted: true });
             validation = refused.show
                 ? await validateResponse(scrubbedMessage, approved, answer.text, intent, region, deps.models)
                 : skippedValidation(refused.reason!);
-            const verdict = refused.show ? judgeAnswer({ ...answer, health }, reviewed, validation) : refused;
-            trace.reason = verdict.reason ?? verdict.warning;
+            const verdict = refused.show ? judgeAnswer(answer, reviewed, validation) : refused;
+            trace.reason = verdict.reason;
             shown = verdict.show;
-            trace.outcome = shown ? (verdict.warning ? 'answered_with_warning' : 'answered') : 'withheld';
-            answerText = shown ? answer.text : health && (intent === 'medical' || answer.sources.length) ? safe(fixed.medical) : answer.sources.length ? safe(fixed.unverified) : fixed.unknown;
+            trace.outcome = shown ? 'answered' : 'withheld';
+            answerText = shown ? answer.text : safe(health && (intent === 'medical' || answer.sources.length) ? fixed.medical : answer.sources.length ? fixed.unverified : fixed.unknown);
             sources = shown ? answer.sources : [];
             if (trace.reason) safeLog(`Assistant answer ${trace.outcome}: ${trace.reason}`);
         }
@@ -317,7 +323,7 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
 
     const responseTimeMs = Date.now() - startedAt;
     await deps.audit(patientId, 'CHATBOT_MESSAGE',
-        `Intent: ${intent}, Outcome: ${trace.outcome}, Sources: ${sources.map(source => source.id).join(' ') || 'none'}, Validation: ${validation.skipped ? 'not run' : validation.overallVerdict}, Warning: ${trace.outcome === 'answered_with_warning' ? 'yes' : 'no'}`);
+        `Intent: ${intent}, Outcome: ${trace.outcome}, Sources: ${sources.map(source => source.id).join(' ') || 'none'}, Validation: ${validation.skipped ? 'not run' : validation.overallVerdict}`);
     deps.event(EventType.CHATBOT_MESSAGE_PROCESSED, {
         patientId, sessionId, intent, ragMode: mode, cached: false, responseTimeMs, outcome: trace.outcome,
         confidenceScore: confidence.score, validationVerdict: validation.overallVerdict, validationSkipped: validation.skipped,
@@ -329,8 +335,9 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
     if (!validation.skipped) deps.metric(MetricName.CHATBOT_VALIDATION, validation.passed ? 1 : 0, 'Count', { Verdict: validation.overallVerdict });
     if (queryPlan.isComplex) deps.metric(MetricName.CHATBOT_QUERY_COMPLEXITY, queryPlan.subQueries.length, 'Count', { Intent: intent });
 
+    const answered: Intent = trace.outcome === 'off_topic' ? 'off_topic' : intent;
     return { status: 200, trace, body: {
-        sessionId, message: answerText, intent, cached: false, sources,
+        sessionId, message: answerText, intent: answered, cached: false, sources,
         remaining: Math.max(0, limits.messages - claimedCount + (persist.countUsage ? 0 : 1)),
         responseTimeMs,
     } };

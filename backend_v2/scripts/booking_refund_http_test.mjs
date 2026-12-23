@@ -112,7 +112,7 @@ const appointment = (overrides = {}) => ({
 
 function harness({ region = 'US', appointments = [appointment()], refund = 'succeeded', stripeKey = true, failFinalize = 0,
   bills = [], beforeFinalize = null, providerRefunds = [], commitThenFail = 0, afterStatusQuery = null, failDecrypt = false,
-  subscription = null, doctorSpecialty = undefined, failDobDecrypt = false, failNameDecrypt = false, beforeClaim = null, visitConflicts = 0, payment = {} } = {}) {
+  subscription = null, doctorSpecialty = undefined, failDobDecrypt = false, failNameDecrypt = false, beforeClaim = null, visitConflicts = 0, payment = {}, failLedgerPut = false } = {}) {
   const rows = new Map();
   const key = (table, item) => `${table}|${KEYS[table].map(k => item[k]).join('|')}`;
   const put = (table, item) => rows.set(key(table, item), structuredClone(item));
@@ -174,7 +174,7 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
     this.paymentIntents = {
       create: async () => { if (payment.create) throw payment.create; return { id: 'pi_new', status: 'requires_capture' }; },
       capture: async id => { if (!payment.captureLost) stripe.captured.push(id); if (payment.capture) throw payment.capture; return { id, status: 'succeeded' }; },
-      cancel: async id => { if (payment.cancel) throw payment.cancel; return { id, status: 'canceled' }; },
+      cancel: async id => { stripe.released = [...(stripe.released ?? []), id]; if (payment.cancel) throw payment.cancel; return { id, status: 'canceled' }; },
       retrieve: async id => { if (payment.retrieve) throw payment.retrieve; return { id, status: payment.status }; },
     };
   });
@@ -204,10 +204,14 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
       throw new Error(`Unexpected query ${input.TableName}/${input.IndexName}`);
     }
     if (kind === 'PutCommand') {
+      if (failLedgerPut && input.TableName === BILLS) throw new Error('test ledger unavailable');
       if (!holds(get(input.TableName, input.Item), input.ConditionExpression, input.ExpressionAttributeNames, input.ExpressionAttributeValues)) throw conditional();
       put(input.TableName, input.Item); return {};
     }
-    if (kind === 'DeleteCommand') { rows.delete(key(input.TableName, input.Key)); return {}; }
+    if (kind === 'DeleteCommand') {
+      if (!holds(get(input.TableName, input.Key), input.ConditionExpression, input.ExpressionAttributeNames, input.ExpressionAttributeValues)) throw conditional();
+      rows.delete(key(input.TableName, input.Key)); return {};
+    }
     if (kind === 'UpdateCommand') {
       // Runs once, between the caller's read and its cancellation claim, to model a competing writer.
       if (beforeClaim && /^SET cancellationClaim/.test(input.UpdateExpression)) { const hook = beforeClaim; beforeClaim = null; hook({ apt: id => get(APPOINTMENTS, { appointmentId: id }) }); }
@@ -1325,6 +1329,9 @@ for (const [label, payment, status, code, booked, refunds] of [
       assert.equal(h.stripe.refundCalls.length, refunds);
       assert.equal(JSON.stringify(result.body).includes('sk_test'), false, 'provider messages stay out of the answer');
       if (code === 'PAYMENT_OUTCOME_UNKNOWN') assert.doesNotMatch(result.body.message, /not been charged/);
+      // Money that may have been taken leaves a row the patient sees in Billing; it is neither payable nor owed.
+      assert.deepEqual(h.billRows().map(bill => [bill.status, bill.patientId, bill.paymentIntentId, Boolean(bill.outcomeUnknownAt)]),
+        booked ? [['PAID', 'test-patient', 'pi_new', false]] : code === 'PAYMENT_OUTCOME_UNKNOWN' ? [['PROCESSING', 'test-patient', 'pi_new', true]] : []);
       if (!booked) assert.equal((await h.book()).status, status, 'the slot is free again');
     } finally { mock.restoreAll(); }
   });
@@ -1336,6 +1343,53 @@ test('booking payment: a step failing after the booking is stored neither refund
     assert.equal((await h.book()).status, 200);
     assert.deepEqual([h.bookedAppointments().length, h.stripe.refundCalls.length], [1, 0]);
   } finally { mock.restoreAll(); }
+});
+test('booking payment: nothing is captured when the payment cannot be recorded first', async () => {
+  try {
+    const h = harness({ appointments: [], failLedgerPut: true });
+    const result = await h.book();
+    assert.deepEqual([result.status, result.body.code], [503, 'PAYMENT_UNAVAILABLE']);
+    assert.deepEqual([h.stripe.captured, h.stripe.released, h.bookedAppointments().length], [[], ['pi_new'], 0]);
+  } finally { mock.restoreAll(); }
+});
+test('booking payment: money taken without a booking keeps its record, marked for review', async () => {
+  try {
+    const h = harness({ appointments: [], failFinalize: 1 });
+    assert.equal((await h.book()).status, 500);
+    assert.deepEqual(h.billRows().map(bill => [bill.status, bill.reviewReason]), [['PAID', 'BOOKING_NOT_SAVED']]);
+  } finally { mock.restoreAll(); }
+});
+test('a doctor completes a visit only once it has begun, and never one that was cancelled or missed', async () => {
+  const MINUTE = 60_000;
+  for (const [label, row, status, expected] of [
+    ['three days ahead', {}, 'COMPLETED', 409], ['started three days ahead', {}, 'IN_PROGRESS', 409],
+    ['cancelled', { status: 'CANCELLED', timeSlot: slot(-HOUR) }, 'COMPLETED', 409], ['missed', { status: 'CANCELLED_NO_SHOW', timeSlot: slot(-HOUR) }, 'COMPLETED', 409],
+    ['refunded', { status: 'REFUNDED', timeSlot: slot(-HOUR) }, 'COMPLETED', 409], ['completed back to confirmed', { status: 'COMPLETED', timeSlot: slot(-HOUR) }, 'CONFIRMED', 409],
+    ['completed back to running', { status: 'COMPLETED', timeSlot: slot(-HOUR) }, 'IN_PROGRESS', 409], ['no valid start', { timeSlot: 'later' }, 'COMPLETED', 409],
+    ['ten minutes early, not started', { timeSlot: slot(10 * MINUTE) }, 'COMPLETED', 409],
+    ['started ten minutes early', { timeSlot: slot(10 * MINUTE) }, 'IN_PROGRESS', 200], ['running, finished early', { status: 'IN_PROGRESS', timeSlot: slot(5 * MINUTE) }, 'COMPLETED', 200],
+    ['after the start', { timeSlot: slot(-20 * MINUTE) }, 'COMPLETED', 200], ['sent twice', { status: 'COMPLETED', timeSlot: slot(-HOUR) }, 'COMPLETED', 200],
+  ]) {
+    try {
+      const h = harness({ appointments: [appointment(row)] }), before = h.apt().status;
+      assert.equal((await h.doctorUpdate({ status })).status, expected, label);
+      assert.equal(h.apt().status, expected === 200 ? status : before, label);
+      if (h.apt().status !== 'COMPLETED') assert.equal((await h.assignCodes()).status, 409, `${label}: nothing to bill`);
+    } finally { mock.restoreAll(); }
+  }
+});
+test('the care link written by a booking the index does not show yet is kept; both directions go or neither', async () => {
+  const link = [{ PK: 'PATIENT#test-patient', SK: 'DOCTOR#test-doctor' }, { PK: 'DOCTOR#test-doctor', SK: 'PATIENT#test-patient' }];
+  const own = new Date(Date.now() - 5_000).toISOString(), justNow = new Date().toISOString(), old = '2026-01-01T00:00:00.000Z';
+  for (const [label, times, kept] of [['written by the cancelled booking', [own, own], 0], ['written long ago', [old, old], 0],
+    ['written by a newer booking', [justNow, justNow], 2], ['one side newer', [own, justNow], 2]]) {
+    try {
+      const h = harness({ appointments: [appointment({ createdAt: own })] });
+      link.forEach((row, i) => h.put(process.env.TABLE_GRAPH, { ...row, relationship: 'isTreatedBy', createdAt: times[i] }));
+      assert.equal((await h.patientCancel()).status, 200, label);
+      assert.equal(h.graphRows().length, kept, label);
+    } finally { mock.restoreAll(); }
+  }
 });
 test('booking payment: a live key is refused, nothing is requested and the slot is free again', async () => {
   try {

@@ -24,10 +24,10 @@ const { encryptPHI } = require('./dist/shared/kms-crypto.js');
 const { validate, ChatWsEventBody } = require('./dist/shared/validation.js');
 const { handleWsEventHttp, getChatHistory } = require('./dist/communication-service/src/controllers/chat.controller.js');
 
-const HISTORY = process.env.TABLE_CHAT_HISTORY, CONNECTIONS = process.env.TABLE_CHAT_CONNECTIONS, GRAPH = process.env.TABLE_GRAPH;
+const HISTORY = process.env.TABLE_CHAT_HISTORY, CONNECTIONS = process.env.TABLE_CHAT_CONNECTIONS, GRAPH = process.env.TABLE_GRAPH, PATIENTS = process.env.TABLE_PATIENTS;
 const fixture = async name => JSON.parse(await readFile(new URL(`./fixtures/${name}.json`, import.meta.url), 'utf8'));
 const liveTables = (await fixture('live-dynamodb-keys')).tables, liveNames = (await fixture('live-table-settings')).settings;
-const LIVE_KEY = Object.fromEntries(['TABLE_CHAT_HISTORY', 'TABLE_CHAT_CONNECTIONS', 'TABLE_GRAPH']
+const LIVE_KEY = Object.fromEntries(['TABLE_CHAT_HISTORY', 'TABLE_CHAT_CONNECTIONS', 'TABLE_GRAPH', 'TABLE_PATIENTS']
   .map(name => [process.env[name], liveTables[liveNames[name]].key]));
 const PATIENT = 'test-patient', DOCTOR = 'test-doctor', OTHER_DOCTOR = 'test-other-doctor', STRANGER = 'test-stranger';
 const ID = '3b241101-e2bb-4255-8caf-4136c566a962';
@@ -67,7 +67,7 @@ function database() {
 }
 
 beforeEach(async () => {
-  store = { [HISTORY]: new Map(), [CONNECTIONS]: new Map(), [GRAPH]: new Map() };
+  store = { [HISTORY]: new Map(), [CONNECTIONS]: new Map(), [GRAPH]: new Map(), [PATIENTS]: new Map([[PATIENT, { patientId: PATIENT, status: 'ACTIVE' }]]) };
   for (const doctor of [DOCTOR, OTHER_DOCTOR]) for (const [PK, SK] of [[`PATIENT#${PATIENT}`, `DOCTOR#${doctor}`], [`DOCTOR#${doctor}`, `PATIENT#${PATIENT}`]]) {
     store[GRAPH].set(`${PK}|${SK}`, { PK, SK, relationship: 'isTreatedBy' });
   }
@@ -183,6 +183,16 @@ test('T8-56: a transaction conflict with a concurrent write is retried; it is an
   assert.equal(messages().length, 1);
 });
 
+test('D-30: what a doctor wrote about doses, amounts and dates is stored, pushed and read back unchanged', async () => {
+  process.env.AWS_WS_GATEWAY_ENDPOINT_US = 'https://gateway.example.invalid';
+  store[CONNECTIONS].set('patient-connection', { connectionId: 'patient-connection', userId: PATIENT });
+  const texts = ['Take 200-400 mg ibuprofen', 'Give 500000 units', 'Drink 1500-2000 ml a day', 'Appointment 01/15/2027'];
+  for (const text of texts) assert.equal((await send(DOCTOR, PATIENT, text)).status, 200);
+  assert.deepEqual(pushes.map(push => push.text), texts);
+  assert.deepEqual((await readHistory()).map(item => item.text).sort(), [...texts].sort());
+  assert.deepEqual((await readHistory()).map(item => item.resource.payload[0].contentString).sort(), [...texts].sort());
+});
+
 const readHistory = async () => (await (await fetch(`${base}/chat/history?recipientId=${DOCTOR}`,
   { headers: { 'x-test-user': PATIENT, 'x-user-region': 'US' } })).json());
 
@@ -248,4 +258,13 @@ test('T7-26: with an endpoint the recipient gets the stored message, and a resen
   const { body } = await send(PATIENT, DOCTOR, 'Synthetic hello', { messageId: ID });
   await send(PATIENT, DOCTOR, 'Synthetic hello', { messageId: ID });
   assert.deepEqual(pushes, [{ type: 'message', senderId: PATIENT, text: 'Synthetic hello', conversationId: body.conversationId, timestamp: body.timestamp, messageId: ID }]);
+});
+
+test('a suspended patient sends nothing and still reads; the doctor can still write to them', async () => {
+  await send(PATIENT, DOCTOR, 'Synthetic before'); store[PATIENTS].get(PATIENT).status = 'SUSPENDED';
+  const refused = await send(PATIENT, DOCTOR, 'Synthetic after');
+  assert.deepEqual([refused.status, refused.body.error, messages().length], [403, 'ACCOUNT_SUSPENDED', 1]);
+  assert.equal((await send(DOCTOR, PATIENT, 'Synthetic answer')).status, 200);
+  const history = await fetch(`${base}/chat/history?recipientId=${DOCTOR}`, { headers: { 'x-user-region': 'US', 'x-test-user': PATIENT } });
+  assert.equal(history.status, 200);
 });

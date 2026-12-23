@@ -10,6 +10,7 @@ import { getRegionalClient } from '../../../shared/aws-config';
 import { mapToFHIRCommunication } from "../utils/fhir-mapper";
 import { scrubChatText } from "../utils/pii-scrubber";
 import { writeAuditLog } from "../../../shared/audit";
+import { ACCOUNT_SUSPENDED, isPatientSuspended } from "../../../shared/account-status";
 import { safeLog, safeError } from "../../../shared/logger";
 import { encryptPHI, decryptPHI, isEncrypted, isPhiCiphertext } from '../../../shared/kms-crypto';
 import { TABLE_NAMES, setting } from '../../../shared/settings';
@@ -263,6 +264,12 @@ export const handleWebSocketEvent = async (event: any) => {
             if (!relations.some(r => !!r.Item)) {
                 await writeAuditLog(userId, "SYSTEM", "UNAUTHORIZED_MESSAGE", "Blocked: No Graph Link", { region });
                 return { statusCode: 403, body: { error: "Blocked: No established care relationship." } };
+            }
+
+            if (userRole !== 'doctor') {
+                const sender = await regionalDb.send(new GetCommand({ TableName: setting("TABLE_PATIENTS"), Key: { patientId: userId },
+                    ProjectionExpression: "#status", ExpressionAttributeNames: { "#status": "status" } }));
+                if (isPatientSuspended(sender.Item)) return { statusCode: 403, body: ACCOUNT_SUSPENDED };
             }
 
             const senderType = userRole === 'doctor' ? "Practitioner" : "Patient";

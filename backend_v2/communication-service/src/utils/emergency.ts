@@ -8,7 +8,8 @@
  * typing slips in longer words. A signal is an emergency unless it is clearly only mentioned:
  *   - "strong" signals (cannot breathe, want to die) are ignored only inside a document reference ("an article on ...");
  *   - "weak" signals (chest pain, stroke) are also ignored for a named document or visit ("chest pain bill"), a past
- *     illness, a negation, or a billing/records/article sentence with no sign that someone has it now.
+ *     illness (weeks ago or longer, or resolved; "an hour ago" and "still hurts" are now), a negation, or a
+ *     billing/records/article sentence with no sign that someone has it now.
  * In doubt the answer is the emergency guidance.
  */
 import { z } from 'zod';
@@ -35,6 +36,10 @@ const languageSchema = z.object({
         unless: phrases.optional(),
     }).strict()).nonempty(),
     people: phrases, experience: phrases, fillers: phrases, presentAfter: phrases, past: phrases, pastBefore: phrases,
+    /** Verbs that make a time standing before the signal a past one ("last year I had ..."). */
+    pastVerb: phrases,
+    /** Signs that something of the past goes on; they outweigh `past`. */
+    ongoing: phrases,
     negation: phrases, documents: phrases, context: phrases, about: phrases, splitters: phrases,
     /** "I think my dad is having one": points back to a condition that another part of the message only mentions. */
     refersBack: phrases,
@@ -51,7 +56,7 @@ const schema = z.object({
     guidance: z.object({ US: byLanguage, EU: byLanguage }).strict(),
     /** One sentence added to every text that is not an answer (limits, faults, withheld answers). */
     line: z.object({ US: lines, EU: lines }).strict(),
-    notSlips: phrases,
+    notSlips: phrases, numberWords: phrases,
     languages: z.object({ en: languageSchema, de: languageSchema, fr: languageSchema, es: languageSchema }).strict(),
 }).strict().superRefine((content, context) => {
     const issue = (message: string) => context.addIssue({ code: 'custom', message });
@@ -78,24 +83,27 @@ const words = (text: string): string[] => normalise(text).match(/[\p{L}\p{N}]+/g
 
 type Phrase = string[];
 interface Signal { kind: EmergencyKind; strong: boolean; groups: Phrase[][]; gap: number; before?: Phrase[]; unless?: Phrase[] }
-interface Vocabulary extends Record<'people' | 'experience' | 'fillers' | 'presentAfter' | 'past' | 'pastBefore' | 'negation' | 'documents' | 'context' | 'about' | 'splitters' | 'harmless' | 'refersBack', Phrase[]> {
+interface Vocabulary extends Record<'people' | 'experience' | 'fillers' | 'presentAfter' | 'past' | 'pastVerb' | 'ongoing' | 'pastBefore' | 'negation' | 'documents' | 'context' | 'about' | 'splitters' | 'harmless' | 'refersBack', Phrase[]> {
     signals: Signal[];
 }
 
 const content = parseEmergencyContent(source);
 /** Stands in the word lists for a number of tablets that is never a normal dose. */
 const MANY = '#many';
+/** Stands for any small number, in digits or words ("vor #number Jahren"). */
+const NUMBER = '#number';
+const numberWords = new Set(content.numberWords.flatMap(words));
 const notSlips = new Set(content.notSlips.flatMap(words));
 const longestFirst = (list: Phrase[]) => [...list].sort((a, b) => b.length - a.length);
 const vocabulary = Object.fromEntries(LANGUAGES.map(language => {
     const raw = content.languages[language];
-    const list = (items: string[]) => longestFirst(items.flatMap(item => item.startsWith('@') ? raw.sets[item.slice(1)] : [item]).map(item => item === MANY ? [MANY] : words(item)));
+    const list = (items: string[]) => longestFirst(items.flatMap(item => item.startsWith('@') ? raw.sets[item.slice(1)] : [item]).map(item => item === MANY ? [MANY] : item.split(NUMBER).flatMap((part, i) => [...(i ? [NUMBER] : []), ...words(part)])));
     return [language, {
         signals: raw.signals.map(signal => ({ kind: signal.kind, strong: signal.strength === 'strong', gap: signal.gap,
             groups: signal.words.map(list), ...(signal.before ? { before: list(signal.before) } : {}), ...(signal.unless ? { unless: list(signal.unless) } : {}) })),
-        ...Object.fromEntries((['people', 'experience', 'fillers', 'presentAfter', 'past', 'pastBefore', 'negation', 'documents', 'context', 'about', 'splitters', 'harmless', 'refersBack'] as const)
+        ...Object.fromEntries((['people', 'experience', 'fillers', 'presentAfter', 'past', 'pastVerb', 'ongoing', 'pastBefore', 'negation', 'documents', 'context', 'about', 'splitters', 'harmless', 'refersBack'] as const)
             // English document words also count in the other languages: people mix them ("overdose report").
-            .map(name => [name, list(name === 'documents' || name === 'context' ? [...raw[name], ...content.languages.en[name]] : raw[name])])),
+            .map(name => [name, list(name === 'documents' || name === 'context' || name === 'harmless' ? [...raw[name], ...content.languages.en[name]] : raw[name])])),
     } as Vocabulary];
 })) as Record<EmergencyLanguage, Vocabulary>;
 
@@ -119,31 +127,57 @@ function distance(a: string, b: string, limit: number): number {
     return last[b.length];
 }
 
-/** A typed word stands for a listed word: equal, or a likely slip of a longer word that is not itself a real word. */
-function sameWord(typed: string, listed: string, slips: boolean): boolean {
-    if (typed === listed) return true;
-    if (listed === MANY) return /^\d{2,3}$/.test(typed) && Number(typed) >= 10;
-    if (!slips || listed.length < 4 || notSlips.has(typed) || listedWords.has(typed) || /\d/.test(typed)) return false;
+/** A set bit per letter: two words that differ in more letters than the slips allow need no closer look. */
+const letters = (word: string) => [...word].reduce((mask, char) => mask | (1 << (char.charCodeAt(0) % 31)), 0);
+const bits = (value: number) => { let count = 0; for (let rest = value; rest; rest &= rest - 1) count++; return count; };
+const slipCandidates = new Map<number, { word: string; mask: number }[]>();
+for (const word of listedWords) if (word.length >= 4 && !/[\d#]/.test(word)) {
+    const list = slipCandidates.get(word.length) ?? []; list.push({ word, mask: letters(word) }); slipCandidates.set(word.length, list);
+}
+
+/** A likely slip of a longer listed word. */
+function isSlip(typed: string, listed: string): boolean {
     if (typed === withoutDoubles(listed)) return true;
     if (listed.length === 4) return typed.length === 4 && typed[0] === listed[0] && [...typed].sort().join('') === [...listed].sort().join('');
-    return distance(typed, listed, listed.length >= 8 ? 2 : 1) <= (listed.length >= 8 ? 2 : 1);
+    const limit = listed.length >= 8 ? 2 : 1;
+    return distance(typed, listed, limit) <= limit;
 }
-const startsAt = (tokens: string[], at: number, item: Phrase, slips = false) =>
-    at >= 0 && at + item.length <= tokens.length && item.every((word, i) => sameWord(tokens[at + i], word, slips));
+/** The listed signal words a typed word stands for: itself, or those it is a likely slip of. Computed once per word of a text. */
+type Reader = (typed: string) => Set<string>;
+function createReader(): Reader {
+    const seen = new Map<string, Set<string>>();
+    return typed => {
+        let found = seen.get(typed);
+        if (found) return found;
+        found = new Set([typed]);
+        if (/^\d{2,3}$/.test(typed) && Number(typed) >= 10) found.add(MANY);
+        if (typed.length >= 3 && typed.length <= 40 && !notSlips.has(typed) && !listedWords.has(typed) && !/\d/.test(typed)) {
+            const mask = letters(typed);
+            for (let length = typed.length - 2; length <= typed.length + 4; length++) for (const candidate of slipCandidates.get(length) ?? []) {
+                if (bits(mask ^ candidate.mask) <= 4 && isSlip(typed, candidate.word)) found.add(candidate.word);
+            }
+        }
+        seen.set(typed, found);
+        return found;
+    };
+}
+const exactly = (typed: string, listed: string) => typed === listed || (listed === NUMBER && (/^\d{1,3}$/.test(typed) || numberWords.has(typed)));
+const startsAt = (tokens: string[], at: number, item: Phrase, read?: Reader) =>
+    at >= 0 && at + item.length <= tokens.length && item.every((word, i) => read ? read(tokens[at + i]).has(word) : exactly(tokens[at + i], word));
 /** Length of the longest listed phrase starting at `at` (0 when none). */
-const lengthAt = (tokens: string[], at: number, list: Phrase[], slips = false) => list.find(item => startsAt(tokens, at, item, slips))?.length ?? 0;
+const lengthAt = (tokens: string[], at: number, list: Phrase[], read?: Reader) => list.find(item => startsAt(tokens, at, item, read))?.length ?? 0;
 /** Length of the longest listed phrase ending just before `end` (0 when none). */
 const lengthBefore = (tokens: string[], end: number, list: Phrase[]) => list.find(item => startsAt(tokens, end - item.length, item))?.length ?? 0;
-const includesAny = (tokens: string[], list: Phrase[], slips = false) => tokens.some((_, at) => lengthAt(tokens, at, list, slips) > 0);
+const includesAny = (tokens: string[], list: Phrase[]) => tokens.some((_, at) => lengthAt(tokens, at, list) > 0);
 
 /** Finds a signal from `start`; returns the index after its last word. */
-function matchSignal(tokens: string[], start: number, signal: Signal): number | undefined {
+function matchSignal(tokens: string[], start: number, signal: Signal, read: Reader): number | undefined {
     let end = start;
     for (const [index, group] of signal.groups.entries()) {
         const latest = index === 0 ? start : end + signal.gap;
         let next: number | undefined;
         for (let at = end; at <= latest && next === undefined; at++) {
-            const length = lengthAt(tokens, at, group, true);
+            const length = lengthAt(tokens, at, group, read);
             if (length) next = at + length;
         }
         if (next === undefined) return undefined;
@@ -166,7 +200,7 @@ function isPresent(tokens: string[], start: number, end: number, v: Vocabulary):
 /** "an article on ...", "the bill for my ...": a context word joined to the signal only by linking words. */
 function isDocumentReference(tokens: string[], start: number, v: Vocabulary): boolean {
     let at = start;
-    while (at > 0) {
+    for (let steps = 0; at > 0 && steps < 12; steps++) {
         if (lengthBefore(tokens, at, v.context)) return true;
         const step = lengthBefore(tokens, at, v.about);
         if (!step) return false;
@@ -175,7 +209,16 @@ function isDocumentReference(tokens: string[], start: number, v: Vocabulary): bo
     return false;
 }
 
-function isOnlyMentioned(tokens: string[], start: number, end: number, signal: Signal, v: Vocabulary): boolean {
+/** A past illness: weeks ago or longer, a year, or resolved. "since last year" and "it still hurts" are not past. */
+function isPast(tokens: string[], start: number, end: number, v: Vocabulary): boolean {
+    if (lengthBefore(tokens, start, v.pastBefore)) return !includesAny(tokens.slice(end, end + 12), v.ongoing);
+    const after = tokens.slice(end, end + 9), before = tokens.slice(Math.max(0, start - 9), start);
+    const past = includesAny(after, v.past) || /^(?:19|20)\d\d$/.test(after.slice(0, 6).find(word => /^\d+$/.test(word)) ?? '')
+        || (includesAny(before, v.past) && includesAny(before, v.pastVerb));
+    return past && !includesAny(tokens.slice(Math.max(0, start - 9), end + 12), v.ongoing);
+}
+
+function isOnlyMentioned(tokens: string[], start: number, end: number, signal: Signal, v: Vocabulary, hasContext: () => boolean): boolean {
     for (let at = Math.max(0, start - 3); at < end; at++) {
         const length = lengthAt(tokens, at, v.harmless);
         if (length && at + length > start) return true;
@@ -183,16 +226,15 @@ function isOnlyMentioned(tokens: string[], start: number, end: number, signal: S
     if (isDocumentReference(tokens, start, v)) return true;
     if (signal.strong) return false;
     if (lengthAt(tokens, end, v.documents)) return true;
-    const after = tokens.slice(end, end + 6);
-    if (includesAny(after, v.past) || /^(?:19|20)\d\d$/.test(after.find(word => /^\d+$/.test(word)) ?? '') || lengthBefore(tokens, start, v.pastBefore)) return true;
-    if (lengthBefore(tokens, start, v.negation)) return true;
-    return includesAny(tokens, v.context) && !isPresent(tokens, start, end, v);
+    if (isPast(tokens, start, end, v) || lengthBefore(tokens, start, v.negation)) return true;
+    return hasContext() && !isPresent(tokens, start, end, v);
 }
 
 /** Sentences, further split at commas and joining words such as "but", so one part's billing words cannot hide another part. */
 function parts(text: string, v: Vocabulary): { whole: string[]; clauses: string[][] }[] {
     // Lines are read one by one and joined, because a sentence may be broken over two lines.
-    const joined = /[\n\r]/.test(text) ? `${text}\n${text.replace(/[\n\r]+/g, ' ')}` : text;
+    const titled = text.replace(/\b(dr|mr|mrs|ms|prof|st)\.(?=\s)/gi, '$1');
+    const joined = /[\n\r]/.test(titled) ? `${titled}\n${titled.replace(/[\n\r]+/g, ' ')}` : titled;
     return joined.split(/[.!?;:\n\r]+/).map(sentence => {
         const clauses: string[][] = [];
         for (const piece of sentence.split(/[,()<>"]+/)) {
@@ -211,25 +253,36 @@ function parts(text: string, v: Vocabulary): { whole: string[]; clauses: string[
 /** Longest text examined. Longer text is examined at both ends, so padding cannot push the message out of view. */
 const MAX_EXAMINED = 6000;
 
-function find(text: string, language: EmergencyLanguage): EmergencyKind | undefined {
+/** The signals of a language by the first word of their first group, so only those that can start at a word are tried. */
+const starters = Object.fromEntries(LANGUAGES.map(language => {
+    const index = new Map<string, Signal[]>();
+    for (const signal of vocabulary[language].signals) for (const first of new Set(signal.groups[0].map(([word]) => word))) index.set(first, [...index.get(first) ?? [], signal]);
+    return [language, index];
+})) as Record<EmergencyLanguage, Map<string, Signal[]>>;
+
+function find(text: string, language: EmergencyLanguage, read: Reader): EmergencyKind | undefined {
     const v = vocabulary[language];
     let found: EmergencyKind | undefined;
     let mentioned = false, refersBack = false;
     // A signal may run across a comma ("chest, pain"): the whole sentence is searched too, for strong signals.
     for (const { whole, clauses } of parts(text, v)) for (const tokens of [...clauses, ...(clauses.length > 1 ? [whole] : [])]) {
         refersBack ||= includesAny(tokens, v.refersBack);
-        for (const signal of v.signals) {
-            if (tokens === whole && clauses.length > 1 && !signal.strong) continue;
-            if (signal.before && !includesAny(tokens, signal.before)) continue;
-            if (signal.unless && includesAny(tokens, signal.unless)) continue;
-            for (let start = 0; start < tokens.length; start++) {
-                const end = matchSignal(tokens, start, signal);
-                if (end === undefined) continue;
-                if (isOnlyMentioned(tokens, start, end, signal, v)) { mentioned = true; continue; }
-                if (signal.kind === 'self_harm') return 'self_harm';
-                found = 'emergency';
-                break;
-            }
+        const strongOnly = tokens === whole && clauses.length > 1;
+        const allowed = new Map<Signal, boolean>();
+        const applies = (signal: Signal) => {
+            let result = allowed.get(signal);
+            if (result === undefined) allowed.set(signal, result = !(strongOnly && !signal.strong) && !(signal.before && !includesAny(tokens, signal.before)) && !(signal.unless && includesAny(tokens, signal.unless)));
+            return result;
+        };
+        let context: boolean | undefined;
+        const hasContext = () => context ??= includesAny(tokens, v.context);
+        for (let start = 0; start < tokens.length; start++) for (const word of read(tokens[start])) for (const signal of starters[language].get(word) ?? []) {
+            if ((found && signal.kind === 'emergency') || !applies(signal)) continue;
+            const end = matchSignal(tokens, start, signal, read);
+            if (end === undefined) continue;
+            if (isOnlyMentioned(tokens, start, end, signal, v, hasContext)) { mentioned = true; continue; }
+            if (signal.kind === 'self_harm') return 'self_harm';
+            found = 'emergency';
         }
     }
     return found ?? (mentioned && refersBack ? 'emergency' : undefined);
@@ -245,11 +298,22 @@ function familiarity(tokens: string[], v: Vocabulary): number {
 export function detectEmergency(message: unknown): EmergencyMatch | undefined {
     if (typeof message !== 'string' || !message.trim()) return undefined;
     const text = message.length > MAX_EXAMINED ? `${message.slice(0, MAX_EXAMINED / 2)}\n${message.slice(-MAX_EXAMINED / 2)}` : message;
-    const matches = LANGUAGES.flatMap(language => { const kind = find(text, language); return kind ? [{ kind, language }] : []; });
+    const read = createReader();
+    const matches = LANGUAGES.flatMap(language => { const kind = find(text, language, read); return kind ? [{ kind, language }] : []; });
     if (!matches.length) return undefined;
     const tokens = words(text);
     const [best] = matches.map(match => ({ match, score: familiarity(tokens, vocabulary[match.language]) })).sort((a, b) => b.score - a.score);
     return { kind: matches.some(match => match.kind === 'self_harm') ? 'self_harm' : 'emergency', language: best.match.language };
+}
+
+/**
+ * The same for a follow-up in a conversation: "he is having it now" says nothing alone, so a message that points back is
+ * read together with the person's earlier messages.
+ */
+export function detectEmergencyInContext(message: string, earlier: string[]): EmergencyMatch | undefined {
+    const tokens = words(message.slice(0, MAX_EXAMINED));
+    if (!earlier.length || !LANGUAGES.some(language => includesAny(tokens, vocabulary[language].refersBack))) return undefined;
+    return detectEmergency(`${earlier.join('\n').slice(-MAX_EXAMINED / 3)}\n${message.slice(0, MAX_EXAMINED / 2)}`);
 }
 
 /** Where to turn in an emergency, in one sentence. */

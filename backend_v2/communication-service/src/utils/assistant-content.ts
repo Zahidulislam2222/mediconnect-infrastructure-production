@@ -7,11 +7,15 @@ export type AssistantLanguage = 'en' | 'de' | 'fr' | 'es';
 
 const text = z.string().trim().min(1);
 const fixed = z.object({ unknown: text, medical: text, unverified: text, unavailable: text, offTopic: text }).strict();
+const errors = z.object({ disabled: text, unavailable: text, identity: text, suspended: text, invalid: text, tooLong: text, messages: text, messagesFree: z.string(), tokens: text, tooMany: text }).strict();
+const symptoms = z.object({ withheld: text, none: text, unavailable: text }).strict();
 const hints = z.array(text).nonempty();
 const copySchema = z.object({
-    system: z.array(z.string()).nonempty(), greeting: text,
+    system: z.array(z.string()).nonempty(), symptomSystem: z.array(z.string()).nonempty(), greeting: text,
     fixed: z.object({ en: fixed, de: fixed, fr: fixed, es: fixed }).strict(),
-    errors: z.object({ disabled: text, unavailable: text, identity: text, invalid: text, tooLong: text, messages: text, messagesFree: z.string(), tokens: text }).strict(),
+    errors: z.object({ en: errors, de: errors, fr: errors, es: errors }).strict(),
+    /** The symptom checker: shown in place of a model text that failed the fixed checks, and when nothing could be assessed. */
+    symptoms: z.object({ en: symptoms, de: symptoms, fr: symptoms, es: symptoms }).strict(),
     languageHints: z.object({ en: hints, de: hints, fr: hints, es: hints }).strict(),
 }).strict();
 
@@ -22,6 +26,8 @@ const knowledgeSchema = z.object({
     library: z.object({ id, title: text }).strict(),
     /** Entries every prompt carries: what the assistant may do, and where a person can turn. */
     always: z.array(id).nonempty(),
+    /** Entries offered when nothing else fits the question. */
+    general: z.array(id).nonempty(),
     entries: z.array(z.object({
         id, title: text, text: text.max(1200), owner: text, reviewedOn: z.string().date(), keywords: z.array(text).nonempty(),
     }).strict()).nonempty(),
@@ -29,7 +35,7 @@ const knowledgeSchema = z.object({
     const ids = knowledge.entries.map(entry => entry.id);
     const issue = (message: string) => context.addIssue({ code: 'custom', message });
     if (new Set([...ids, knowledge.library.id]).size !== ids.length + 1) issue('entry ids must be unique');
-    for (const name of knowledge.always) if (!ids.includes(name)) issue(`unknown entry ${name}`);
+    for (const name of [...knowledge.always, ...knowledge.general]) if (!ids.includes(name)) issue(`unknown entry ${name}`);
 });
 export const parseAssistantKnowledge = (value: unknown) => knowledgeSchema.parse(value);
 
@@ -37,6 +43,7 @@ export const assistantCopy = copySchema.parse(copySource);
 export const assistantKnowledge = parseAssistantKnowledge(knowledgeSource);
 export type KnowledgeEntry = typeof assistantKnowledge.entries[number];
 export const SYSTEM_PROMPT = assistantCopy.system.join('\n');
+export const SYMPTOM_SYSTEM_PROMPT = assistantCopy.symptomSystem.join('\n');
 
 /**
  * Word endings that do not change what a question is about, so "cancelled", "cancelling" and "cancels" find "cancel" and
@@ -74,9 +81,19 @@ export function searchKnowledge(question: string, limit: number): KnowledgeEntry
     }).filter(item => item.score > 0).sort((a, b) => b.score - a.score).slice(0, limit).map(item => item.entry);
 }
 
+/** The entries for a question in a conversation: those of the new words and of the question before it, taking turns. */
+export function findEntries(question: string, previous: string | undefined, limit: number): KnowledgeEntry[] {
+    const now = searchKnowledge(question, limit), before = previous ? searchKnowledge(previous, limit) : [];
+    const merged = [...new Set(Array.from({ length: limit }, (_, i) => [now[i], before[i]]).flat().filter(Boolean))].slice(0, limit);
+    return merged.some(entry => !assistantKnowledge.always.includes(entry.id)) ? merged
+        : [...merged, ...assistantKnowledge.entries.filter(entry => assistantKnowledge.general.includes(entry.id))].slice(0, limit);
+}
+
+/** Enough text to tell the language; longer text costs no more. */
+const LANGUAGE_SAMPLE = 2000;
 /** The language of the fixed answer: the one whose everyday words occur most; English when nothing decides. */
 export function guessLanguage(message: string): AssistantLanguage {
-    const words = message.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().match(/\p{L}+/gu) ?? [];
+    const words = message.slice(0, LANGUAGE_SAMPLE).normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().match(/\p{L}+/gu) ?? [];
     let best: AssistantLanguage = 'en', most = words.filter(word => assistantCopy.languageHints.en.includes(word)).length;
     for (const language of ['de', 'fr', 'es'] as const) {
         const count = words.filter(word => assistantCopy.languageHints[language].includes(word)).length;

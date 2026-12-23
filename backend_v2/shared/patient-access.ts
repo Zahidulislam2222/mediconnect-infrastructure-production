@@ -2,15 +2,27 @@ import { GetCommand } from '@aws-sdk/lib-dynamodb';
 import { getRegionalClient } from './aws-config';
 import { requestJurisdiction } from './region-context';
 import { setting } from './settings';
+import { isPatientSuspended } from './account-status';
 
 export type PatientAccessContext = {
   user?: { id?: string; region?: unknown; isDoctor?: boolean };
   headers: Record<string, unknown>;
+  method?: string;
 };
 
 export function isPatientOwner(req: PatientAccessContext, patientId: unknown): boolean {
   const user = req.user;
   return typeof patientId === 'string' && typeof user?.id === 'string' && user.id === patientId;
+}
+
+/** The caller is this patient and an administrator suspended the account. Read fresh. */
+export async function isSuspendedOwner(req: PatientAccessContext, patientId: string): Promise<boolean> {
+  if (!isPatientOwner(req, patientId)) return false;
+  const { Item } = await getRegionalClient(requestJurisdiction(req)).send(new GetCommand({
+    TableName: setting('TABLE_PATIENTS'), Key: { patientId }, ConsistentRead: true,
+    ProjectionExpression: '#status', ExpressionAttributeNames: { '#status': 'status' },
+  }));
+  return isPatientSuspended(Item);
 }
 
 /** A signed clinician role alone never grants access to an arbitrary patient's telemetry. */

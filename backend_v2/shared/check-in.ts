@@ -20,6 +20,18 @@ export const DOCTOR_FAULT_AFTER_START_MINUTES = 30;
 export const CHECK_IN_OPENS_BEFORE_START_MINUTES = 60;
 export const CHECK_IN_STATUSES: readonly string[] = ["CONFIRMED", "IN_PROGRESS"];
 
+/** The statuses a doctor may set directly, each with the statuses it may follow. */
+export const VISIT_PROGRESS: Record<string, readonly string[]> = { IN_PROGRESS: ["CONFIRMED"], COMPLETED: ["CONFIRMED", "IN_PROGRESS"] };
+
+/**
+ * The statuses from which ending the video call completes the visit: one in progress at any time, a confirmed one only from
+ * its start. This is the rule PUT /appointments applies to COMPLETED (visitProgressRefusal in the booking service).
+ */
+export function completableFrom(apt: Record<string, any>, now = Date.now()): string[] {
+    const started = now >= Date.parse(apt.timeSlot); // false for a missing or unreadable time
+    return VISIT_PROGRESS.COMPLETED.filter(status => status !== "CONFIRMED" || started);
+}
+
 /** Answers to a check-in that is refused. */
 export const CHECK_IN_COPY = {
     patientOnly: "Only the patient can check in to an appointment.",

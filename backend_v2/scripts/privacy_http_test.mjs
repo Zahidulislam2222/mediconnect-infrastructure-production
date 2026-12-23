@@ -18,12 +18,12 @@ const { GoogleAuth } = require('google-auth-library');
 const privacySubscription = require('./dist/shared/privacy-subscription.js');
 const { deleteProfile, reviewErasure, exportPatientData } = require('./dist/patient-service/src/controllers/patient.controller.js');
 
-async function scenario(run, { approved = false, analyticsAvailable = false, identity = { id: 'test-patient', region: 'EU' }, subscription = null, subscriptionFails = false, auditFails = false, tableRows = {}, deleteFails = null, stripeKey = 'sk_test_key', completed = [] } = {}) {
+async function scenario(run, { approved = false, analyticsAvailable = false, identity = { id: 'test-patient', region: 'EU' }, subscription = null, subscriptionFails = false, auditFails = false, tableRows = {}, deleteFails = null, stripeKey = 'sk_test_key', completed = [], requestedAt = new Date().toISOString(), reviewedAt = new Date().toISOString() } = {}) {
   process.env.PRIVACY_EXECUTION_ENABLED = approved ? 'true' : 'false';
   const requestId = '00000000-0000-4000-8000-000000000001';
   let row = { patientId: 'test-patient', name: 'Synthetic Person', isIdentityVerified: true,
-    ...(approved ? { erasure: { requestId, requestedAt: new Date().toISOString(), completed: [...completed], state: 'REVIEW_REQUIRED' },
-      erasureApproval: { requestId, decision: 'APPROVED', policyVersion: process.env.PRIVACY_POLICY_VERSION, retainedCategories: ['medical', 'financial', 'audit', 'consent'] } } : {}) };
+    ...(approved ? { erasure: { requestId, requestedAt, completed: [...completed], state: 'REVIEW_REQUIRED' },
+      erasureApproval: { requestId, decision: 'APPROVED', reviewedAt, policyVersion: process.env.PRIVACY_POLICY_VERSION, retainedCategories: ['medical', 'financial', 'audit', 'consent'] } } : {}) };
   const commands = [];
   const s3Commands = [];
   mock.method(aws, 'getRegionalClient', region => {
@@ -43,7 +43,7 @@ async function scenario(run, { approved = false, analyticsAvailable = false, ide
         return { Items: structuredClone(tableRows[command.input.TableName]) };
       }
       if (command.input.ExpressionAttributeValues?.[':progress']) row.erasure = structuredClone(command.input.ExpressionAttributeValues[':progress']);
-      if (/erasure\.#completed = :empty/.test(command.input.UpdateExpression ?? '')) row.erasure[command.input.ExpressionAttributeNames['#completed']] = [];
+      if (/erasure\.#completed = :empty/.test(command.input.UpdateExpression ?? '')) { row.erasure[command.input.ExpressionAttributeNames['#completed']] = []; row.erasure.state = command.input.ExpressionAttributeValues[':waiting']; }
       if (command.input.ExpressionAttributeValues?.[':approval']) row.erasureApproval = structuredClone(command.input.ExpressionAttributeValues[':approval']);
       return { Items: [] };
     } };
@@ -109,6 +109,8 @@ test('HTTP approved erasure completes every stage before identity removal; repea
     assert.equal(response.status, 200); assert.equal((await response.json()).status, 'ERASED_WITH_RETENTION');
     assert.equal(h.row().erasure.state, 'COMPLETED');
     assert.equal(h.row().erasure.completed.length, 38); // T4-3 added 'chatbot'; T8-87 'connections-after-identity'; 2026-12-23 'subscription'
+    const last = h.commands.find(({ input }) => input.ExpressionAttributeValues?.[':status'] === 'ERASED_WITH_RETENTION').input.UpdateExpression;
+    assert.match(last, /REMOVE suspendReason$/); // free text about the person, written by an administrator
     assert.deepEqual(h.row().erasure.completed.slice(-4), ['completion-audit', 'identity', 'connections-after-identity', 'profile']);
     assert.equal(h.cognito.mock.callCount(), 1); assert.equal(h.ses.mock.callCount(), 0);
     const retry = await fetch(`${h.base}/me`, { method: 'DELETE' }); assert.equal(retry.status, 200);
@@ -391,6 +393,8 @@ test('HTTP erasure refused after some steps and approved again repeats every ste
       const answer = await decide({ ...body, decision });
       assert.equal(answer.status, 200, await answer.text());
       assert.deepEqual(h.row().erasure.completed, kept, decision);
+      // The doctors' access rule refuses a stopped erasure, so a refusal must give the account back.
+      if (decision === 'REFUSED') assert.equal(h.row().erasure.state, 'REVIEW_REQUIRED');
       assert.equal((await decide(body)).status, 200);
     }, { approved: true, analyticsAvailable: true, identity: { id: 'test-admin', region: 'EU', isAdmin: true }, completed: ['subscription', 'appointments'] });
     await scenario(async h => {
@@ -399,4 +403,18 @@ test('HTTP erasure refused after some steps and approved again repeats every ste
       assert.equal(asked, kept.length ? 0 : 1, decision);
     }, { approved: true, analyticsAvailable: true, completed: kept });
   }
+});
+
+// Phase 3-4 re-review 2026-12-23 #1: the date of the request decided, so a visit held before the approval was refunded.
+test('HTTP erasure cancels only visits still ahead at the approval; visits that took place keep their status and payment', async t => {
+  withSettings(t, { TABLE_APPOINTMENTS: 'test-appointments' }); // the example settings give every table one name
+  const day = offset => new Date(Date.now() + offset * 86400000).toISOString();
+  const visit = (appointmentId, status, offset) => ({ appointmentId, patientId: 'test-patient', doctorId: 'test-doctor', status, timeSlot: day(offset), paymentStatus: 'unpaid', resource: {} });
+  await scenario(async h => {
+    const answer = await fetch(`${h.base}/me`, { method: 'DELETE' }); assert.equal(answer.status, 200, `stopped at ${h.row().erasure.failedStage}`);
+    const changes = Object.fromEntries(h.commands.filter(({ input }) => input.TableName === process.env.TABLE_APPOINTMENTS && input.UpdateExpression)
+      .map(({ input }) => [input.Key.appointmentId, input.ExpressionAttributeValues[':s'] ?? 'kept']));
+    assert.deepEqual(changes, { held: 'kept', 'held-not-closed': 'kept', 'finished-early': 'kept', running: 'kept', refunded: 'kept', ahead: 'CANCELLED' });
+  }, { approved: true, analyticsAvailable: true, requestedAt: day(-20), reviewedAt: day(-1), tableRows: { 'test-appointments': [
+    visit('held', 'COMPLETED', -10), visit('held-not-closed', 'CONFIRMED', -10), visit('finished-early', 'COMPLETED', 0.01), visit('running', 'IN_PROGRESS', 0.01), visit('refunded', 'REFUNDED', 3), visit('ahead', 'CONFIRMED', 3)] } });
 });

@@ -10,7 +10,8 @@ import { loadAnalyticsRow } from '../../../shared/analytics-sink';
 import { createHash, randomUUID } from 'crypto';
 import { z } from 'zod';
 import { requiredEnv, requiredResourceName, setting, getBillingSettings } from '../../../shared/settings';
-import { PAYABLE_BILL_STATUSES } from '../../../shared/billing-status';
+import { isCollectedFee, PAYABLE_BILL_STATUSES } from '../../../shared/billing-status';
+import { allItems } from '../../../shared/patient-data-tables';
 
 const HIPAA_SALT = requiredEnv('HIPAA_SALT');
 
@@ -22,22 +23,23 @@ interface AuthRequest extends Request {
 // 🟢 GDPR: Extract legal jurisdiction from headers
 export const extractRegion = (req: Request): string => requestJurisdiction(req);
 
+/** Entries in one billing answer. */
+const BILLING_PAGE_SIZE = 50;
+/** Clients send back the lastEvaluatedKey object they were given, as JSON, sometimes encoded twice. */
+function pageCursor(startKey: unknown): string | undefined {
+    try { return JSON.parse(decodeURIComponent(String(startKey))).billId; } catch { return undefined; }
+}
+
 // 1. Fetch Billing History & Balance
 export const getPatientBilling = async (req: Request, res: Response) => {
     try {
         const region = extractRegion(req);
         const regionalDb = getRegionalClient(region);
+        const { minorUnitScale } = getBillingSettings();
 
-        const { patientId, startKey } = req.query;
+        const { patientId, startKey, referenceId } = req.query;
         const authReq = req as AuthRequest;
         const requesterId = authReq.user?.sub || authReq.user?.id;
-
-        let exclusiveStartKey: any = undefined;
-        if (startKey) {
-            try {
-                exclusiveStartKey = JSON.parse(decodeURIComponent(startKey as string));
-            } catch (e) { safeError("Malformed startKey ignored"); }
-        }
 
         // 🟢 IDOR PROTECTION: Only the patient themselves can view these financial records
         if (requesterId && requesterId !== patientId) {
@@ -45,32 +47,34 @@ export const getPatientBilling = async (req: Request, res: Response) => {
             return res.status(403).json({ message: "Unauthorized access to billing records." });
         }
 
-        // 🟢 CORRECT QUERY: Use PatientIndex and properly handle the patientId
-        const command = new QueryCommand({
+        // The index has no sort key, so one page is an arbitrary part of the ledger: the balance and the order need every row.
+        const ledger = (await allItems(regionalDb, ExclusiveStartKey => new QueryCommand({
             TableName: requiredResourceName("TABLE_TRANSACTIONS"),
             IndexName: "PatientIndex",
             KeyConditionExpression: "patientId = :pid",
             ExpressionAttributeValues: { ":pid": patientId },
-            ScanIndexForward: false,
-            Limit: 50, 
-            ExclusiveStartKey: exclusiveStartKey 
-        });
+            ExclusiveStartKey,
+        }))).sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')) || String(a.billId).localeCompare(String(b.billId)));
 
-        const response = await regionalDb.send(command);
-        const transactions = response.Items || [];
+        // What /billing/pay would accept.
+        const outstandingBalance = ledger
+            .filter(t => PAYABLE_BILL_STATUSES.includes(t.status) && t.reviewReason === undefined && Number(t.amount) > 0)
+            .reduce((sum, t) => sum + Math.round(Number(t.amount) * minorUnitScale), 0) / minorUnitScale;
 
-        // 🟢 CORRECT CALCULATION: Summing the transactions returned
-        const outstandingBalance = transactions
-            .filter(t => t.status === 'PENDING' || t.status === 'DUE' || t.status === 'UNPAID')
-            .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+        const listed = referenceId ? ledger.filter(t => t.referenceId === referenceId) : ledger;
+        const from = startKey ? listed.findIndex(t => t.billId === pageCursor(startKey)) + 1 : 0;
+        if (startKey && from === 0) return res.status(400).json({ code: "INVALID_CURSOR", message: "This page of the billing list is no longer available. Please reload the list." });
+        // The bills of one prescription are never cut: a caller must see all of them to know which one is payable.
+        const transactions = referenceId ? listed.slice(from) : listed.slice(from, from + BILLING_PAGE_SIZE);
+        const more = from + transactions.length < listed.length;
 
         await writeAuditLog(requesterId || "SYSTEM", String(patientId), "READ_BILLING", "Viewed billing history", { region, ipAddress: req.ip });
 
-        res.status(200).json({ 
-            transactions, 
-            outstandingBalance, 
+        res.status(200).json({
+            transactions,
+            outstandingBalance,
             currency: "USD",
-            lastEvaluatedKey: response.LastEvaluatedKey 
+            lastEvaluatedKey: more ? { billId: transactions[transactions.length - 1].billId } : undefined,
         });
 
     } catch (error: any) {
@@ -218,7 +222,7 @@ export const getDoctorAnalytics = async (req: Request, res: Response) => {
             exclusiveStartKey = response.LastEvaluatedKey;
         } while (exclusiveStartKey);
 
-        const doctorSpecificTxs = allTxs.filter(t => t.type === 'BOOKING_FEE' || t.type === 'REFUND');
+        const doctorSpecificTxs = allTxs.filter(t => isCollectedFee(t) || t.type === 'REFUND');
         const netRevenue = doctorSpecificTxs.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
 
         const feesCount = doctorSpecificTxs.filter(t => t.type === 'BOOKING_FEE').length;

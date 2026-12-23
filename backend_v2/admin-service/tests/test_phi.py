@@ -33,6 +33,12 @@ def test_reads_what_the_node_services_write(region, data_key):
     assert data_key.get_parameter.call_count == 1, "the key is read once"
 
 
+def test_names_inside_objects_and_lists_are_readable_and_secrets_inside_them_left_out(data_key):
+    secret = WRITTEN_BY_NODE["us-east-1"]
+    row = {"contact": {"name": secret, "fcmToken": "t", "level": 2}, "people": [{"display": secret}, secret, None], "tags": []}
+    assert phi.readable(row, "us-east-1") == {"contact": {"name": NAME, "level": 2}, "people": [{"display": NAME}, NAME, None], "tags": []}
+
+
 def test_never_returns_ciphertext(data_key):
     us = WRITTEN_BY_NODE["us-east-1"]
     for value in (us[:-6] + "AAAA==", "phi:kms:AAAA", "phi:aes1:broken", us.replace("aes1:", "aes1:0", 1)):

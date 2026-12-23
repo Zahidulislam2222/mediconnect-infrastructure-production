@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const require = createRequire(new URL('../communication-service/package.json', import.meta.url));
 const { scrubPII } = require('./dist/communication-service/src/utils/fhir-mapper.js');
-const { scrubChatText } = require('./dist/communication-service/src/utils/pii-scrubber.js');
+const { scrubChatText, scrubUserText } = require('./dist/communication-service/src/utils/pii-scrubber.js');
 
 /** [text, the parts that must be gone, the token expected] */
 const gone = (cases, token) => { for (const [text, ...secrets] of cases) {
@@ -67,6 +67,44 @@ test('ordinary medical numbers and product questions are untouched', () => {
     'ich habe 38,5 Fieber', 'tension 12/8', 'tengo 38,5 de fiebre', 'How do I book an appointment?', 'I may take 2 of them', 'the march 12 people went']) assert.equal(scrubPII(text), text);
 });
 
+const CLINICAL_TEXT = ['Take 200-400 mg ibuprofen', 'Give 500000 units of penicillin', '1000000 IU once', '1500-2000 ml of fluid a day', 'Platelets were 150000, now 250000', 'platelets 1500000 per ml', 'my glucose was 110 125 130 this week',
+  'readings 110 120 130 140 150', 'BP 120 80 then 135 90', 'Blutzucker 110 125 130', 'tension 120 135 140', 'glucosa 110 125 130', 'Nehmen Sie 200-400 mg', 'prenez 1000-2000 mg par jour', 'tome 200-400 mg', '2000-3000 Schritte', '100000 I.E. Vitamin D', 'heart rate 120-140 bpm'];
+test('D-30: patient-doctor chat never loses a dose, amount, reading or date', () => {
+  for (const text of [...CLINICAL_TEXT, 'Appointment 01/15/2027', 'see you 15.01.2027 at 10:30', 'Come back on 2026-01-15', 'version 192.168.1.100 of nothing', 'Call me if it is above 1500-2000 ml', 'call me on 01/15/2027', 'call me on 15.01.2027', 'Call me if the glucose is 110 125 130',
+    'call 911', 'Lab value 1234567', 'order 1234567890123456 is not a card', 'WBC 4.5-11.0', 'take 2 tablets at 0800 and 2000', '+500000 units if needed', '5551234567 cells/ml']) assert.equal(scrubChatText(text), text);
+});
+test('D-30: chat still removes phone numbers with a sign, real card numbers, SSN, e-mail and links', () => {
+  for (const [text, secret, token] of [['+49 30 12345678', '12345678', 'CONTACT'], ['0044 20 7946 0958', '7946', 'CONTACT'], ['call me at (212) 555-0147 later', '0147', 'CONTACT'], ['my phone number is 5551234567', '5551234567', 'CONTACT'], ['Tel. 0171 2345678', '2345678', 'CONTACT'], ['rufen Sie mich an: 030 1234567', '1234567', 'CONTACT'],
+    ['appelez-moi au 06 12 34 56 78', '34 56', 'CONTACT'], ['mi teléfono es 612 345 678', '345', 'CONTACT'], ['llámeme al 612 345 678', '345', 'CONTACT'], ['card 4111 1111 1111 1111', '1111', 'PAYMENT'], ['4111.1111.1111.1111', '1111', 'PAYMENT'], ['SSN 123-45-6789', '6789', 'ID'],
+    ['a@example.com', 'example', 'EMAIL'], ['https://example.com/x', 'example', 'URL']]) {
+    const scrubbed = scrubChatText(text); assert.ok(!scrubbed.includes(secret) && scrubbed.includes(`[REDACTED_${token}]`), `${text} -> ${scrubbed}`);
+  }
+});
+test('D-30: the assistant and the symptom checker keep doses, amounts and readings too; dates go, they can be a birthday', () => {
+  for (const text of CLINICAL_TEXT) { assert.equal(scrubPII(text), text); assert.equal(scrubUserText(text), text); }
+  assert.equal(scrubPII('482913'), '[REDACTED_CONTACT]', 'a one-time code sent alone');
+});
+
+test('round 3: ids of any customer relation, dotted numbers, ordinal dates', () => {
+  gone([['member ID AB12345', 'AB12345'], ['Kundennr. 5503 0091 77', '5503', '77'], ['customer number: 88213', '88213'], ['policy no. X-99812', '99812'], ['Mitgliedsnummer 443210', '443210'], ['numéro de client 88213', '88213'], ['número de cliente 55129', '55129'], ['ssn: 123.45.6789', '6789']], '[REDACTED_ID]');
+  gone([['card 4111.1111.1111.1111', '1111']], '[REDACTED_PAYMENT]'); gone([['born March 4th 81, member', 'March', '81']], '[REDACTED_DATE]');
+});
+
+test('round 3: names in a message a person typed, with and without an introducing word', () => {
+  for (const [text, ...secrets] of [['Ottilie Brandvold here, born 14/03/1979. how do i change my visit to another day', 'Ottilie', 'Brandvold', '1979'], ['Guten Tag, hier schreibt Hiltrud Eschenbacher, geb. 07.11.1962, Kundennr. 5503 0091 77. Wie früh kann ich in die Videosprechstunde?', 'Hiltrud', 'Eschenbacher', '1962', '5503'],
+    ['Bonjour, Théophane Quillerou, 01 99 00 27 45, theophane.quillerou@example.com. Comment télécharger une copie de mes données ?', 'Théophane', 'Quillerou', '27 45', 'theophane'], ['Jane Roe here, patient Jane Roe born March 4th 81, member ID AB12345', 'Jane', 'Roe', '81', 'AB12345'],
+    ['my doctor is Smith and i am jane roe', 'Smith', 'jane', 'roe'], ['jane roe here, where is my bill', 'jane', 'roe'], ['Can I book with Dr Smith?', 'Smith'], ['Is Dr. Emma Roe free', 'Emma', 'Roe'], ['How do I add Peter Muster to my plan?', 'Peter', 'Muster'], ['Where is my bill? Regards, Anna-Lena van der Berg', 'Anna', 'Berg'],
+    ['Thanks, Seán O’Brien', 'Seán', 'Brien'], ['Hola, soy Marisol Quintero', 'Marisol'], ['Je voudrais voir Docteur Lefèvre', 'Lefèvre'], ['Cita con la Dra. Ibáñez', 'Ibáñez'], ['Kann Frau Schneider meinen Befund sehen?', 'Schneider'], ['Mit freundlichen Grüßen\nHiltrud Eschenbacher', 'Hiltrud'], ['Hallo, Hiltrud Eschenbacher hier. Wo ist die Rechnung?', 'Hiltrud'], ['Ici Théophane Quillerou, où est ma facture ?', 'Quillerou'], ['please cancel for Ronan McAllister', 'Ronan', 'McAllister']]) {
+    const scrubbed = scrubUserText(text); for (const secret of secrets) assert.ok(!scrubbed.includes(secret), `${text} -> ${scrubbed}`);
+    assert.equal(scrubUserText(scrubbed), scrubbed);
+  }
+});
+test('round 3: ordinary messages keep their capitals', () => {
+  for (const text of ['How do I open Health Records?', 'Where is the Symptom Checker?', 'What does MediConnect Premium cost? And Plus?', 'I am Type Two diabetic', 'How Do I Book An Appointment', 'WHERE IS MY REFUND PLEASE', 'Hello, I need a refill. Thanks', 'Can I pay with Visa on Monday Morning?', 'I am really tired of this', 'i am home alone', 'i am not well',
+    'i am feeling dizzy', 'i am pregnant again', 'i am severely allergic to nuts', 'my doctor is here', 'the link here is broken', 'Do I need Vitamin D or Vitamin C?', 'I have Type 1 Diabetes', 'Wo finde ich die Rechnung für meinen Termin am Montag?', 'Ich habe eine Frage zu Premium Tarif und Rabatt', 'Où est ma facture ? Merci', '¿Dónde está mi receta? Gracias',
+    'Open Billing and then Settings', 'I use Google Authenticator', 'the Knowledge Base article', 'My Doctor cancelled the Video Visit', 'Is the General Practitioner visit free?', 'my name is wrong on the invoice']) assert.equal(scrubUserText(text), text);
+});
+
 test('patient-doctor chat keeps its narrower rules: what a doctor writes about dates, places and names arrives', () => {
   for (const text of ['Come back on 2026-01-15', 'See you on 12 May 2026', 'The clinic is at 12 Elm Street', 'my name is Jane Testperson']) assert.equal(scrubChatText(text), text);
   assert.equal(scrubChatText('mail a@example.com or call 555-123-4567, SSN 123-45-6789'), 'mail [REDACTED_EMAIL] or call [REDACTED_CONTACT], SSN [REDACTED_ID]');
@@ -80,7 +118,7 @@ test('a caller that bounds the text itself gets it back whole', () => {
 
 test('odd input is safe and the work is bounded', () => {
   for (const value of ['', null, undefined]) assert.equal(scrubPII(value), '');
-  for (const text of ['1 '.repeat(20000), 'a'.repeat(50000), 'DE89 '.repeat(5000), 'my name is '.repeat(3000), '12 rue de la '.repeat(3000), '1-'.repeat(20000), 'Str. '.repeat(5000), '12 Aa Bb Cc '.repeat(3000)]) {
-    const started = performance.now(); scrubPII(text); assert.ok(performance.now() - started < 1500, text.slice(0, 20));
+  for (const text of ['1 '.repeat(20000), 'a'.repeat(50000), 'DE89 '.repeat(5000), 'my name is '.repeat(3000), '12 rue de la '.repeat(3000), '1-'.repeat(20000), 'Str. '.repeat(5000), '12 Aa Bb Cc '.repeat(3000), '1.'.repeat(5000), 'Dr Ab '.repeat(1500)]) {
+    const started = performance.now(); scrubPII(text); scrubUserText(text); scrubChatText(text); assert.ok(performance.now() - started < 1500, text.slice(0, 20));
   }
 });

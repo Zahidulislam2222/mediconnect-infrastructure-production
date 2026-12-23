@@ -71,7 +71,11 @@ def _read(value: str, region: str) -> Optional[str]:
 
 def readable(item: Dict[str, Any], region: str) -> Dict[str, Any]:
     """The row with encrypted fields decrypted (None when unreadable) and secrets left out."""
-    return {
-        field: _read(value, region) if isinstance(value, str) and value.startswith(_PHI) else value
-        for field, value in item.items() if field not in _WITHHELD
-    }
+    def clear(value: Any) -> Any:
+        if isinstance(value, str):
+            return _read(value, region) if value.startswith(_PHI) else value
+        if isinstance(value, dict):
+            return {name: clear(inner) for name, inner in value.items() if name not in _WITHHELD}
+        return [clear(inner) for inner in value] if isinstance(value, list) else value
+
+    return clear(item)

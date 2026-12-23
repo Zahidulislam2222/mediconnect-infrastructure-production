@@ -102,6 +102,7 @@ const HandleEhrActionBody = z.object({
     recordId: z.string().optional(),
     fileName: z.string().optional(),
     fileType: z.string().optional(),
+    fileSize: z.unknown().optional(), // judged in getUploadUrl (413), which was never given it (D-18)
     diagnosis: z.string().optional(),
     notes: z.string().optional(),
     icdCode: z.string().optional(),
@@ -214,9 +215,9 @@ const RequestEmergencyAccessBody = z.object({
 
 // Frontend Compatibility: Handle BOTH Singular and Plural routes
 router.post("/prescription", authMiddleware, validate({ body: CreatePrescriptionBody }), createPrescription);
-router.get("/prescription", authMiddleware, emergencyAccessMiddleware, getPrescriptions);
+router.get("/prescription", authMiddleware, getPrescriptions);
 router.post("/prescriptions", authMiddleware, validate({ body: CreatePrescriptionBody }), createPrescription);
-router.get("/prescriptions", authMiddleware, emergencyAccessMiddleware, getPrescriptions);
+router.get("/prescriptions", authMiddleware, getPrescriptions);
 
 // Status Updates (Approve/Reject/Cancel)
 router.put("/prescription", authMiddleware, validate({ body: UpdatePrescriptionBody }), updatePrescription);
@@ -263,7 +264,7 @@ router.get("/terminology/snomed/:conceptId/children", authMiddleware, getSNOMEDC
 // =============================================================================
 router.get("/ehr/:patientId/scans", authMiddleware, emergencyAccessMiddleware, getPatientScans);
 router.post("/ehr", patientRecordsAuthMiddleware, validate({ body: HandleEhrActionBody }), handleEhrAction);
-router.get("/relationships", authMiddleware, emergencyAccessMiddleware, getRelationships);
+router.get("/relationships", authMiddleware, getRelationships);
 
 // =============================================================================
 // 6. DEA NUMBER VALIDATION

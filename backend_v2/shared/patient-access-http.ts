@@ -1,6 +1,7 @@
 import { Request, RequestHandler, Response } from 'express';
 import { z } from 'zod';
-import { PatientAccessContext, canReadPatientClinicalData } from './patient-access';
+import { ACCOUNT_SUSPENDED } from './account-status';
+import { PatientAccessContext, canReadPatientClinicalData, isSuspendedOwner } from './patient-access';
 import { requestJurisdiction } from './region-context';
 import { writeAuditLog } from './audit';
 
@@ -13,8 +14,11 @@ export function patientClinicalAccess(subject: (req: Request) => unknown): Reque
     };
 }
 
-/** Invoke before exposing patient content or performing a patient-scoped mutation. */
-export async function requirePatientClinicalAccess(req: PatientAccessContext, res: Response, patientId: unknown) {
+/**
+ * Invoke before exposing patient content or performing a patient-scoped mutation. A suspended patient may only read their
+ * own record; `reading` tells it for a route whose reads are not GET requests.
+ */
+export async function requirePatientClinicalAccess(req: PatientAccessContext, res: Response, patientId: unknown, reading = req.method === 'GET') {
     res.set('Cache-Control', 'no-store');
     if (!req.user?.id) { res.status(401).json({ error: 'Authentication required' }); return false; }
     const identifier = patientIdentifier.safeParse(patientId);
@@ -23,6 +27,7 @@ export async function requirePatientClinicalAccess(req: PatientAccessContext, re
         if (!await canReadPatientClinicalData(req, identifier.data)) {
             res.status(403).json({ error: 'Patient access is not authorized' }); return false;
         }
+        if (!reading && await isSuspendedOwner(req, identifier.data)) { res.status(403).json(ACCOUNT_SUSPENDED); return false; }
         await writeAuditLog(req.user.id, identifier.data, 'CLINICAL_ACCESS_AUTHORIZED',
             'Patient-scoped access authorized', { region: requestJurisdiction(req), requirePersistence: true });
         return true;

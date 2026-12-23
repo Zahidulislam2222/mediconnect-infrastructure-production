@@ -10,6 +10,7 @@ import { GetParametersCommand } from "@aws-sdk/client-ssm";
 import { communicationRoutes } from "./routes/communication.routes";
 import { aiRoutes } from "./routes/ai.routes";
 import { answerSymptomEmergencyFirst } from './controllers/symptom.controller';
+import { EMERGENCY_ROUTES, carryEmergencyLine, overLimit } from './middleware/emergency.middleware';
 import chatbotRoutes from "./routes/chatbot.routes";
 import { authMiddleware } from './middleware/auth.middleware';
 import { getRegionalSSMClient } from '../../shared/aws-config';
@@ -33,15 +34,6 @@ app.get('/ready', (req, res) => {
     }
 });
 
-// ─── FIX #9: Redis-backed distributed rate limiting ──────────────────────
-const globalLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 100,
-    message: { error: "Too many requests. Please try again later." },
-    store: createRateLimitStore('global:comm'),
-});
-app.use(globalLimiter);
-
 const PORT = process.env.PORT || 8084;
 let isAppReady = false;
 
@@ -55,6 +47,18 @@ app.use(helmet(browserPolicy.helmet));
 app.use(cors(corsOptions)); // 🟢 Apply strict options
 app.options('*', cors(corsOptions));
 
+// After CORS, so that a browser can read the refusal.
+// ─── FIX #9: Redis-backed distributed rate limiting ──────────────────────
+const globalLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 100,
+    message: { error: "Too many requests. Please try again later." },
+    // An emergency is answered even now, and every refusal of those routes says where to turn (C1).
+    handler: overLimit,
+    store: createRateLimitStore('global:comm'),
+});
+app.use(globalLimiter);
+
 // ─── BODY LIMIT FIX ─────────────────────────────────────────────────────
 // ORIGINAL: 50mb limit for base64 clinical images.
 // RISK: DoS attack via massive JSON payloads consuming memory/bandwidth.
@@ -62,6 +66,7 @@ app.options('*', cors(corsOptions));
 // Full DICOM files should use the dedicated DICOM service, not this endpoint.
 // ─────────────────────────────────────────────────────────────────────────
 app.use(express.json({ limit: '10mb' }));
+app.use(EMERGENCY_ROUTES, carryEmergencyLine);
 
 // 🟢 HIPAA AUDIT FIX: Secure Identity Logging
 morgan.token('verified-user', (req: any) => {

@@ -18,7 +18,7 @@ import { TABLE_NAMES, requiredResourceName, setting, getWebhookSettings, STRIPE_
 import { REFUND_NOTICES, REFUND_WEBHOOK_COPY, type RefundStatus } from '../content/cancellation';
 import { MANUAL_REFUND_LEDGER_STATUS, refundBillId } from '../cancellation-policy';
 import { notifyPatient, patientContactEmail } from '../patient-contact';
-import { PAYABLE_BILL_STATUSES } from '../../../shared/billing-status';
+import { BOOKING_PAYMENT_PROCESSING, PAYABLE_BILL_STATUSES } from '../../../shared/billing-status';
 import { DISPENSED_STATUSES, DISPENSE_EVIDENCE, lastHandover, observedPrescriptionCondition } from '../../../shared/prescription-handover';
 import { findPrescriptionBills } from '../../../shared/prescription-ledger';
 
@@ -539,8 +539,9 @@ async function handlePaymentSuccess(paymentIntent: Stripe.PaymentIntent, regiona
     }
 }
 
-// Ledger statuses a pharmacy payment may settle: every status /billing/pay charges, plus CANCELLED (see above).
-const SETTLEABLE_BILL_STATUSES: readonly string[] = [...PAYABLE_BILL_STATUSES, 'CANCELLED'];
+// Ledger statuses a payment may settle: every status /billing/pay charges, CANCELLED (see above) and a booking payment
+// whose own answer was lost.
+const SETTLEABLE_BILL_STATUSES: readonly string[] = [...PAYABLE_BILL_STATUSES, 'CANCELLED', BOOKING_PAYMENT_PROCESSING];
 const PAYABLE_BILL_VALUES = Object.fromEntries(SETTLEABLE_BILL_STATUSES.map((status, i) => [`:payable${i}`, status]));
 const PAYABLE_BILL_CONDITION = `#s IN (${Object.keys(PAYABLE_BILL_VALUES).join(', ')})`;
 
@@ -740,7 +741,8 @@ async function handleChargeRefunded(charge: Stripe.Charge, regionalDb: any, regi
             });
         }
 
-        if (appointmentId) {
+        // A payment whose booking was never saved has a ledger row but no visit; an update would create an empty one.
+        if (appointmentId && observed) {
             transactItems.push({
                 Update: {
                     TableName: TABLE_APPOINTMENTS,
@@ -858,7 +860,9 @@ async function handleRefundUpdated(refund: Stripe.Refund, regionalDb: ReturnType
                 ConditionExpression: 'refundId = :id AND refundStatus = :pending', ExpressionAttributeValues: values,
             } },
         ] }));
-        await writeAuditLog('SYSTEM', refund.metadata.patientId || 'UNKNOWN', 'REFUND_COMPLETED', `Refund issued for appointment ${appointmentId}`, { region });
+        // The refund at the provider names no patient; the visit does. The money is recorded either way.
+        const visit = await regionalDb.send(new GetCommand({ TableName: TABLE_APPOINTMENTS, Key: { appointmentId }, ProjectionExpression: 'patientId' })).catch(() => undefined);
+        await writeAuditLog('SYSTEM', visit?.Item?.patientId ?? 'UNKNOWN', 'REFUND_COMPLETED', `Refund issued for appointment ${appointmentId}`, { region });
     } catch (error) {
         const codes = cancellationCodes(error);
         if (!codes.length || codes.some(code => !['None', 'ConditionalCheckFailed'].includes(code))) throw error;

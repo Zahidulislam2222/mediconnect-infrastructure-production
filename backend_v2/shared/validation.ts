@@ -124,6 +124,8 @@ export const PayBillBody = z.object({
 });
 
 export const GetBillingQuery = z.object({
+    /** Only the bills of this prescription or visit. */
+    referenceId: z.string().trim().min(1).max(200).optional(),
     patientId: z.string().min(1, 'Patient ID is required'),
     startKey: z.string().optional(),
 });
@@ -160,7 +162,7 @@ export const UpdateProfileBody = z.object({
     name: z.string().min(1).max(200).optional(),
     avatar: z.string().optional(),
     phone: z.string().optional(),
-    address: z.any().optional(),
+    address: z.string().max(500).optional(),
     preferences: z.any().optional(),
     dob: z.string().optional().refine(
         (val) => {

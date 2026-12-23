@@ -337,3 +337,57 @@ def test_reactivate_refused_while_closure_pending(mock_get_table, mock_audit, cl
     assert response.status_code == 409
     mock_table.update_item.assert_not_called()
     mock_audit.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# SUSPENDED AND ERASED PATIENTS (found 2026-12-23)
+# ---------------------------------------------------------------------------
+
+def _patient_call(mock_get_table, client, item, action, error=None):
+    table = MagicMock()
+    table.get_item.return_value = {"Item": item}
+    table.update_item.side_effect = error
+    mock_get_table.return_value = table
+    return client.post(f"/api/v1/admin/users/patients/p1/{action}", json={"reason": "Test reason"}), table
+
+
+@pytest.mark.parametrize("action", ["suspend", "reactivate"])
+@pytest.mark.parametrize("item", [
+    {"status": "ERASED_WITH_RETENTION"}, {"status": "DELETED"},
+    {"status": "SUSPENDED", "erasureApproval": {"decision": "APPROVED"}},
+])
+@patch("routers.users.write_audit_log", new_callable=AsyncMock)
+@patch("routers.users.get_table")
+def test_an_erased_patient_is_never_written_back(mock_get_table, mock_audit, client, mock_require_admin, item, action):
+    response, table = _patient_call(mock_get_table, client, {"patientId": "p1", **item}, action)
+    assert response.status_code == 400
+    table.update_item.assert_not_called()
+
+
+@pytest.mark.parametrize("action,status", [("suspend", "ACTIVE"), ("reactivate", "SUSPENDED")])
+@patch("routers.users.write_audit_log", new_callable=AsyncMock)
+@patch("routers.users.get_table")
+def test_a_change_between_read_and_write_is_not_overwritten(mock_get_table, mock_audit, client, mock_require_admin, action, status):
+    from botocore.exceptions import ClientError
+    refused = ClientError({"Error": {"Code": "ConditionalCheckFailedException", "Message": "test"}}, "UpdateItem")
+    response, table = _patient_call(mock_get_table, client, {"patientId": "p1", "status": status}, action, refused)
+    assert response.status_code == 409
+    mock_audit.assert_not_awaited()
+    sent = table.update_item.call_args.kwargs
+    for part in ("attribute_exists(patientId)", ":erased", ":deleted", "erasureApproval.decision <> :approved", "#s = :seen"):
+        assert part in sent["ConditionExpression"]
+    assert sent["ExpressionAttributeValues"][":seen"] == status
+
+
+@patch("routers.users.write_audit_log", new_callable=AsyncMock)
+@patch("routers.users.get_table")
+def test_reactivation_restores_the_status_before_the_suspension(mock_get_table, mock_audit, client, mock_require_admin):
+    _, table = _patient_call(mock_get_table, client, {"patientId": "p1", "status": "PENDING_REVIEW"}, "suspend")
+    assert table.update_item.call_args.kwargs["ExpressionAttributeValues"][":before"] == "PENDING_REVIEW"
+    again = {"patientId": "p1", "status": "SUSPENDED", "statusBeforeSuspension": "PENDING_REVIEW"}
+    _, table = _patient_call(mock_get_table, client, again, "suspend")
+    assert table.update_item.call_args.kwargs["ExpressionAttributeValues"][":before"] == "PENDING_REVIEW", "suspended twice"
+    _, table = _patient_call(mock_get_table, client, again, "reactivate")
+    assert table.update_item.call_args.kwargs["ExpressionAttributeValues"][":s"] == "PENDING_REVIEW"
+    response, table = _patient_call(mock_get_table, client, {"patientId": "p1"}, "suspend")
+    assert response.status_code == 200 and "attribute_not_exists(#s)" in table.update_item.call_args.kwargs["ConditionExpression"]

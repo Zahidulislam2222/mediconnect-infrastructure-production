@@ -3,7 +3,7 @@ import { issueSocketTicket } from '../../../shared/socket-ticket';
 import { getChatHistory, handleWsEventHttp } from "../controllers/chat.controller";
 import { createOrJoinSession, endSession } from "../controllers/video.controller";
 import { authMiddleware } from "../middleware/auth.middleware";
-import { requireIdentityVerification } from "../middleware/verification.middleware";
+import { requireIdentityForExisting } from "../middleware/verification.middleware";
 
 // 🟢 FIX #10: Zod schema validation
 import { validate, ChatWsEventBody, VideoSessionBody } from '../../../shared/validation';
@@ -12,7 +12,7 @@ import { z } from 'zod';
 const router = Router();
 
 // 🟢 SECURITY: Lock down all communication routes
-router.use(authMiddleware, requireIdentityVerification);
+router.use(authMiddleware, requireIdentityForExisting);
 
 // --- 💬 CHAT ROUTES ---
 router.get("/chat/history", getChatHistory);

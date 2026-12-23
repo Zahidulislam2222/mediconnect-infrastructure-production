@@ -111,7 +111,8 @@ test('a decision counts only for exactly what was reviewed', async () => {
   const { reviewVersion } = (await call('admin', '/doctor-1')).body;
   rows.US['doctor-1'].licenseNumber = 'CHANGED';
   assert.equal((await decide('APPROVE', { reviewVersion })).body.error, 'REVIEW_CHANGED');
-  for (const change of [{ aiExtractedText: 'new diploma' }, { verificationStatus: 'SUSPENDED' }, { erasureStartedAt: 1 }, { isIdentityVerified: false }]) {
+  // A new file lands under the same key, so only its upload time tells the two apart.
+  for (const change of [{ aiExtractedText: 'new diploma' }, { diplomaUploadedAt: '2026-12-23T00:00:00.000Z' }, { verificationStatus: 'SUSPENDED' }, { erasureStartedAt: 1 }, { isIdentityVerified: false }]) {
     rows.US['doctor-1'] = waiting('doctor-1'); beforeWrite = table => Object.assign(table['doctor-1'], change);
     const result = await decide('APPROVE');
     assert.deepEqual([result.status, result.body.error], [409, 'REVIEW_CHANGED'], JSON.stringify(change));

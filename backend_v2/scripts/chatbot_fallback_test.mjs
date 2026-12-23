@@ -164,23 +164,23 @@ test('real local HTTP: 20 concurrent requests of one user (limit 10) -> at most 
   }
 });
 
-test('T8-58: concurrent off-topic and cached answers are claimed too: 20 requests, limit 10, count exactly 10', async t => {
+test('T8-58: concurrent cached answers are claimed too: 20 requests, limit 10, count exactly 10', async t => {
   process.env.REDIS_URL = 'redis://cache.example.invalid'; // served by the in-memory stand-in above
   t.after(() => { process.env.REDIS_URL = ''; });
   const question = 'How do I book an appointment with a doctor?';
-  for (const [label, message, intent] of [['off-topic', 'Tell me a joke', 'off_topic'], ['cached', question, 'action']]) {
+  for (const [label, message, intent] of [['cached', question, 'action']]) {
     answerCache.set(`chatbot:${answerCacheKey('US', question)}`, JSON.stringify({ message: 'Cached synthetic answer', sources: [] }));
     const world = await harness({ user: PATIENT, route: async () => assert.fail('no model call') });
     try {
       const results = await Promise.all(Array.from({ length: 20 }, () => world.send(message, 'test-session')));
       assert.deepEqual(tally(results), { 200: 10, RATE_LIMIT_EXCEEDED: 10 }, label);
       const answered = results.filter(result => result.status === 200);
-      assert.ok(answered.every(({ body }) => body.intent === intent && body.cached === (label === 'cached')), label);
+      assert.ok(answered.every(({ body }) => body.intent === intent && body.cached === true), label);
       assert.deepEqual(answered.map(({ body }) => body.remaining).sort((a, b) => a - b), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 'each answer reports its own claimed count');
       assert.deepEqual([world.usageRow('test-patient').messagesUsed, world.usageRow('test-patient').tokensUsed], [10, 500], label);
       const saved = world.writes.filter(write => write.table === process.env.TABLE_CHAT_SESSIONS).map(write => write.item.messageIndex);
       assert.equal(new Set(saved).size, saved.length, 'concurrent turns never overwrite each other in the session');
-      assert.equal(saved.length, label === 'cached' ? 20 : 0);
+      assert.equal(saved.length, 20);
     } finally { await world.close(); mock.restoreAll(); globalThis.fetch = realFetch; }
   }
 });

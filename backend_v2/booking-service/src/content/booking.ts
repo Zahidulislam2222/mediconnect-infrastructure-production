@@ -17,6 +17,12 @@ export const BOOKING_PAYMENT_COPY = {
     unknown: "We could not confirm your payment. Check Billing before you try again, so that you do not pay twice.",
 };
 
+/** Answers when a doctor sets a visit status that does not follow from the visit. */
+export const VISIT_PROGRESS_COPY = {
+    notAllowed: "The visit cannot be changed to this status.",
+    tooEarly: "The visit has not started yet.",
+};
+
 /** Answers of the per-account rate limits (429). */
 export const RATE_LIMIT_COPY = {
     transactional: "Fraud Prevention: Too many transactional attempts.",

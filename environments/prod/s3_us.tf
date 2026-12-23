@@ -61,6 +61,8 @@ module "s3_us" {
           prefix          = "patient/"
           tags            = { "auto-delete" = "true" }
           expiration_days = 1
+          # The bucket keeps versions: without this the photo stays as an old version for 7 years (T8-67).
+          noncurrent_version_expiration_days = 1
         },
         {
           id                                 = "noncurrent-version-cleanup"
@@ -82,10 +84,11 @@ module "s3_us" {
       ]
       lifecycle_rules = [
         {
-          id              = "Delete-Doctor-Biometrics-Immediately"
-          prefix          = "doctor/"
-          tags            = { "DataType" = "Biometric" }
-          expiration_days = 1
+          id                                 = "Delete-Doctor-Biometrics-Immediately"
+          prefix                             = "doctor/"
+          tags                               = { "DataType" = "Biometric" }
+          expiration_days                    = 1
+          noncurrent_version_expiration_days = 1 # see patient ID photos above (T8-67)
         },
         {
           id              = "7-Year-Doctor-Retention-Purge"

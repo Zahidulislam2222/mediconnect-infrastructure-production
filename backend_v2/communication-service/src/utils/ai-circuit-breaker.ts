@@ -14,9 +14,9 @@ export type { AIResponse, ModelConfig } from './ai-provider';
 export class AICircuitBreaker {
     constructor(private readonly provider: AIProvider = new AIProvider()) {}
 
-    /** Text generation with the GENERATION model settings. */
-    public async generateResponse(prompt: string, logs: string[], region: string): Promise<AIResponse> {
-        return this.generateWithConfig(prompt, logs, region, taskConfig('GENERATION'));
+    /** Text generation with the GENERATION model settings. `system` is the service's own fixed text. */
+    public async generateResponse(prompt: string, logs: string[], region: string, system?: string): Promise<AIResponse> {
+        return this.generateWithConfig(prompt, logs, region, taskConfig('GENERATION'), system);
     }
 
     /** Image analysis with the VISION model settings. Unsupported image formats are refused before any call. */

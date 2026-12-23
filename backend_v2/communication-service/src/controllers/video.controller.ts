@@ -11,7 +11,7 @@ import { publishEvent, EventType } from '../../../shared/event-bus';
 import { loadAnalyticsRow } from '../../../shared/analytics-sink';
 import { createHash, randomUUID } from "crypto";
 import { getCancellationSettings, requiredEnv, setting } from '../../../shared/settings';
-import { checkInRefusal, isAppointmentPatient } from '../../../shared/check-in';
+import { checkInRefusal, completableFrom, isAppointmentPatient } from '../../../shared/check-in';
 
 const catchAsync = (fn: any) => (req: Request, res: Response, next: NextFunction) => {
     Promise.resolve(fn(req, res, next)).catch(next);
@@ -19,6 +19,10 @@ const catchAsync = (fn: any) => (req: Request, res: Response, next: NextFunction
 
 const TABLE_SESSIONS = setting("TABLE_SESSIONS");
 const BASE_RECORDING_BUCKET = setting("RECORDING_BUCKET");
+const appointmentsTable = () => setting("TABLE_APPOINTMENTS");
+// As in booking: a cancellation in progress owns the appointment, but a claim whose request died does not block it for ever.
+const CLAIM_FREE = "(attribute_not_exists(cancellationClaim) OR cancellationClaimedAt < :staleClaim)";
+const staleClaimCutoff = () => new Date(Date.now() - getCancellationSettings().claimTtlSeconds * 1000).toISOString();
 
 // 🟢 GDPR FIX: Extract region
 export const extractRegion = (req: Request): string => requestJurisdiction(req);
@@ -30,13 +34,35 @@ export const extractRegion = (req: Request): string => requestJurisdiction(req);
 async function recordArrival(db: ReturnType<typeof getRegionalClient>, apt: Record<string, any>): Promise<boolean> {
     try {
         await db.send(new UpdateCommand({
-            TableName: "mediconnect-appointments",
+            TableName: appointmentsTable(),
             Key: { appointmentId: apt.appointmentId },
             UpdateExpression: `SET patientArrived = :arrived, patientArrivedAt = if_not_exists(patientArrivedAt, :arrivedAt)${apt.resource ? ", #res.#s = :fhirArrived" : ""}`,
-            // As in booking: a claim whose request died does not block the visit for ever.
-            ConditionExpression: "#s = :status AND (attribute_not_exists(cancellationClaim) OR cancellationClaimedAt < :staleClaim)",
+            ConditionExpression: `#s = :status AND ${CLAIM_FREE}`,
             ExpressionAttributeNames: { "#s": "status", ...(apt.resource ? { "#res": "resource" } : {}) },
-            ExpressionAttributeValues: { ":arrived": true, ":arrivedAt": new Date().toISOString(), ":status": apt.status, ":staleClaim": new Date(Date.now() - getCancellationSettings().claimTtlSeconds * 1000).toISOString(), ...(apt.resource ? { ":fhirArrived": "arrived" } : {}) }
+            ExpressionAttributeValues: { ":arrived": true, ":arrivedAt": new Date().toISOString(), ":status": apt.status, ":staleClaim": staleClaimCutoff(), ...(apt.resource ? { ":fhirArrived": "arrived" } : {}) }
+        }));
+        return true;
+    } catch (error: any) {
+        if (error?.name === "ConditionalCheckFailedException") return false;
+        throw error;
+    }
+}
+
+/**
+ * Completes the visit the call belonged to. COMPLETED opens billing codes and the doctor's payout, so only a visit that is
+ * still confirmed (and has started) or in progress gets it. False: it was cancelled, missed, refunded, not started yet or
+ * already completed, and stays as it is. Any other database error is thrown.
+ */
+async function completeVisit(db: ReturnType<typeof getRegionalClient>, apt: Record<string, any>): Promise<boolean> {
+    const from = completableFrom(apt);
+    try {
+        await db.send(new UpdateCommand({
+            TableName: appointmentsTable(), Key: { appointmentId: apt.appointmentId },
+            UpdateExpression: `SET #s = :completed, lastUpdated = :now${apt.resource ? ", #res.#s = :fulfilled" : ""}`,
+            ConditionExpression: `(${from.map((_, i) => `#s = :from${i}`).join(" OR ")}) AND ${CLAIM_FREE}`,
+            ExpressionAttributeNames: { "#s": "status", ...(apt.resource ? { "#res": "resource" } : {}) },
+            ExpressionAttributeValues: { ":completed": "COMPLETED", ":now": new Date().toISOString(), ":staleClaim": staleClaimCutoff(),
+                ...Object.fromEntries(from.map((status, i) => [`:from${i}`, status])), ...(apt.resource ? { ":fulfilled": "fulfilled" } : {}) }
         }));
         return true;
     } catch (error: any) {
@@ -64,7 +90,7 @@ export const createOrJoinSession = catchAsync(async (req: Request, res: Response
 
     try {
         const aptRes = await regionalDb.send(new GetCommand({
-            TableName: "mediconnect-appointments",
+            TableName: appointmentsTable(),
             Key: { appointmentId }
         }));
 
@@ -180,7 +206,7 @@ export const endSession = catchAsync(async (req: Request, res: Response) => {
     try {
 
         const aptRes = await regionalDb.send(new GetCommand({
-            TableName: "mediconnect-appointments",
+            TableName: appointmentsTable(),
             Key: { appointmentId }
         }));
 
@@ -188,7 +214,7 @@ export const endSession = catchAsync(async (req: Request, res: Response) => {
             return res.status(403).json({ error: "Unauthorized to end this session." });
         }
 
-        if (!isDoctor) {
+        if (!isDoctor || aptRes.Item.doctorId !== userId) {
             await writeAuditLog(userId, aptRes.Item.patientId, "ILLEGAL_MEETING_TERMINATION", "Patient attempted to destroy Chime meeting", { region, ipAddress: req.ip });
             return res.status(403).json({ error: "Only the presiding physician can end the consultation session." });
         }
@@ -204,27 +230,20 @@ export const endSession = catchAsync(async (req: Request, res: Response) => {
 
         if (session?.meeting?.MeetingId) {
             try { await chimeClient.send(new DeleteMeetingCommand({ MeetingId: session.meeting.MeetingId })); } catch (error: any) { if (error.name !== 'NotFoundException') throw new Error('CONSULTATION_CLEANUP_INCOMPLETE', { cause: error }); }
+            // Before the session row goes: if this fails, the doctor can end the call again and nothing is lost.
+            const completed = await completeVisit(regionalDb, aptRes.Item);
+            if (completed) {
+                // Analytics and the event, both without waiting for them.
+                pushAppointmentCompletedToBigQuery({
+                    appointmentId,
+                    doctorId: aptRes.Item.doctorId,
+                    patientId: aptRes.Item.patientId,
+                    specialization: aptRes.Item.specialization
+                }, region).catch(e => safeError('[VIDEO] BigQuery appointment sync failed', { error: (e as Error).message }));
+                publishEvent(EventType.APPOINTMENT_COMPLETED, { appointmentId, userId, status: "COMPLETED" }, region).catch(() => {});
+            }
             await regionalDb.send(new DeleteCommand({ TableName: TABLE_SESSIONS, Key: { appointmentId } }));
-            
-            await regionalDb.send(new UpdateCommand({
-                TableName: "mediconnect-appointments", Key: { appointmentId },
-                UpdateExpression: "SET #res.#stat = :s, #s = :legacyStatus",
-                ExpressionAttributeNames: { "#res": "resource", "#stat": "status", "#s": "status" },
-                ExpressionAttributeValues: { ":s": "fulfilled", ":legacyStatus": "COMPLETED" }
-            }));
-
-            await writeAuditLog(userId, userId, "VIDEO_SESSION_ENDED", `Meeting ${appointmentId} ended`, { region, ipAddress: req.ip });
-
-            // BigQuery: stream COMPLETED status for analytics (fire-and-forget)
-            pushAppointmentCompletedToBigQuery({
-                appointmentId,
-                doctorId: aptRes.Item.doctorId,
-                patientId: aptRes.Item.patientId,
-                specialization: aptRes.Item.specialization
-            }, region).catch(e => safeError('[VIDEO] BigQuery appointment sync failed', { error: (e as Error).message }));
-
-            // Event bus: appointment completed via video session end
-            publishEvent(EventType.APPOINTMENT_COMPLETED, { appointmentId, userId, status: "COMPLETED" }, region).catch(() => {});
+            await writeAuditLog(userId, userId, "VIDEO_SESSION_ENDED", `Meeting ${appointmentId} ended${completed ? "" : "; visit status left unchanged"}`, { region, ipAddress: req.ip });
         }
 
         res.json({ success: true, message: "Meeting ended successfully" });

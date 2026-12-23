@@ -835,13 +835,14 @@ export const verifyDiploma = catchAsync(async (req: Request, res: Response) => {
             await docClient.send(new UpdateCommand({
                 TableName: CONFIG.DYNAMO_TABLE,
                 Key: { doctorId: id },
-                UpdateExpression: "SET isDiplomaAutoVerified = :v, isOfficerApproved = :o, verificationStatus = :s, diplomaUrl = :u, aiExtractedText = :txt REMOVE credentialReviewNote, credentialReviewedAt, credentialReviewedBy", // an earlier review was about the earlier file; the audit log keeps it
+                UpdateExpression: "SET isDiplomaAutoVerified = :v, isOfficerApproved = :o, verificationStatus = :s, diplomaUrl = :u, diplomaUploadedAt = :uploaded, aiExtractedText = :txt REMOVE credentialReviewNote, credentialReviewedAt, credentialReviewedBy", // an earlier review was about the earlier file; the audit log keeps it
                 ConditionExpression: `${NOT_ERASED_CONDITION} AND ${NOT_SUSPENDED_CONDITION}`,
                 ExpressionAttributeValues: {
                     ":v": isLegit,
                     ":o": false,
                     ":s": status,
                     ":u": `s3://${ownBucket}/${s3Key}`,
+                    ":uploaded": new Date().toISOString(), // a new file under the same key is a new version to review
                     ":txt": fullOcrText.substring(0, 500),
                     ":erasedStatus": ERASED_STATUS,
                     ":suspendedStatus": SUSPENDED_STATUS

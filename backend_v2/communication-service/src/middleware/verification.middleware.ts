@@ -3,25 +3,31 @@ import { getRegionalClient } from '../../../shared/aws-config';
 import { GetCommand } from "@aws-sdk/lib-dynamodb";
 import { logger } from "../../../shared/logger";
 import { setting } from '../../../shared/settings';
+import { ACCOUNT_SUSPENDED, isPatientSuspended } from '../../../shared/account-status';
 import { assistantCopy } from '../utils/assistant-content';
-import { emergencyLine } from '../utils/emergency';
+import { languageOf, withEmergencyLine } from './emergency.middleware';
+
+type Access = 'open' | 'unverified' | 'suspended';
 
 /** The caller's identity check, read fresh. A patient whose record is being erased counts as not verified. */
-async function isVerified(user: any): Promise<boolean> {
+async function accessOf(user: any): Promise<Access> {
     const db = getRegionalClient(user.region);
     if (user.isDoctor) {
         const { Item } = await db.send(new GetCommand({ TableName: setting("TABLE_DOCTORS"), Key: { doctorId: user.id }, ProjectionExpression: "isIdentityVerified, verificationStatus" }));
-        return Item?.isIdentityVerified === true && Item.verificationStatus === 'APPROVED';
+        return Item?.isIdentityVerified === true && Item.verificationStatus === 'APPROVED' ? 'open' : 'unverified';
     }
-    const { Item } = await db.send(new GetCommand({ TableName: setting("TABLE_PATIENTS"), Key: { patientId: user.id }, ProjectionExpression: "isIdentityVerified, erasure" }));
-    return Item?.isIdentityVerified === true && !['IN_PROGRESS', 'RETRY_REQUIRED', 'COMPLETED'].includes(Item.erasure?.state);
+    const { Item } = await db.send(new GetCommand({ TableName: setting("TABLE_PATIENTS"), Key: { patientId: user.id }, ProjectionExpression: "isIdentityVerified, erasure, #status", ExpressionAttributeNames: { "#status": "status" } }));
+    if (Item?.isIdentityVerified !== true || ['IN_PROGRESS', 'RETRY_REQUIRED', 'COMPLETED'].includes(Item.erasure?.state)) return 'unverified';
+    return isPatientSuspended(Item) ? 'suspended' : 'open';
 }
 
-export const requireIdentityVerification = async (req: Request, res: Response, next: NextFunction) => {
+const identityCheck = ({ whileSuspended = false } = {}) => async (req: Request, res: Response, next: NextFunction) => {
     const user = (req as any).user;
     if (!user || !user.id) return res.status(401).json({ error: "Unauthorized" });
     try {
-        if (await isVerified(user)) return next();
+        const access = await accessOf(user);
+        if (access === 'open') return next();
+        if (access === 'suspended') return whileSuspended ? next() : res.status(403).json(ACCOUNT_SUSPENDED);
         return res.status(403).json({ error: user.isDoctor
             ? "Compliance Block: You must verify your Medical Credentials before accessing the calendar."
             : "HIPAA Security Block: You must complete Photo ID Verification before booking appointments." });
@@ -31,16 +37,22 @@ export const requireIdentityVerification = async (req: Request, res: Response, n
     }
 };
 
+export const requireIdentityVerification = identityCheck();
+/** For messages already sent and visits already booked, which a suspended patient keeps; sending a message has its own check. */
+export const requireIdentityForExisting = identityCheck({ whileSuspended: true });
+
 /** The same rule for the assistant. It runs after the emergency check, and its refusals still say where to turn. */
 export const requireAssistantAccess = async (req: Request, res: Response, next: NextFunction) => {
     const user = (req as any).user;
     if (!user || !user.id) return res.status(401).json({ error: "Unauthorized" });
-    const line = emergencyLine(/^eu/i.test(String(user.region ?? '')) ? 'EU' : 'US', 'en');
+    const errors = assistantCopy.errors[languageOf(req)];
     try {
-        if (await isVerified(user)) return next();
-        return res.status(403).json({ error: 'IDENTITY_NOT_VERIFIED', message: `${assistantCopy.errors.identity}\n\n${line}` });
+        const access = await accessOf(user);
+        if (access === 'open') return next();
+        if (access === 'suspended') return res.status(403).json({ error: ACCOUNT_SUSPENDED.error, message: withEmergencyLine(req, errors.suspended) });
+        return res.status(403).json({ error: 'IDENTITY_NOT_VERIFIED', message: withEmergencyLine(req, errors.identity) });
     } catch (error) {
         logger.error("[VERIFICATION] Assistant access check failed", { error: (error as any).message });
-        return res.status(503).json({ error: 'ASSISTANT_UNAVAILABLE', message: `${assistantCopy.errors.unavailable}\n\n${line}` });
+        return res.status(503).json({ error: 'ASSISTANT_UNAVAILABLE', message: withEmergencyLine(req, errors.unavailable) });
     }
 };

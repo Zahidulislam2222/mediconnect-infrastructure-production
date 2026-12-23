@@ -31,7 +31,7 @@ router.use(authMiddleware);
 // Subscription lifecycle
 router.post('/create', requirePatient, requireIdentityVerification, validate({ body: CreateSubscriptionSchema }), createSubscription);
 router.post('/cancel', requirePatient, validate({ body: CancelSubscriptionSchema }), cancelSubscription);
-router.post('/upgrade', requirePatient, validate({ body: UpgradeSubscriptionSchema }), upgradeSubscription);
+router.post('/upgrade', requirePatient, requireIdentityVerification, validate({ body: UpgradeSubscriptionSchema }), upgradeSubscription);
 router.get('/status', getSubscriptionStatus);
 router.get('/portal', requirePatient, getCustomerPortal);
 

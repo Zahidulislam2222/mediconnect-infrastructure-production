@@ -23,7 +23,8 @@ import { safeError } from './logger';
 import { requestJurisdiction } from './region-context';
 import { setting } from './settings';
 
-const TABLE_EMERGENCY = setting("TABLE_EMERGENCY_ACCESS");
+/** Read when used: services that import only isApprovedDoctor have no such table. */
+const emergencyTable = () => setting("TABLE_EMERGENCY_ACCESS");
 const DEFAULT_DURATION_MINUTES = 60;
 const MAX_DURATION_MINUTES = 120;
 
@@ -64,7 +65,7 @@ const activeKey = (actorId: string, patientId: string) =>
 /** The holder's override for this patient while it lasts. Throws when the table cannot be read. */
 async function findActiveOverride(region: string, actorId: string, patientId: string): Promise<ActiveOverride | undefined> {
     const { Item } = await getRegionalClient(region).send(new GetCommand({
-        TableName: TABLE_EMERGENCY, Key: activeKey(actorId, patientId), ConsistentRead: true,
+        TableName: emergencyTable(), Key: activeKey(actorId, patientId), ConsistentRead: true,
     }));
     const override = Item as ActiveOverride | undefined;
     return override && override.actorId === actorId && override.patientId === patientId && override.expiresAtMs > Date.now() ? override : undefined;
@@ -76,7 +77,7 @@ async function listActiveOverrides(region: string, actorId?: string): Promise<Ac
     let ExclusiveStartKey: Record<string, any> | undefined;
     do {
         const page: any = await getRegionalClient(region).send(new ScanCommand({
-            TableName: TABLE_EMERGENCY, ConsistentRead: true, ExclusiveStartKey,
+            TableName: emergencyTable(), ConsistentRead: true, ExclusiveStartKey,
             FilterExpression: `begins_with(overrideId, :active) AND expiresAtMs > :now${actorId ? ' AND actorId = :actor' : ''}`,
             ExpressionAttributeValues: { ':active': ACTIVE_PREFIX, ':now': Date.now(), ...(actorId ? { ':actor': actorId } : {}) },
         }));
@@ -154,7 +155,7 @@ export const requestEmergencyAccess = async (req: Request, res: Response) => {
 
         // Both rows or none: no override without its record. A new grant for the same patient replaces the running one.
         await getRegionalClient(region).send(new TransactWriteCommand({ TransactItems: [
-            { Put: { TableName: TABLE_EMERGENCY, Item: {
+            { Put: { TableName: emergencyTable(), Item: {
                 overrideId,
                 actorId: user.id,
                 patientId,
@@ -168,7 +169,7 @@ export const requestEmergencyAccess = async (req: Request, res: Response) => {
                 ipAddress: req.ip,
                 ttl: Math.floor(expiresAt / 1000) + 7 * 365 * 24 * 60 * 60, // 7-year retention
             } } },
-            { Put: { TableName: TABLE_EMERGENCY, Item: {
+            { Put: { TableName: emergencyTable(), Item: {
                 ...activeKey(user.id, patientId), ...override, ttl: Math.ceil(expiresAt / 1000),
             } } },
         ] }));
@@ -297,7 +298,7 @@ export const revokeEmergencyAccess = async (req: Request, res: Response) => {
 
         // A doctor may revoke only their own override.
         const db = getRegionalClient(region);
-        const { Item: grant } = await db.send(new GetCommand({ TableName: TABLE_EMERGENCY, Key: { overrideId }, ConsistentRead: true }));
+        const { Item: grant } = await db.send(new GetCommand({ TableName: emergencyTable(), Key: { overrideId }, ConsistentRead: true }));
         const own = grant?.actorId && grant.patientId && (user.isAdmin || grant.actorId === user.id);
         const active = own ? await findActiveOverride(region, grant.actorId, grant.patientId) : undefined;
         if (!active || active.grantId !== overrideId) {
@@ -307,9 +308,9 @@ export const revokeEmergencyAccess = async (req: Request, res: Response) => {
         try {
             // The condition keeps a newer grant for the same patient from being ended by the id of an older one.
             await db.send(new TransactWriteCommand({ TransactItems: [
-                { Delete: { TableName: TABLE_EMERGENCY, Key: activeKey(active.actorId, active.patientId),
+                { Delete: { TableName: emergencyTable(), Key: activeKey(active.actorId, active.patientId),
                     ConditionExpression: 'grantId = :grant', ExpressionAttributeValues: { ':grant': overrideId } } },
-                { Update: { TableName: TABLE_EMERGENCY, Key: { overrideId },
+                { Update: { TableName: emergencyTable(), Key: { overrideId },
                     UpdateExpression: 'SET #s = :s, revokedBy = :rb, revokedAt = :ra', ConditionExpression: 'attribute_exists(overrideId)',
                     ExpressionAttributeNames: { '#s': 'status' },
                     ExpressionAttributeValues: { ':s': 'revoked', ':rb': user.id, ':ra': new Date().toISOString() } } },

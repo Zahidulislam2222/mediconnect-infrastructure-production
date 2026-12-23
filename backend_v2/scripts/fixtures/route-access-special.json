@@ -1,12 +1,15 @@
 {
   "patient GET /.well-known/smart-configuration": {
-    "reason": "SMART App Launch is not implemented: 501 for everyone"
+    "reason": "SMART App Launch is not implemented: 501 for everyone",
+    "public": "501 for everyone"
   },
   "patient GET /fhir/authorize": {
-    "reason": "SMART App Launch is not implemented: 501 for everyone"
+    "reason": "SMART App Launch is not implemented: 501 for everyone",
+    "public": "501 for everyone"
   },
   "patient POST /fhir/token": {
-    "reason": "SMART App Launch is not implemented: 501 for everyone"
+    "reason": "SMART App Launch is not implemented: 501 for everyone",
+    "public": "501 for everyone"
   },
   "patient GET /fhir/launch": {
     "reason": "SMART App Launch is not implemented: 501 for everyone"
@@ -15,10 +18,12 @@
     "reason": "needs the provider's code and state; without them nothing is read"
   },
   "doctor GET /doctors/auth/google/callback": {
-    "reason": "needs a signed state; without it nothing is read"
+    "reason": "needs a signed state; without it nothing is read",
+    "public": "called by the provider; the signed state identifies the doctor"
   },
   "doctor GET /drugs/ndc/lookup/:ndc": {
-    "reason": "public medical reference at an outside service, unreachable in this test"
+    "reason": "public medical reference at an outside service, unreachable in this test",
+    "sends": "the product code from the address, no person"
   },
   "doctor POST /upload-scan": {
     "reason": "no file in this request; the handler stores a scan under the caller's own id"
@@ -52,7 +57,13 @@
   "doctor POST /pharmacy/fulfill": {
     "byDesign": {
       "an approved doctor who does not treat the patient": "any approved clinician may hand out a prescription whose pickup code the patient shows; scripts/pharmacy_access_http_test.mjs"
-    }
+    },
+    "states": [
+      "READY_FOR_PICKUP",
+      "ISSUED",
+      "PENDING",
+      "PICKED_UP"
+    ]
   },
   "doctor GET /doctors/npi/lookup": {
     "reason": "public medical reference at an outside service, unreachable in this test"
@@ -107,5 +118,138 @@
   },
   "communication POST /ai/symptoms": {
     "reason": "about the caller's own symptoms; the AI provider is unreachable in this test and the answer is refused safely"
+  },
+  "patient GET /public/knowledge": {
+    "public": "published health articles"
+  },
+  "patient GET /public/knowledge/:id": {
+    "public": "published health articles"
+  },
+  "patient GET /fhir/metadata": {
+    "public": "the FHIR capability statement holds no data"
+  },
+  "doctor GET /doctors/npi/validate/:npi": {
+    "echo": "repeats the number it was asked to check"
+  },
+  "booking POST /appointments": {
+    "reason": "the slot rules refuse this time; what a booking does is tested in scripts/booking_refund_http_test.mjs"
+  },
+  "staff POST /shifts": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    },
+    "reason": "needs a staff form; other callers are refused before the form is read"
+  },
+  "staff GET /shifts": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    }
+  },
+  "staff PUT /shifts": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    },
+    "reason": "needs a staff form; other callers are refused before the form is read"
+  },
+  "staff DELETE /shifts/:shiftId": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    }
+  },
+  "staff POST /tasks": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    },
+    "reason": "needs a staff form; other callers are refused before the form is read"
+  },
+  "staff GET /tasks": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    }
+  },
+  "staff PUT /tasks": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    },
+    "reason": "needs a staff form; other callers are refused before the form is read"
+  },
+  "staff DELETE /tasks/:taskId": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    }
+  },
+  "staff PUT /announcements/:announcementId": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    }
+  },
+  "staff DELETE /announcements/:announcementId": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    }
+  },
+  "doctor POST /ehr": {
+    "bodies": [
+      {
+        "action": "list_records",
+        "recordIdToDelete": "victim-record",
+        "recordId": "victim-record",
+        "fileName": "x.pdf",
+        "fileType": "application/pdf",
+        "fileSize": 10,
+        "s3Key": "victim-patient/00000000-0000-4000-8000-000000000001",
+        "description": "x"
+      },
+      {
+        "action": "add_clinical_note",
+        "recordIdToDelete": "victim-record",
+        "recordId": "victim-record",
+        "fileName": "x.pdf",
+        "fileType": "application/pdf",
+        "fileSize": 10,
+        "s3Key": "victim-patient/00000000-0000-4000-8000-000000000001",
+        "description": "x"
+      },
+      {
+        "action": "save_record_metadata",
+        "recordIdToDelete": "victim-record",
+        "recordId": "victim-record",
+        "fileName": "x.pdf",
+        "fileType": "application/pdf",
+        "fileSize": 10,
+        "s3Key": "victim-patient/00000000-0000-4000-8000-000000000001",
+        "description": "x"
+      },
+      {
+        "action": "delete_record",
+        "recordIdToDelete": "victim-record",
+        "recordId": "victim-record",
+        "fileName": "x.pdf",
+        "fileType": "application/pdf",
+        "fileSize": 10,
+        "s3Key": "victim-patient/00000000-0000-4000-8000-000000000001",
+        "description": "x"
+      },
+      {
+        "action": "request_upload",
+        "recordIdToDelete": "victim-record",
+        "recordId": "victim-record",
+        "fileName": "x.pdf",
+        "fileType": "application/pdf",
+        "fileSize": 10,
+        "s3Key": "victim-patient/00000000-0000-4000-8000-000000000001",
+        "description": "x"
+      },
+      {
+        "action": "get_view_url",
+        "recordIdToDelete": "victim-record",
+        "recordId": "victim-record",
+        "fileName": "x.pdf",
+        "fileType": "application/pdf",
+        "fileSize": 10,
+        "s3Key": "victim-patient/00000000-0000-4000-8000-000000000001",
+        "description": "x"
+      }
+    ]
   }
 }

@@ -19,17 +19,21 @@ const express = require('express');
 const { ChimeSDKMeetingsClient } = require('@aws-sdk/client-chime-sdk-meetings');
 const aws = require('./dist/shared/aws-config.js');
 const audit = require('./dist/shared/audit.js');
+const bus = require('./dist/shared/event-bus.js');
+const sink = require('./dist/shared/analytics-sink.js');
 const { validate, VideoSessionBody } = require('./dist/shared/validation.js');
-const { createOrJoinSession } = require('./dist/communication-service/src/controllers/video.controller.js');
+const { createOrJoinSession, endSession } = require('./dist/communication-service/src/controllers/video.controller.js');
 
 const PATIENT = 'test-patient', DOCTOR = 'test-doctor', STRANGER = 'test-stranger', MINUTE = 60_000;
-let apt, sessions, updates, chime, beforeUpdate, server;
+let apt, sessions, updates, chime, reported, beforeUpdate, server;
 const fromNow = minutes => new Date(Date.now() + minutes * MINUTE).toISOString();
 const visit = (minutes, extra = {}) => ({ appointmentId: 'apt-1', patientId: PATIENT, doctorId: DOCTOR, status: 'CONFIRMED',
   timeSlot: fromNow(minutes), resource: { status: 'booked' }, ...extra });
 
 beforeEach(async () => {
-  sessions = new Map(); updates = []; chime = []; beforeUpdate = undefined;
+  sessions = new Map(); updates = []; chime = []; reported = []; beforeUpdate = undefined;
+  mock.method(bus, 'publishEvent', async (type, detail) => { reported.push([type, detail.status]); });
+  mock.method(sink, 'loadAnalyticsRow', async (table, row) => { reported.push([table, row.status]); });
   mock.method(audit, 'writeAuditLog', async () => {});
   mock.method(ChimeSDKMeetingsClient.prototype, 'send', async command => {
     chime.push(command.constructor.name);
@@ -38,8 +42,10 @@ beforeEach(async () => {
   mock.method(aws, 'getRegionalClient', () => ({ send: async ({ constructor: { name }, input }) => {
     if (input.TableName === process.env.TABLE_SESSIONS) {
       if (name === 'GetCommand') return { Item: sessions.get(input.Key.appointmentId) };
+      if (name === 'DeleteCommand') { sessions.delete(input.Key.appointmentId); return {}; }
       sessions.set(input.Item.appointmentId, input.Item); return {};
     }
+    assert.equal(input.TableName, process.env.TABLE_APPOINTMENTS);
     if (name === 'GetCommand') return { Item: structuredClone(apt) };
     assert.equal(name, 'UpdateCommand');
     beforeUpdate?.();
@@ -51,12 +57,14 @@ beforeEach(async () => {
     if (/patientArrived = :arrived/.test(input.UpdateExpression)) apt.patientArrived = input.ExpressionAttributeValues[':arrived'];
     if (/patientArrivedAt = if_not_exists\(patientArrivedAt, :arrivedAt\)/.test(input.UpdateExpression)) apt.patientArrivedAt ??= input.ExpressionAttributeValues[':arrivedAt'];
     else if (/patientArrivedAt = /.test(input.UpdateExpression)) apt.patientArrivedAt = input.ExpressionAttributeValues[':arrivedAt'];
-    if (input.UpdateExpression.includes('#res.')) apt.resource.status = 'arrived';
+    if (input.ExpressionAttributeValues[':completed']) { apt.status = 'COMPLETED'; if (apt.resource) apt.resource.status = 'fulfilled'; }
+    else if (input.UpdateExpression.includes('#res.')) apt.resource.status = 'arrived';
     return {};
   } }));
   const app = express(); app.use(express.json());
-  app.use((req, _res, next) => { const id = req.get('x-test-user'); req.user = { id, sub: id, region: 'US', isDoctor: id === DOCTOR }; next(); });
+  app.use((req, _res, next) => { const id = req.get('x-test-user'); req.user = { id, sub: id, region: 'US', isDoctor: id === DOCTOR || id === req.get('x-test-doctor') }; next(); });
   app.post('/video/session', validate({ body: VideoSessionBody }), createOrJoinSession);
+  app.delete('/video/session', endSession);
   server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
 });
 afterEach(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); mock.restoreAll(); });
@@ -141,4 +149,61 @@ test('an abandoned cancellation claim stops blocking the visit once it has expir
   const ttl = Number(process.env.CANCELLATION_CLAIM_TTL_SECONDS);
   apt = claimed(ttl - 60); assert.equal((await join(PATIENT)).status, 409, 'still running');
   apt = claimed(ttl + 60); assert.equal((await join(PATIENT)).status, 200, 'its request died'); assert.equal(apt.patientArrived, true);
+});
+
+const end = async (user = DOCTOR, headers = {}) => {
+  sessions.set('apt-1', { appointmentId: 'apt-1', meeting: { MeetingId: 'meeting-1' } }); chime = []; updates = []; reported = [];
+  return endAgain(user, headers);
+};
+const endAgain = async (user = DOCTOR, headers = {}) => {
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/video/session?appointmentId=apt-1`, { method: 'DELETE', headers: { 'x-user-region': 'US', 'x-test-user': user, ...headers } });
+  await new Promise(resolve => setTimeout(resolve, 10)); // the reports are sent without waiting for them
+  return response.status;
+};
+const REPORTED = [['appointments_stream', 'COMPLETED'], [bus.EventType.APPOINTMENT_COMPLETED, 'COMPLETED']];
+
+test('the doctor ending the call completes a confirmed visit after its start, or one in progress at any time', async () => {
+  for (const [minutes, extra] of [[-20, {}], [-20, { status: 'IN_PROGRESS' }], [15, { status: 'IN_PROGRESS' }], [-20, { resource: undefined }]]) {
+    apt = visit(minutes, extra);
+    assert.equal(await end(), 200); assert.equal(apt.status, 'COMPLETED');
+    if (apt.resource) assert.equal(apt.resource.status, 'fulfilled');
+    assert.deepEqual([chime, sessions.size, reported.sort()], [['DeleteMeetingCommand'], 0, [...REPORTED].sort()]);
+  }
+});
+
+test('ending the call of a cancelled, missed, refunded or completed visit changes and reports nothing', async () => {
+  for (const status of ['CANCELLED', 'CANCELLED_NO_SHOW', 'REFUNDED', 'COMPLETED']) {
+    apt = visit(-20, { status });
+    assert.equal(await end(), 200, status);
+    assert.deepEqual([apt.status, apt.resource.status, chime, sessions.size, reported], [status, 'booked', ['DeleteMeetingCommand'], 0, []], status);
+  }
+  // Cancelled between the read and the write, or being cancelled right now.
+  apt = visit(-20); beforeUpdate = () => { apt.status = 'CANCELLED'; };
+  assert.deepEqual([await end(), apt.status, sessions.size, reported], [200, 'CANCELLED', 0, []]);
+  apt = visit(-20); beforeUpdate = () => { apt.cancellationClaim = 'claim-1'; apt.cancellationClaimedAt = new Date().toISOString(); };
+  assert.deepEqual([await end(), apt.status, sessions.size, reported], [200, 'CONFIRMED', 0, []]);
+});
+
+test('a confirmed visit whose call ends before its start stays confirmed, as in booking', async () => {
+  for (const timeSlot of [fromNow(10), 'not a date', undefined]) {
+    apt = visit(0, { timeSlot });
+    assert.deepEqual([await end(), apt.status, sessions.size, reported], [200, 'CONFIRMED', 0, []], timeSlot);
+  }
+  // The doctor started the visit elsewhere after this request had read it.
+  apt = visit(10); beforeUpdate = () => { apt.status = 'IN_PROGRESS'; };
+  assert.deepEqual([await end(), apt.status], [200, 'COMPLETED']);
+});
+
+test('a database error is not a completed visit, and ending again finishes it', async () => {
+  apt = visit(-20); beforeUpdate = () => { throw Object.assign(new Error('test: throttled'), { name: 'ProvisionedThroughputExceededException' }); };
+  assert.deepEqual([await end(), apt.status, sessions.size, reported], [500, 'CONFIRMED', 1, []]);
+  beforeUpdate = undefined;
+  assert.deepEqual([await endAgain(), apt.status, sessions.size, reported.length], [200, 'COMPLETED', 0, 2]);
+});
+
+test('only the doctor of the visit ends it, not a patient who is a doctor elsewhere', async () => {
+  for (const [user, headers] of [[PATIENT, {}], [PATIENT, { 'x-test-doctor': PATIENT }], [STRANGER, { 'x-test-doctor': STRANGER }]]) {
+    apt = visit(-20);
+    assert.deepEqual([await end(user, headers), apt.status, chime, sessions.size, reported], [403, 'CONFIRMED', [], 1, []]);
+  }
 });

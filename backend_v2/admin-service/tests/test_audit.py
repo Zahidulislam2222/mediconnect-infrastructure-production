@@ -6,6 +6,7 @@ audit logs must be accessible to compliance officers. These tests
 verify the audit log viewer and the underlying write_audit_log function.
 """
 import asyncio
+import json
 from unittest.mock import patch, MagicMock, AsyncMock
 import uuid
 
@@ -130,3 +131,72 @@ def test_audit_write_function(mock_boto_resource, mock_breach, mock_event):
     assert item["service"] == "admin-service"
     assert "timestamp" in item
     assert "logId" in item
+
+
+class _Pages:
+    """A table that answers in small unsorted pages and applies the filter after the page is cut, as DynamoDB does."""
+
+    def __init__(self, rows, size=7):
+        self.rows, self.size, self.scans = rows, size, 0
+
+    def scan(self, FilterExpression=None, ExclusiveStartKey=None, Limit=None):
+        self.scans += 1
+        start = (ExclusiveStartKey or {}).get("at", 0)
+        end = start + min(Limit or self.size, self.size)
+        found = [row for row in self.rows[start:end] if FilterExpression is None or _matches(FilterExpression, row)]
+        return {"Items": found, **({"LastEvaluatedKey": {"at": end}} if end < len(self.rows) else {})}
+
+
+def _matches(condition, row):
+    expression = condition.get_expression()
+    left, right = expression["values"]
+    if expression["operator"] == "AND":
+        return _matches(left, row) and _matches(right, row)
+    if expression["operator"] == "OR":
+        return _matches(left, row) or _matches(right, row)
+    return row.get(left.name) == right
+
+
+def _entries(count):
+    rows = [{"logId": f"{n:04d}", "timestamp": f"2026-03-01T{n // 60:02d}:{n % 60:02d}:00Z", "actorId": "a" if n % 10 else "rare", "action": "READ"} for n in range(count)]
+    return sorted(rows, key=lambda row: (int(row["logId"]) * 37) % 101)
+
+
+@patch("routers.audit.write_audit_log", new_callable=AsyncMock)
+@patch("routers.audit.get_table")
+def test_the_newest_entries_are_listed_page_by_page(mock_get_table, mock_audit, client, mock_require_admin):
+    """Found 2026-12-23: 50 arbitrary rows were sorted, so 2 of the 60 newest events were shown."""
+    mock_get_table.return_value = _Pages(_entries(100))
+    seen, start_key = [], None
+    while True:
+        params = {"limit": 40, **({"start_key": json.dumps(start_key)} if start_key else {})}
+        data = client.get("/api/v1/admin/audit/logs", params=params).json()
+        assert data["complete"] is True
+        seen += [entry["logId"] for entry in data["logs"]]
+        start_key = data["lastEvaluatedKey"]
+        if not start_key:
+            break
+    assert seen == [f"{n:04d}" for n in reversed(range(100))]
+    filtered = client.get("/api/v1/admin/audit/logs", params={"limit": 5, "actor_id": "rare", "action": "READ"}).json()
+    assert [entry["logId"] for entry in filtered["logs"]] == ["0090", "0080", "0070", "0060", "0050"]
+    for bad in ("[object Object]", "{}", "[]", "null"):
+        assert client.get("/api/v1/admin/audit/logs", params={"start_key": bad}).status_code == 400, bad
+
+
+@patch("routers.audit.write_audit_log", new_callable=AsyncMock)
+@patch("routers.audit.get_table")
+def test_the_trail_of_a_person_covers_every_service(mock_get_table, mock_audit, client, mock_require_admin):
+    about = [{"logId": "n1", "timestamp": "2026-03-02", "actorId": "doctor", "patientId": "p1"}, {"logId": "n2", "timestamp": "2026-03-03", "actorId": "admin", "targetId": "p1"},
+             {"logId": "n3", "timestamp": "2026-03-04", "actorId": "p1"}]
+    mock_get_table.return_value = _Pages([*_entries(60), *about])
+    data = client.get("/api/v1/admin/audit/logs/user/p1").json()
+    assert [entry["logId"] for entry in data["logs"]] == ["n3", "n2", "n1"] and data["complete"] is True
+    assert client.get("/api/v1/admin/audit/logs/user/p1", params={"limit": 2}).json()["complete"] is False
+
+
+@patch("routers.audit.MAX_PAGES", 3)
+@patch("routers.audit.write_audit_log", new_callable=AsyncMock)
+@patch("routers.audit.get_table")
+def test_a_table_too_large_to_read_is_said_to_be_incomplete(mock_get_table, mock_audit, client, mock_require_admin):
+    mock_get_table.return_value = _Pages(_entries(100))
+    assert client.get("/api/v1/admin/audit/logs").json()["complete"] is False

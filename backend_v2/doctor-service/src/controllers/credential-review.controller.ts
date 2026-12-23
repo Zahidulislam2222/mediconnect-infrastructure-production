@@ -22,7 +22,7 @@ const catchAsync = (handler: (req: Request, res: Response) => Promise<unknown>) 
     (req: Request, res: Response, next: NextFunction) => { handler(req, res).catch(next); };
 
 /** What the officer judged. A decision counts only while all of it is unchanged. */
-const REVIEWED_FIELDS = ['name', 'specialization', 'licenseNumber', 'diplomaUrl', 'aiExtractedText'] as const;
+const REVIEWED_FIELDS = ['name', 'specialization', 'licenseNumber', 'diplomaUrl', 'diplomaUploadedAt', 'aiExtractedText'] as const;
 const reviewVersion = (row: DoctorRow) =>
     createHash('sha256').update(JSON.stringify(REVIEWED_FIELDS.map(field => row[field] ?? null))).digest('hex');
 

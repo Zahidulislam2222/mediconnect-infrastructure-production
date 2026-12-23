@@ -32,9 +32,9 @@ let server;
 before(async () => { server = app.listen(0, '127.0.0.1'); await once(server, 'listening'); });
 after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
 beforeEach(() => { database = { isIdentityVerified: true }; audits = []; models = []; });
-const post = async (path, body, { user = 'patient-1', region = 'US' } = {}) => {
+const post = async (path, body, { user = 'patient-1', region = 'US', ip } = {}) => {
   const response = await fetch(`http://127.0.0.1:${server.address().port}${path}`, { method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-user-region': region, ...(user ? { authorization: `Bearer ${user}` } : {}) }, body: JSON.stringify(body) });
+    headers: { 'content-type': 'application/json', 'x-user-region': region, ...(ip ? { 'x-forwarded-for': ip } : {}), ...(user ? { authorization: `Bearer ${user}` } : {}) }, body: JSON.stringify(body) });
   return { status: response.status, body: await response.json() };
 };
 const STATES = { 'verified': { isIdentityVerified: true }, 'photo ID not verified': { isIdentityVerified: false }, 'no profile yet': undefined, 'erasure running': { isIdentityVerified: true, erasure: { state: 'IN_PROGRESS' } }, 'database down': 'down' };
@@ -71,6 +71,41 @@ test('anything else keeps the identity check; the refusal names the way out and 
   database = { isIdentityVerified: false };
   for (const path of ['/ai/imaging', '/ai/predict', '/ai/summarize', '/video/session']) assert.equal((await post(path, {})).status, 403, path);
   assert.deepEqual(models, []);
+});
+
+test('round 3: every refusal of the two routes carries the line of the region in the language of the message', async () => {
+  const german = 'ich habe seit gestern einen leichten Husten und bin müde';
+  for (const [label, state, path, body, status] of [
+    ['identity, symptom checker', { isIdentityVerified: false }, '/ai/symptoms', { text: german }, 403], ['identity, assistant', { isIdentityVerified: false }, '/chatbot/message', { message: german }, 403],
+    ['database down, symptom checker', 'down', '/ai/symptoms', { text: german }, 500], ['database down, assistant', 'down', '/chatbot/message', { message: german }, 503],
+    ['form check', { isIdentityVerified: true }, '/ai/symptoms', { text: `${german} `.repeat(200) }, 400]]) {
+    database = state;
+    const response = await post(path, body, { region: 'EU', user: `patient-${label.replace(/\W/g, '')}` });
+    assert.equal(response.status, status, label); assert.match(response.body.message, /Notfall.*112 an/s, `${label}: ${JSON.stringify(response.body)}`);
+  }
+  assert.match((await post('/ai/symptoms', { text: 'a mild cough' }, { user: '' })).body.message, /911/, 'not signed in');
+  database = { isIdentityVerified: false }; let last;
+  for (let i = 0; i < 6; i++) last = await post('/ai/symptoms', { text: 'a mild cough' }, { user: 'patient-toomany' });
+  assert.equal(last.status, 429); assert.match(last.body.message, /911.*988/s);
+});
+
+test('round 3: an address that used up its requests still gets the guidance for an emergency, and only for that', async () => {
+  const ip = '198.51.100.7', from = (path, body, options) => post(path, body, { ip, ...options });
+  database = { isIdentityVerified: false }; let status;
+  for (let i = 0; i < 101; i++) ({ status } = await from('/chatbot/message', { message: 'How do I book?' }));
+  assert.equal(status, 429);
+  audits = [];
+  const chat = await from('/chatbot/message', { message: 'my dad has chest pain', sessionId: 's-1' }, { region: 'EU' });
+  assert.deepEqual([chat.status, chat.body.intent, chat.body.sessionId], [200, 'emergency', 's-1']); assert.match(chat.body.message, /112/);
+  const symptoms = await from('/ai/symptoms', { text: 'I cannot breathe' });
+  assert.deepEqual([symptoms.status, symptoms.body.success, symptoms.body.analysis.risk], [200, true, 'Critical']); assert.match(symptoms.body.analysis.reason, /911/);
+  assert.deepEqual([audits, models], [[], []], 'nothing is written or paid for over the limit');
+  const other = await from('/chatbot/message', { message: 'something feels odd with my mother' });
+  assert.equal(other.status, 429); assert.match(other.body.message, /911/);
+  assert.equal((await from('/chatbot/message', { message: 'I have chest pain' }, { user: '' })).status, 401);
+  assert.equal((await from('/video/session', {})).status, 429);
+  const preflight = await fetch(`http://127.0.0.1:${server.address().port}/chatbot/message`, { method: 'OPTIONS', headers: { origin: 'https://example.invalid', 'x-forwarded-for': ip } });
+  assert.notEqual(preflight.status, 429, 'the browser can still ask');
 });
 
 test('without a sign-in nothing is answered, also not on the moved routes', async () => {

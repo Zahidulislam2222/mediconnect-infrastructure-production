@@ -215,7 +215,7 @@ export const createPatient = catchAsync(async (req: Request, res: Response) => {
         ],
         gender: gender?.toLowerCase(),
         birthDate: dob,
-        address: req.body.address ? [{ use: "home", text: req.body.address }] : [],
+        address: [], // sign-up asks for no address; the profile page saves it encrypted in the row's own field
         communication: [{ language: { coding: [{ system: "urn:ietf:bcp:47", code: req.body.language || "en" }] }, preferred: true }],
         meta: { lastUpdated: timestamp, versionId: "1" }
     };
@@ -288,6 +288,14 @@ export const createPatient = catchAsync(async (req: Request, res: Response) => {
 /**
  * 2. GET PROFILE (Strict Ownership Check)
  */
+/** The patient's own fields that are stored encrypted (D-25: the address too; rows saved before that hold it readable). */
+const ENCRYPTED_PROFILE_FIELDS = ['name', 'dob', 'phone', 'email', 'address'] as const;
+/** Puts the readable values into the row; throws when one cannot be decrypted. */
+async function decryptOwnFields(row: Record<string, any>, region: string): Promise<void> {
+    const stored = Object.fromEntries(ENCRYPTED_PROFILE_FIELDS.filter(field => typeof row[field] === 'string' && row[field]).map(field => [field, row[field] as string]));
+    Object.assign(row, await decryptPHI(stored, region));
+}
+
 /** Admin ids the admin service records on a patient row (suspend/reactivate); never returned (Phase 4 review 2 #4). */
 const ADMIN_ID_FIELDS = ['suspendedBy', 'reactivatedBy'] as const;
 function withoutAdminIds<T extends Record<string, any> | undefined>(row: T): T {
@@ -337,14 +345,7 @@ export const getProfile = catchAsync(async (req: Request, res: Response) => {
 
     // 🟢 HIPAA: Decrypt PHI fields before returning to client
     try {
-        const decrypted = await decryptPHI(
-            { name: response.Item.name, dob: response.Item.dob, phone: response.Item.phone, email: response.Item.email },
-            region
-        );
-        if (decrypted.name) response.Item.name = decrypted.name;
-        if (decrypted.dob) response.Item.dob = decrypted.dob;
-        if (decrypted.phone) response.Item.phone = decrypted.phone;
-        if (decrypted.email) response.Item.email = decrypted.email;
+        await decryptOwnFields(response.Item, region);
     } catch { return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'Protected data is temporarily unavailable.' }); }
 
     response.Item.avatar = await signAvatarUrl(response.Item.avatar, region, targetId);
@@ -401,11 +402,9 @@ export const updateProfile = catchAsync(async (req: Request, res: Response) => {
 
             // FHIR Mapping
             if (field === 'name') {
-                parts.push("#res.#nm[0].#txt = :fhirName");
+                parts.push("#res.#nm = :fhirName"); // filled with the encrypted name below
                 names["#res"] = "resource";
                 names["#nm"] = "name";
-                names["#txt"] = "text";
-                values[":fhirName"] = body[field];
             }
             if (field === 'dob') {
                 parts.push("#res.#bd = :dob");
@@ -413,9 +412,9 @@ export const updateProfile = catchAsync(async (req: Request, res: Response) => {
                 names["#bd"] = "birthDate";
             }
             if (field === 'phone') {
-                parts.push("#res.telecom[1].#val = :phone");
+                parts.push("#res.#tel = :telecom"); // filled with the encrypted phone below
                 names["#res"] = "resource";
-                names["#val"] = "value";
+                names["#tel"] = "telecom";
             }
         }
     });
@@ -428,18 +427,28 @@ export const updateProfile = catchAsync(async (req: Request, res: Response) => {
         if (values[':name']) phiFields.name = values[':name'];
         if (values[':dob']) phiFields.dob = values[':dob'];
         if (values[':phone']) phiFields.phone = values[':phone'];
+        if (values[':address']) phiFields.address = values[':address'];
         if (Object.keys(phiFields).length > 0) {
             const encrypted = await encryptPHI(phiFields, region);
             if (encrypted.name) values[':name'] = encrypted.name;
             if (encrypted.dob) values[':dob'] = encrypted.dob;
             if (encrypted.phone) values[':phone'] = encrypted.phone;
+            if (encrypted.address) values[':address'] = encrypted.address;
         }
     } catch {
         return res.status(503).json({ code: 'PHI_ENCRYPTION_UNAVAILABLE', error: 'Protected data could not be saved. Please retry later.' });
     }
 
-    // Sync FHIR resource name with encrypted value
-    if (values[':fhirName'] && values[':name']) values[':fhirName'] = values[':name'];
+    // Sync the FHIR resource with the encrypted values, in the shape sign-up stores.
+    if (names['#nm']) values[':fhirName'] = [{ use: 'official', text: values[':name'], family: values[':name'], given: [values[':name']] }];
+    if (names['#tel']) {
+        // D-24: the list is written as a whole. Sign-up without a phone stores the e-mail only, and DynamoDB refuses a
+        // path to a second entry that does not exist.
+        const current = await dynamicDb.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { patientId: requestedId }, ConsistentRead: true }));
+        if (!current.Item) return res.status(404).json({ error: 'Profile not found.' });
+        const others = (current.Item.resource?.telecom ?? []).filter((entry: any) => entry?.system !== 'phone');
+        values[':telecom'] = [...others, ...(values[':phone'] ? [{ system: 'phone', value: values[':phone'], use: 'mobile' }] : [])];
+    }
 
     const now = new Date().toISOString();
     parts.push("#updatedAt = :now", "#res.#meta.#lu = :now");
@@ -465,7 +474,10 @@ export const updateProfile = catchAsync(async (req: Request, res: Response) => {
     // Event bus: patient updated
     publishEvent(EventType.PATIENT_UPDATED, { patientId: requestedId, updatedBy: requesterId }, region).catch(() => {});
 
-    res.json({ message: "Profile updated successfully", profile: withoutAdminIds(response.Attributes) });
+    const profile: Record<string, any> = { ...response.Attributes };
+    // The change is saved: when the values cannot be read back now, the answer leaves the profile out rather than fail.
+    const readable = await decryptOwnFields(profile, region).then(() => true, () => false);
+    res.json({ message: "Profile updated successfully", ...(readable ? { profile: withoutAdminIds(profile) } : {}) });
 });
 
 /**
@@ -656,12 +668,14 @@ await workflow.stage('appointments', async () => {
         ExpressionAttributeValues: { ":pid": userId }
     }));
     const appointments = apptQuery.Items || [];
-    const nowMs = Date.parse(progress.requestedAt);
+    // Upcoming as of the approval, which every retry shares: visits held between the request and the approval stay.
+    const nowMs = Date.parse(userCheck.Item!.erasureApproval.reviewedAt ?? progress.requestedAt);
     if (!Number.isFinite(nowMs)) throw new Error('PRIVACY_INVALID_REQUEST_TIME');
     for (const apt of appointments) {
         const aptTimeMs = new Date(apt.timeSlot).getTime();
         const isFuture = aptTimeMs > nowMs;
-        const isNotCancelled = apt.status !== "CANCELLED" && apt.status !== "CANCELLED_NO_SHOW";
+        // A visit that took place, is taking place or was already cancelled or refunded is never refunded here.
+        const isOpen = !/^(?:COMPLETED|IN_PROGRESS|CANCELLED|REFUNDED)/.test(String(apt.status));
         // GDPR Anonymization for FHIR Resource
         const fhirResource = apt.resource || {};
         fhirResource.name = [{ use: "official", text: ERASED_MARKER }];
@@ -700,7 +714,7 @@ await workflow.stage('appointments', async () => {
                     if (![404, 410].includes(calErr.response?.status)) throw calErr;
                 }
             }
-        if (isFuture && isNotCancelled) {
+        if (isFuture && isOpen) {
             // 1. Refund the future appointment
             let refundId = "NOT_APPLICABLE";
             if (apt.paymentId && apt.paymentId !== "TEST_MODE" && apt.paymentStatus === 'paid') {
@@ -1263,7 +1277,7 @@ await workflow.stage('ehr-objects', async () => {
         await workflow.stage('connections-after-identity', async () => { await eraseConnectionRows(); await eraseAssistantRows(); });
         await workflow.stage('profile', async () => {
             await rawDb.send(new UpdateCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { patientId: userId },
-                UpdateExpression: 'SET #s = :status, #n = :name, email = :null, avatar = :null, phone = :null, address = :null, dob = :null, #resource = :empty, preferences = :empty, fcmToken = :null, isIdentityVerified = :false',
+                UpdateExpression: 'SET #s = :status, #n = :name, email = :null, avatar = :null, phone = :null, address = :null, dob = :null, #resource = :empty, preferences = :empty, fcmToken = :null, isIdentityVerified = :false REMOVE suspendReason',
                 ConditionExpression: 'erasureOwner = :owner', ExpressionAttributeNames: { '#s': 'status', '#n': 'name', '#resource': 'resource' },
                 ExpressionAttributeValues: { ':status': 'ERASED_WITH_RETENTION', ':name': 'REMOVED', ':null': null, ':empty': {}, ':false': false, ':owner': owner } }));
         });
@@ -1315,10 +1329,12 @@ export const reviewErasure = catchAsync(async (req: Request, res: Response) => {
     await db.send(new UpdateCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { patientId: req.params.patientId },
         // A refusal gives the account back: whatever is booked or subscribed until a later approval must be erased too, so
         // the next run repeats every step. Each step is safe to repeat, as a crash before its record was stored requires.
-        UpdateExpression: `SET erasureApproval = :approval, erasureReviews = list_append(if_not_exists(erasureReviews, :empty), :review)${refused ? ', erasure.#completed = :empty' : ''}`,
-        ...(refused ? { ExpressionAttributeNames: { '#completed': 'completed' } } : {}),
+        UpdateExpression: `SET erasureApproval = :approval, erasureReviews = list_append(if_not_exists(erasureReviews, :empty), :review)${refused ? ', erasure.#completed = :empty, erasure.#state = :waiting' : ''}`,
+        ...(refused ? { ExpressionAttributeNames: { '#completed': 'completed', '#state': 'state' } } : {}),
         ConditionExpression: 'erasure.requestId = :request AND attribute_not_exists(erasureOwner) AND (attribute_not_exists(legalHold) OR legalHold = :false)',
-        ExpressionAttributeValues: { ':approval': approval, ':empty': [], ':review': [approval], ':request': body.data.requestId, ':false': false },
+        ExpressionAttributeValues: { ':approval': approval, ':empty': [], ':review': [approval], ':request': body.data.requestId, ':false': false,
+            // An erasure that had stopped half-way would keep the doctors out of the account that was given back.
+            ...(refused ? { ':waiting': 'REVIEW_REQUIRED' } : {}) },
     }));
     } catch (error: any) {
         await writeAuditLog(identity.id, req.params.patientId, 'ERASURE_REVIEW_NOT_APPLIED', 'Erasure review decision was not stored', {
@@ -1469,14 +1485,7 @@ export const getPatientById = catchAsync(async (req: Request, res: Response) => 
 
     // 🟢 HIPAA: Decrypt PHI fields before returning to client
     try {
-        const decrypted = await decryptPHI(
-            { name: response.Item.name, dob: response.Item.dob, phone: response.Item.phone, email: response.Item.email },
-            region
-        );
-        if (decrypted.name) response.Item.name = decrypted.name;
-        if (decrypted.dob) response.Item.dob = decrypted.dob;
-        if (decrypted.phone) response.Item.phone = decrypted.phone;
-        if (decrypted.email) response.Item.email = decrypted.email;
+        await decryptOwnFields(response.Item, region);
     } catch { return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'Protected data is temporarily unavailable.' }); }
 
     response.Item.avatar = await signAvatarUrl(response.Item.avatar, region, requestedId);
@@ -1509,15 +1518,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     const patientData = patientResponse.Item;
     // 🟢 HIPAA: Decrypt PHI fields before export
     try {
-        const decrypted = await decryptPHI({ name: patientData.name, dob: patientData.dob, phone: patientData.phone, email: patientData.email }, region);
-        if (decrypted.name)
-            patientData.name = decrypted.name;
-        if (decrypted.dob)
-            patientData.dob = decrypted.dob;
-        if (decrypted.phone)
-            patientData.phone = decrypted.phone;
-        if (decrypted.email)
-            patientData.email = decrypted.email;
+        await decryptOwnFields(patientData, region);
     }
     catch {
         throw new Error("PRIVACY_EXPORT_INCOMPLETE");

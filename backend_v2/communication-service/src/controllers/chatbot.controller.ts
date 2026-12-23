@@ -17,7 +17,8 @@ import { getAssistantSettings, setting } from '../../../shared/settings';
 import { createAssistantStore } from '../services/assistant-store';
 import { AssistantDependencies, runAssistantTurn } from '../services/assistant-turn';
 import { assistantCopy } from '../utils/assistant-content';
-import { detectEmergency, emergencyLine } from '../utils/emergency';
+import { languageOf, withEmergencyLine } from '../middleware/emergency.middleware';
+import { detectEmergency } from '../utils/emergency';
 import { modelRouter } from '../utils/model-router';
 
 const LIGHTRAG_URL = setting("LIGHTRAG_URL");
@@ -116,7 +117,7 @@ export const sendMessage = catchAsync(async (req: Request, res: Response) => {
         return res.status(status).json(body);
     } catch (err: any) {
         safeError(`Assistant turn failed: ${err?.message}`);
-        return res.status(503).json({ error: 'ASSISTANT_UNAVAILABLE', message: `${assistantCopy.errors.unavailable}\n\n${emergencyLine(region, 'en')}` });
+        return res.status(503).json({ error: 'ASSISTANT_UNAVAILABLE', message: withEmergencyLine(req, assistantCopy.errors[languageOf(req)].unavailable) });
     }
 });
 

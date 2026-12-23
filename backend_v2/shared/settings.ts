@@ -381,6 +381,11 @@ export function getAssistantSettings(): AssistantSettings {
         limits[match[1]] = { messages: Number(match[2]), tokens: Number(match[3]) };
     }
     if (!limits.public || !limits.free) throw new Error('Invalid configuration: ASSISTANT_PLAN_LIMITS');
+    // The whole service shares AI_DAILY_CALL_CAP, and an answer takes two calls (answer and validation): one person may use a share of it.
+    const share = requiredUnitInterval('ASSISTANT_MAX_DAILY_SHARE');
+    if (share === 0) throw new Error('Invalid configuration: ASSISTANT_MAX_DAILY_SHARE');
+    const mostMessages = Math.max(1, Math.floor(requiredPositiveInteger('AI_DAILY_CALL_CAP') * share / 2));
+    for (const limit of Object.values(limits)) limit.messages = Math.min(limit.messages, mostMessages);
     return {
         enabled: enabled === 'true', limits,
         messageMaxLength: requiredPositiveInteger('ASSISTANT_MESSAGE_MAX_LENGTH'),

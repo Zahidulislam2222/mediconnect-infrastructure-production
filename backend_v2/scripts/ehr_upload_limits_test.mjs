@@ -57,3 +57,21 @@ test('other types, empty, oversized or non-integer sizes are refused before any 
     assert.equal(result.body.uploadUrl, undefined);
   }
 });
+
+test('the limit also holds through the real route: its body check passes the size on (D-18)', async () => {
+  const express = require('express');
+  const auth = require('./dist/doctor-service/src/middleware/auth.middleware.js');
+  const signIn = (req, _res, next) => { req.user = { id: 'test-patient', sub: 'test-patient', region: 'US', isPatient: true }; next(); };
+  for (const guard of ['authMiddleware', 'patientRecordsAuthMiddleware', 'patientOwnedPharmacyAuthMiddleware']) mock.method(auth, guard, signIn);
+  mock.method(aws, 'getRegionalS3Client', () => new S3Client({ region: 'us-east-1', credentials: { accessKeyId: 'test-access-key', secretAccessKey: 'test-secret' } }));
+  mock.method(access, 'requirePatientClinicalAccess', async () => true);
+  mock.method(audit, 'writeAuditLog', async () => {});
+  const routes = require('./dist/doctor-service/src/modules/clinical/clinical.routes.js');
+  const app = express(); app.use(express.json()); app.use(routes.clinicalRoutes ?? routes.default);
+  const server = app.listen(0, '127.0.0.1'); await new Promise(resolve => server.once('listening', resolve));
+  const ask = async fileSize => (await fetch(`http://127.0.0.1:${server.address().port}/ehr`, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'request_upload', patientId: 'test-patient', fileName: 'x.pdf', fileType: 'application/pdf', fileSize }) })).status;
+  try {
+    assert.deepEqual([await ask(1024), await ask(5_000_000_000), await ask('100'), await ask(undefined)], [200, 413, 413, 200]);
+  } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
+});

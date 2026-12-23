@@ -32,9 +32,9 @@ for (const mode of ['generateResponse', 'generateWithConfig']) {
       reserveCall: async () => true, recordUsage: async () => undefined,
     });
     const service = new AICircuitBreaker(provider);
-    await assert.rejects(service[mode]('Synthetic symptoms', [], 'EU', {
+    await assert.rejects(service[mode]('Synthetic symptoms', [], 'EU', ...(mode === 'generateWithConfig' ? [{
       primaryModel: 'test-model', backupModel: 'test-backup', maxTokens: 1, effort: 'low',
-    }), AIUnavailableError);
+    }] : [])), AIUnavailableError);
     assert.equal(calls.length, 1, 'a non-API error is not re-sent to the backup');
   });
 }
@@ -63,7 +63,7 @@ test('real local HTTP controller returns503 with no report or persistence on una
       });
       assert.equal(response.status, 503);
       assert.deepEqual(await response.json(), { success: false, status: 'unavailable', code: 'AI_ASSESSMENT_UNAVAILABLE',
-        message: 'If this may be an emergency, or you are thinking about harming yourself, call 112 now.' });
+        message: 'The symptom check is temporarily unavailable. Please try again later, or book an appointment with a doctor.\n\nIf this may be an emergency, or you are thinking about harming yourself, call 112 now.' });
     }
   } finally {
     server.closeAllConnections(); // keep-alive sockets would hold server.close() open (review 3 #7)

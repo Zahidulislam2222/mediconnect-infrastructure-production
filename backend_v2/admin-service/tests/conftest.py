@@ -4,6 +4,8 @@ Shared pytest fixtures for admin-service tests.
 Provides mock AWS clients, authenticated admin users, and DynamoDB table
 stubs so that no real AWS calls are made during testing.
 """
+from itertools import count
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -13,6 +15,8 @@ with patch("boto3.resource") as mock_resource, \
     from main import app
 
 from fastapi.testclient import TestClient
+
+_client_numbers = count()
 
 
 @pytest.fixture(autouse=True)
@@ -35,8 +39,8 @@ def no_live_aws(monkeypatch, tmp_path):
 
 @pytest.fixture
 def client():
-    """FastAPI test client."""
-    return TestClient(app)
+    """FastAPI test client. Each test calls from its own address: the service allows 100 requests per address and 15 minutes."""
+    return TestClient(app, client=(f"test-client-{next(_client_numbers)}", 50000))
 
 
 @pytest.fixture

@@ -20,15 +20,16 @@ import { ERASED_MARKER } from '../../../shared/erasure';
 import { arrivedInTime, checkInRefusal, isAppointmentPatient } from '../../../shared/check-in';
 import { CANCELLATION_COPY, CHECK_IN_COPY, RECEIPT_NAME_FALLBACK, RECEIPT_STATUS, REFUND_NOTICES, type RefundStatus } from '../content/cancellation';
 import {
-    CLEANUP_CANCELLABLE, DOCTOR_CANCELLABLE, DOCTOR_FAULT_AFTER_START_MINUTES, FHIR_CANCELLED, MANUAL_REFUND_LEDGER_STATUS,
-    NO_SHOW_AFTER_START_MINUTES, NO_SHOW_MARKABLE, PATIENT_CANCELLABLE, REFUNDED_STATUS, refundBillId
+    CHECK_IN_OPENS_BEFORE_START_MINUTES, CLEANUP_CANCELLABLE, DOCTOR_CANCELLABLE, DOCTOR_FAULT_AFTER_START_MINUTES, FHIR_CANCELLED, MANUAL_REFUND_LEDGER_STATUS,
+    NO_SHOW_AFTER_START_MINUTES, NO_SHOW_MARKABLE, PATIENT_CANCELLABLE, REFUNDED_STATUS, VISIT_PROGRESS, refundBillId
 } from '../cancellation-policy';
 import { patientContactEmail, notifyPatient } from '../patient-contact';
 import { doctorTitle } from '../doctor-title';
 import { ageInYears } from '../patient-age';
 import { captureBookingPayment, isCardDecline } from '../booking-payment';
 import { SLOT_MINUTES, canonicalStart, isBookableStart, overlapBounds } from '../slot-rules';
-import { BOOKING_COPY, BOOKING_PAYMENT_COPY } from '../content/booking';
+import { BOOKING_COPY, BOOKING_PAYMENT_COPY, VISIT_PROGRESS_COPY } from '../content/booking';
+import { BOOKING_PAYMENT_PROCESSING } from '../../../shared/billing-status';
 import {
     PLANS,
     PlanId,
@@ -82,12 +83,16 @@ async function overlapsAnotherVisit(docClient: ReturnType<typeof getRegionalClie
     return false;
 }
 
+/** A booking this recent may be missing from the index still. */
+const INDEX_SETTLE_MS = 60_000;
+
 /**
  * Removes the doctor-patient care link when the cancelled visit was their only one. Every page is read: a Limit is
- * applied before the filter, so "one row, none matching" does not mean "no other visit" (D-17).
+ * applied before the filter, so "one row, none matching" does not mean "no other visit" (D-17). The index can lag behind a
+ * booking made a moment ago, which wrote the link anew: such a link is kept.
  */
-async function endCareLinkWithoutVisits(docClient: ReturnType<typeof getRegionalClient>, cancelled: { appointmentId?: string; patientId?: string; doctorId?: string }): Promise<void> {
-    const { appointmentId, patientId, doctorId } = cancelled;
+async function endCareLinkWithoutVisits(docClient: ReturnType<typeof getRegionalClient>, cancelled: { appointmentId?: string; patientId?: string; doctorId?: string; createdAt?: string }): Promise<void> {
+    const { appointmentId, patientId, doctorId, createdAt = '' } = cancelled;
     if (!patientId || !doctorId) return;
     try {
         let ExclusiveStartKey: Record<string, unknown> | undefined;
@@ -103,10 +108,16 @@ async function endCareLinkWithoutVisits(docClient: ReturnType<typeof getRegional
             if (page.Items?.length) return;
             ExclusiveStartKey = page.LastEvaluatedKey;
         } while (ExclusiveStartKey);
-        for (const Key of [{ PK: `PATIENT#${patientId}`, SK: `DOCTOR#${doctorId}` }, { PK: `DOCTOR#${doctorId}`, SK: `PATIENT#${patientId}` }]) {
-            await docClient.send(new DeleteCommand({ TableName: setting("TABLE_GRAPH"), Key }));
-        }
+        // Both directions or neither: one left over would still open part of the patient's history to the doctor.
+        await docClient.send(new TransactWriteCommand({ TransactItems: [
+            { PK: `PATIENT#${patientId}`, SK: `DOCTOR#${doctorId}` }, { PK: `DOCTOR#${doctorId}`, SK: `PATIENT#${patientId}` },
+        ].map(Key => ({ Delete: {
+            TableName: setting("TABLE_GRAPH"), Key,
+            ConditionExpression: "attribute_not_exists(createdAt) OR createdAt = :own OR createdAt < :settled",
+            ExpressionAttributeValues: { ":own": createdAt, ":settled": new Date(Date.now() - INDEX_SETTLE_MS).toISOString() },
+        } })) }));
     } catch (error: any) {
+        if (error?.name === 'TransactionCanceledException' && error.CancellationReasons?.some((reason: any) => reason?.Code === 'ConditionalCheckFailed')) return;
         logger.error("[BOOKING] Failed to clean graph-data on cancel", { error: error.message });
     }
 }
@@ -155,7 +166,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
 
     const [patientRes, doctorRes] = await Promise.all([
         docClient.send(new GetCommand({ TableName: requiredResourceName("TABLE_PATIENTS"), Key: { patientId }, ConsistentRead: true })),
-        docClient.send(new GetCommand({ TableName: TABLE_DOCTORS, Key: { doctorId } }))
+        docClient.send(new GetCommand({ TableName: TABLE_DOCTORS, Key: { doctorId }, ConsistentRead: true }))
     ]);
 
     if (!patientRes.Item || patientRes.Item.status === 'DELETED' || patientRes.Item.isIdentityVerified !== true) {
@@ -362,13 +373,42 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
     // This ensures money is never marked as "PAID" unless Stripe confirms it.
     // ─────────────────────────────────────────────────────────────────────────
 
+    const ledgerRow = {
+        billId: transactionId, referenceId: appointmentId, patientId, doctorId, type: "BOOKING_FEE",
+        amount: amountToCharge / 100, currency: "USD", createdAt: timestamp,
+        description: `Consultation with ${actualDoctorName}`, paymentIntentId
+    };
+    const ledgerKey = { TableName: requiredResourceName("TABLE_TRANSACTIONS"), Key: { billId: transactionId } };
+    /** Best effort: a row that keeps saying PROCESSING is settled by the payment webhook or by a person. */
+    const closeLedgerRow = async (command: UpdateCommand | DeleteCommand) => {
+        try { await docClient.send(command); }
+        catch (error: any) { logger.error("[BOOKING] The payment record could not be updated", { appointmentId, billId: transactionId, error: error?.name }); }
+    };
+
     // Step 1: Capture payment BEFORE committing to database
     if (stripeInstance && paymentIntentId) {
+        // Written before the money is taken, so a lost answer or a stopped process leaves a record: the patient sees it in
+        // Billing, and the payment webhook settles it for review. The booking replaces it below.
+        try {
+            await docClient.send(new PutCommand({ TableName: ledgerKey.TableName, Item: { ...ledgerRow, status: BOOKING_PAYMENT_PROCESSING } }));
+        } catch (error: any) {
+            logger.error("[BOOKING] The payment record could not be written; nothing is captured", { appointmentId, error: error?.name });
+            await stripeInstance.paymentIntents.cancel(paymentIntentId).catch((cancelError: any) => logger.warn("[BOOKING] Hold not released; it expires", { appointmentId, type: cancelError?.type }));
+            try { await docClient.send(new DeleteCommand({ TableName: TABLE_LOCKS, Key: { lockId: lockKey } })); } catch { logger.warn('BOOKING_COMPENSATION_FAILED'); }
+            return res.status(503).json({ error: "Payment Failed", code: 'PAYMENT_UNAVAILABLE', message: BOOKING_PAYMENT_COPY.unavailable });
+        }
         const outcome = await captureBookingPayment(stripeInstance.paymentIntents, paymentIntentId, (step, error: any) =>
             logger.error("[BOOKING] Payment step failed", { step, appointmentId, paymentIntentId, type: error?.type, code: error?.code }));
         if (outcome !== 'captured') {
             // No booking is written. An unknown outcome is for a person: money may have been taken without a booking.
-            if (outcome === 'unknown') logger.error("CRITICAL ESCALATION: Booking payment outcome unknown. Manual reconciliation required.", { appointmentId, paymentIntentId });
+            const stillProcessing = { ConditionExpression: "#s = :processing", ExpressionAttributeNames: { "#s": "status" } };
+            if (outcome === 'unknown') {
+                logger.error("CRITICAL ESCALATION: Booking payment outcome unknown. Manual reconciliation required.", { appointmentId, paymentIntentId });
+                await closeLedgerRow(new UpdateCommand({ ...ledgerKey, ...stillProcessing, UpdateExpression: "SET outcomeUnknownAt = :now",
+                    ExpressionAttributeValues: { ":processing": BOOKING_PAYMENT_PROCESSING, ":now": new Date().toISOString() } }));
+            } else {
+                await closeLedgerRow(new DeleteCommand({ ...ledgerKey, ...stillProcessing, ExpressionAttributeValues: { ":processing": BOOKING_PAYMENT_PROCESSING } }));
+            }
             if (lockKey) {
                 try { await docClient.send(new DeleteCommand({ TableName: TABLE_LOCKS, Key: { lockId: lockKey } })); } catch { logger.warn('BOOKING_COMPENSATION_FAILED'); }
             }
@@ -401,13 +441,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
             {
                 Put: {
                     TableName: requiredResourceName("TABLE_TRANSACTIONS"),
-                    Item: {
-                        billId: transactionId, referenceId: appointmentId,
-                        patientId, doctorId, type: "BOOKING_FEE",
-                        amount: amountToCharge / 100, currency: "USD",
-                        status: "PAID", createdAt: timestamp,
-                        description: `Consultation with ${actualDoctorName}`, paymentIntentId
-                    }
+                    Item: { ...ledgerRow, status: "PAID" }
                 }
             },
             {
@@ -568,6 +602,10 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
                     appointmentId, paymentIntentId, patientId, amount: amountToCharge
                 });
             }
+            // The money was taken without a booking; the refund webhook turns the row into REFUNDED.
+            await closeLedgerRow(new UpdateCommand({ ...ledgerKey, UpdateExpression: "SET #s = :paid, reviewReason = :reason",
+                ConditionExpression: "#s IN (:processing, :paid)", ExpressionAttributeNames: { "#s": "status" },
+                ExpressionAttributeValues: { ":paid": "PAID", ":processing": BOOKING_PAYMENT_PROCESSING, ":reason": "BOOKING_NOT_SAVED" } }));
         }
         if (lockKey) {
             try { await docClient.send(new DeleteCommand({ TableName: TABLE_LOCKS, Key: { lockId: lockKey } })); } catch { logger.warn('BOOKING_COMPENSATION_FAILED'); }
@@ -861,7 +899,7 @@ export const cancelBookingUser = catchAsync(async (req: Request, res: Response) 
     }
 
     // 3b. The care link ends with the last visit
-    await endCareLinkWithoutVisits(docClient, { appointmentId, patientId, doctorId: apt.doctorId });
+    await endCareLinkWithoutVisits(docClient, { appointmentId, patientId, doctorId: apt.doctorId, createdAt: apt.createdAt });
 
     // 4. Audit Log
     try {
@@ -957,6 +995,12 @@ export const updateAppointment = catchAsync(async (req: Request, res: Response) 
         return res.status(200).json({ message: `${CANCELLATION_COPY.doctorResponse} ${REFUND_NOTICES[refund.refundStatus]}`.trim(), refundStatus: refund.refundStatus });
     }
 
+    // COMPLETED opens billing and the doctor's payout and ends the patient's right to cancel, so it follows the visit.
+    if (status && status !== existing.Item.status) {
+        const refusal = visitProgressRefusal(existing.Item, status);
+        if (refusal) return res.status(409).json(refusal);
+    }
+
     let updateExpression = "set lastUpdated = :now";
     const expressionAttributeValues: any = { ":now": new Date().toISOString() };
     const expressionAttributeNames: any = {};
@@ -969,11 +1013,12 @@ export const updateAppointment = catchAsync(async (req: Request, res: Response) 
 
     // A live cancellation owns the appointment until it finishes; only an abandoned (expired) claim may be written over.
     expressionAttributeValues[":staleClaim"] = staleClaimCutoff();
+    if (status) expressionAttributeValues[":judged"] = existing.Item.status; // the status the change was judged for
     try {
         await docClient.send(new UpdateCommand({
             TableName: TABLE_APPOINTMENTS, Key: { appointmentId },
             UpdateExpression: updateExpression,
-            ConditionExpression: CLAIM_FREE,
+            ConditionExpression: status ? `#s = :judged AND ${CLAIM_FREE}` : CLAIM_FREE,
             ExpressionAttributeNames: Object.keys(expressionAttributeNames).length > 0 ? expressionAttributeNames : undefined,
             ExpressionAttributeValues: expressionAttributeValues
         }));
@@ -1005,6 +1050,16 @@ export const updateAppointment = catchAsync(async (req: Request, res: Response) 
 
     res.status(200).json({ message: "Appointment updated successfully" });
 });
+
+/** Why the doctor cannot move the visit to this status now; undefined when they can. */
+function visitProgressRefusal(apt: Record<string, any>, status: string): { code: string; message: string } | undefined {
+    if (!(VISIT_PROGRESS[status] ?? []).includes(apt.status)) return { code: 'STATUS_NOT_ALLOWED', message: VISIT_PROGRESS_COPY.notAllowed };
+    const startMs = Date.parse(apt.timeSlot);
+    // A visit may begin as early as the patient may check in; one in progress may end at any time.
+    const from = status === 'COMPLETED' && apt.status !== 'IN_PROGRESS' ? startMs : startMs - CHECK_IN_OPENS_BEFORE_START_MINUTES * 60_000;
+    if (!(Date.now() >= from)) return { code: 'VISIT_NOT_STARTED', message: VISIT_PROGRESS_COPY.tooEarly };
+    return undefined;
+}
 
 /**
  * Patient check-in. The arrival decides who pays for a visit that did not happen (a patient no-show is not refunded, a

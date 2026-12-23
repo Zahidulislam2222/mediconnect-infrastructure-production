@@ -1,6 +1,8 @@
-// Every route of the five Node services, called as someone who may not see the test patient. A leaked marker, a write that
-// touches the patient's records, an unexpected 400 or 5xx (the route was not really tested), or a new route that needs its
-// own input fails here. Added 2026-12-23: prescribing, lab reports, HL7, patient search and bulk export had no such check.
+// Every router route of the five Node services, called as someone who may not see the test patient, and without sign-in.
+// Anything of the patient in an answer, a write that touches their records, or a route that only ever answered 400, 409 or
+// 5xx (so it was not really tested) fails here. Added 2026-12-23: prescribing, lab reports, HL7, patient search and bulk
+// export had no such check. Not covered: routes defined in a service's index.ts (health, the signed payment webhook, the
+// emergency-first symptom route) and the Python services, which have their own tests.
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -22,6 +24,9 @@ const SOON = new Date(Date.now() + 86400000).toISOString();
 const CALLERS = {
   'another patient': { user: { id: 'other-patient' }, patient: { isIdentityVerified: true } },
   'a doctor who is not approved, with a care link': { user: { id: 'new-doctor', isDoctor: true }, doctor: { verificationStatus: 'PENDING_OFFICER_APPROVAL', isIdentityVerified: true }, linked: true },
+  'a suspended doctor, with a care link': { user: { id: 'held-doctor', isDoctor: true }, doctor: { verificationStatus: 'SUSPENDED', isIdentityVerified: true }, linked: true },
+  'a staff member': { user: { id: 'staff-member', isStaff: true } },
+  'nobody signed in': { user: { id: 'nobody' }, anonymous: true },
   'an approved doctor who does not treat the patient': { user: { id: 'busy-doctor', isDoctor: true }, doctor: { verificationStatus: 'APPROVED', isIdentityVerified: true } },
 };
 
@@ -34,8 +39,11 @@ const victimRow = {
   immunizationId: 'victim-record', assessmentId: 'victim-record', messageId: 'victim-record', sessionId: 'victim-record', connectionId: 'victim-record', overrideId: 'victim-record',
   referenceId: 'victim-record', conversationId: `${OWNER}#${PATIENT}`, status: 'completed', paymentStatus: 'UNPAID', relationship: 'isTreatedBy', timeSlot: SOON, createdAt: SOON,
   name: MARKER, email: MARKER, phone: MARKER, notes: MARKER, note: MARKER, medication: MARKER, patientName: MARKER, lastName: MARKER, firstName: MARKER, text: MARKER, content: MARKER,
+  resultValue: MARKER, resultUnit: MARKER, testDisplay: MARKER, conditionDisplay: MARKER, reason: MARKER, description: MARKER, diagnosis: MARKER, instructions: MARKER, title: MARKER,
   isIdentityVerified: true, role: 'patient',
 };
+/** The states a record is tried in: a handler that stops at the state would never reach its access check. */
+const STATES = ['completed', 'COMPLETED', 'CONFIRMED', 'PENDING'];
 
 /** Evaluates the filter and key expressions DynamoDB accepts, so an owner filter in a handler counts. */
 function holds(expression, row, input) {
@@ -64,7 +72,7 @@ function holds(expression, row, input) {
 
 const env = name => process.env[name];
 function database(caller, writes) {
-  const { user, doctor, patient, linked } = caller;
+  const { user, doctor, patient, linked, state } = caller, victim = { ...victimRow, status: state };
   const row = (table, key = {}) => {
     if (table === env('TABLE_KNOWLEDGE_BASE')) return undefined;
     if ([env('DYNAMO_TABLE_DOCTORS'), env('TABLE_DOCTORS')].includes(table) || 'doctorId' in key && Object.keys(key).length === 1) {
@@ -76,7 +84,7 @@ function database(caller, writes) {
     }
     if (key.patientId && key.patientId !== PATIENT) return key.patientId === user.id && patient ? { patientId: user.id, name: 'Caller', ...patient } : undefined;
     // Rows found by their own id belong to the test patient; ids that name the caller belong to the caller.
-    return JSON.stringify(key).includes(user.id) ? undefined : { ...victimRow, ...key };
+    return JSON.stringify(key).includes(user.id) ? undefined : { ...victim, ...key };
   };
   return { send: async command => {
     const input = command.input ?? {}, kind = command.constructor.name;
@@ -86,7 +94,7 @@ function database(caller, writes) {
       // Doctors and health articles are public; they are no patient's data.
       if ([env('DYNAMO_TABLE_DOCTORS'), env('TABLE_DOCTORS'), env('TABLE_KNOWLEDGE_BASE')].includes(input.TableName)) return { Items: [], Count: 0 };
       const graph = input.TableName === env('TABLE_GRAPH') ? { PK: `PATIENT#${PATIENT}`, SK: `DOCTOR#${OWNER}` } : {};
-      const Items = [{ ...victimRow, ...graph }].filter(item => [input.KeyConditionExpression, input.FilterExpression].every(expression => !expression || holds(expression, item, input)));
+      const Items = [{ ...victim, ...graph }].filter(item => [input.KeyConditionExpression, input.FilterExpression].every(expression => !expression || holds(expression, item, input)));
       return { Items, Count: Items.length };
     }
     if (/^(Put|Update|Delete|TransactWrite|BatchWrite)Command$/.test(kind)) { writes.push(input); return {}; }
@@ -110,8 +118,9 @@ const PARAMS = { patientId: PATIENT, appointmentId: APPOINTMENT, rxcui: '1', con
 const pathFor = (path, service) => path.replace(/\\\$/g, '$').replace(/:(\w+)\??/g, (_, name) => PARAMS[name] ?? (name === 'id' ? (service === 'doctor' ? OWNER : PATIENT) : 'victim-record')).replace(/\*/g, 'x');
 
 /**
- * Per route: `query`/`body` it needs instead of the common ones; `reason` for a 400/5xx that is its right answer here;
- * `byDesign` for a caller who may use it (with why).
+ * Per route: `query`/`body` it needs instead of the common ones, `bodies` for a route with several actions; `reason` for a
+ * 400/409/5xx that is its right answer here; `byDesign` for a caller who may use it, `public` for a route without sign-in,
+ * `sends` for a message that may go out, each with why.
  */
 const SPECIAL = JSON.parse(readFileSync(new URL('./fixtures/route-access-special.json', import.meta.url), 'utf8'));
 
@@ -120,8 +129,9 @@ function routesOf(router) {
     Object.keys(route.methods).filter(method => method !== '_all').map(method => ({ method: method.toUpperCase(), path }))));
 }
 
+const used = new Set();
 const SERVICES = {
-  patient: { routers: { '': 'routes/patient.routes.js' } },
+  patient: { routers: { '': 'routes/patient.routes.js', '/': 'modules/iot/iot.routes.js' } },
   doctor: { routers: { '': 'modules/clinical/clinical.routes.js', '/': 'routes/doctor.routes.js' } },
   booking: { routers: { '': 'routes/booking.routes.js', '/subscriptions': 'routes/subscription.routes.js' } },
   communication: { routers: { '': 'routes/communication.routes.js', '/ai': 'routes/ai.routes.js', '/chatbot': 'routes/chatbot.routes.js' } },
@@ -137,8 +147,8 @@ for (const [service, { routers }] of Object.entries(SERVICES)) {
     const aws = require('./dist/shared/aws-config.js'), audit = require('./dist/shared/audit.js'), crypto = require('./dist/shared/kms-crypto.js');
     const auth = require(`${dist}middleware/auth.middleware.js`);
     let caller, writes = [], outbound = [];
-    const identify = (req, _res, next) => { req.user = { sub: caller.user.id, region: 'US', role: caller.user.isDoctor ? 'doctor' : 'patient', groups: [], isDoctor: false, isAdmin: false, isStaff: false, ...caller.user }; next(); };
-    for (const [name, value] of Object.entries(auth)) if (typeof value === 'function' && /^(auth|patient\w*Auth)Middleware$/i.test(name)) mock.method(auth, name, identify);
+    const identify = real => (req, res, next) => { if (caller.anonymous) return real(req, res, next); req.user = { sub: caller.user.id, region: 'US', role: caller.user.isDoctor ? 'doctor' : 'patient', groups: [], isDoctor: false, isAdmin: false, isStaff: false, ...caller.user }; next(); };
+    for (const [name, value] of Object.entries(auth)) if (typeof value === 'function' && /^(auth|patient\w*Auth)Middleware$/i.test(name)) mock.method(auth, name, identify(value));
     for (const [name, value] of Object.entries(aws)) if (typeof value === 'function' && /^getRegional/.test(name)) {
       mock.method(aws, name, () => name === 'getRegionalClient' ? database(caller, writes) : { send: async command => { outbound.push([command.constructor.name, command.input]); return {}; }, config: {} });
     }
@@ -160,22 +170,38 @@ for (const [service, { routers }] of Object.entries(SERVICES)) {
     const problems = [];
     try {
       assert.ok(routes.length > 5, `routes found: ${routes.length}`);
-      for (const { method, path } of routes) for (const [label, current] of Object.entries(CALLERS)) {
-        caller = current; writes = []; outbound = [];
-        const key = `${service} ${method} ${path}`, special = SPECIAL[key] ?? {};
-        const url = new URL(`http://127.0.0.1:${server.address().port}${pathFor(path, service)}`);
-        for (const [name, value] of Object.entries({ patientId: PATIENT, name: 'aspirin', term: 'asthma', q: 'asthma', entityId: PATIENT, appointmentId: APPOINTMENT, recipientId: PATIENT, ...special.query })) if (value) url.searchParams.set(name, value);
-        const response = await realFetch(url, { method, redirect: 'manual', headers: { 'content-type': 'application/json', 'x-user-region': 'US' },
-          ...(method === 'GET' ? {} : { body: JSON.stringify({ ...BODY(caller.user), ...special.body }) }) });
-        if (special.byDesign?.[label]) { await response.text(); continue; }
-        const text = await response.text(), about = `${key} as ${label}: ${response.status}`;
-        if (text.includes(MARKER)) problems.push(`${about} LEAK ${text.slice(0, 160)}`);
-        const touched = JSON.stringify(writes);
-        if (/victim-|LEAK-MARKER|0000dead|treating-doctor/.test(touched)) problems.push(`${about} WRITE ${touched.slice(0, 200)}`);
-        if (/victim-|LEAK-MARKER/.test(JSON.stringify(outbound)) && !special.reason) problems.push(`${about} SENT ${JSON.stringify(outbound).slice(0, 200)}`);
-        if ((response.status === 400 || response.status >= 500) && !special.reason) problems.push(`${about} NOT TESTED ${text.slice(0, 160)}`);
+      for (const { method, path } of routes) {
+        const key = `${service} ${method} ${path}`, special = SPECIAL[key] ?? {}; used.add(key);
+        const common = { patientId: PATIENT, name: 'aspirin', term: 'asthma', q: 'asthma', entityId: PATIENT, appointmentId: APPOINTMENT, recipientId: PATIENT };
+        // A list asked for by doctor, or with no filter at all, takes another branch than one asked for by patient.
+        const queries = method === 'GET' ? [{ ...common, ...special.query }, { ...common, patientId: '', doctorId: OWNER }, {}] : [{ ...common, ...special.query }];
+        for (const [label, current] of Object.entries(CALLERS)) {
+          const answered = [];
+          for (const state of special.states ?? STATES) for (const query of queries) for (const extra of special.bodies ?? [special.body ?? {}]) {
+            caller = { ...current, state }; writes = []; outbound = [];
+            const url = new URL(`http://127.0.0.1:${server.address().port}${pathFor(path, service)}`);
+            for (const [name, value] of Object.entries(query)) if (value) url.searchParams.set(name, value);
+            const response = await realFetch(url, { method, redirect: 'manual', headers: { 'content-type': 'application/json', 'x-user-region': 'US' },
+              ...(method === 'GET' ? {} : { body: JSON.stringify({ ...BODY(caller.user), ...extra }) }) });
+            const text = await response.text(), about = `${key} as ${label} (${state}, ${extra.action ?? JSON.stringify(Object.keys(query))}): ${response.status}`;
+            answered.push([response.status, text]);
+            if (special.byDesign?.[label]) continue;
+            if (current.anonymous && ![401, 403].includes(response.status) && !special.public) problems.push(`${about} OPEN WITHOUT SIGN-IN ${text.slice(0, 120)}`);
+            // Ids in an answer count too: a list without names still says whose record it is. A refusal may repeat what was asked.
+            if (text.includes(MARKER) || response.ok && /"victim-record"|"victim-patient/.test(text) && !special.echo) problems.push(`${about} LEAK ${text.slice(0, 200)}`);
+            const touched = JSON.stringify(writes);
+            if (/victim-|LEAK-MARKER|0000dead|treating-doctor/.test(touched)) problems.push(`${about} WRITE ${touched.slice(0, 200)}`);
+            if (/victim-|LEAK-MARKER/.test(JSON.stringify(outbound)) && !special.sends) problems.push(`${about} SENT ${JSON.stringify(outbound).slice(0, 200)}`);
+          }
+          const untested = answered.every(([status]) => [400, 409].includes(status) || status >= 500);
+          if (untested && !special.reason) problems.push(`${key} as ${label} NOT TESTED ${JSON.stringify(answered[0]).slice(0, 200)}`);
+        }
       }
     } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); globalThis.fetch = realFetch; }
-    assert.deepEqual(problems, []);
+    assert.deepEqual([...new Set(problems)], []);
   });
 }
+
+test('every exception still names a route', () => {
+  assert.deepEqual(Object.keys(SPECIAL).filter(key => !used.has(key)), []);
+});

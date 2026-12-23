@@ -3,6 +3,7 @@ import { getRegionalClient } from '../../../shared/aws-config';
 import { GetCommand } from "@aws-sdk/lib-dynamodb";
 import { safeError } from '../../../shared/logger';
 import { setting } from '../../../shared/settings';
+import { ACCOUNT_SUSPENDED, isPatientSuspended } from '../../../shared/account-status';
 
 export const requireIdentityVerification = async (req: Request, res: Response, next: NextFunction) => {
     const user = (req as any).user;
@@ -13,7 +14,8 @@ export const requireIdentityVerification = async (req: Request, res: Response, n
         const result = await db.send(new GetCommand({
             TableName: setting("DYNAMO_TABLE"),
             Key: { patientId: user.id },
-            ProjectionExpression: "isIdentityVerified"
+            ProjectionExpression: "isIdentityVerified, #status",
+            ExpressionAttributeNames: { "#status": "status" }
         }));
 
         // 🟢 HIPAA BLOCK: If they do not exist or are not verified, kick them out.
@@ -22,7 +24,8 @@ export const requireIdentityVerification = async (req: Request, res: Response, n
                 error: "HIPAA Security Block: You must complete Photo ID Verification to access medical features." 
             });
         }
-        
+        if (req.method !== 'GET' && isPatientSuspended(result.Item)) return res.status(403).json(ACCOUNT_SUSPENDED);
+
         next();
     } catch (error) {
         safeError("Verification Middleware Error:", error);

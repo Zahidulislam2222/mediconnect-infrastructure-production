@@ -18,6 +18,8 @@ from utils.audit import write_audit_log
 from utils.phi import readable
 from utils.doctor_status import (ERASED_DOCTOR_STATUS, NOT_ERASED_CONDITION, PENDING_CLOSURE_STATUS, SUSPENDED_DOCTOR_STATUS, is_condition_failure,
                                  is_erased)
+from utils.patient_status import (ACTIVE_PATIENT_STATUS, NOT_ERASED_PATIENT_CONDITION, NOT_ERASED_PATIENT_VALUES,
+                                  SUSPENDED_PATIENT_STATUS, is_erased_patient)
 
 logger = logging.getLogger("admin-users")
 router = APIRouter()
@@ -30,6 +32,19 @@ class SuspendRequest(BaseModel):
 
 class ReactivateRequest(BaseModel):
     reason: str
+
+
+def _change_patient(table, patient_id: str, item: Dict[str, Any], **change) -> None:
+    """Writes only while the patient is not being erased and still has the status the administrator saw."""
+    seen = {":seen": item["status"]} if "status" in item else {}
+    names, values = {"#s": "status"}, {**change.pop("values"), **NOT_ERASED_PATIENT_VALUES, **seen}
+    try:
+        table.update_item(Key={"patientId": patient_id}, ExpressionAttributeNames=names, ExpressionAttributeValues=values,
+                          ConditionExpression=f"{NOT_ERASED_PATIENT_CONDITION} AND " + ("#s = :seen" if seen else "attribute_not_exists(#s)"), **change)
+    except ClientError as error:
+        if is_condition_failure(error):
+            raise HTTPException(status_code=409, detail="The account changed meanwhile. Reload it and try again.") from error
+        raise
 
 
 # ─── PATIENT MANAGEMENT ──────────────────────────────────────────────────
@@ -95,26 +110,22 @@ async def suspend_patient(
     region: str = Query("us-east-1"),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
-    """Suspend a patient account. Sets status to SUSPENDED."""
+    """Suspend a patient account: nothing new can be started (shared/account-status.ts). An erased patient stays erased."""
     table = get_table(TABLE_PATIENTS, region)
 
-    response = table.get_item(Key={"patientId": patient_id})
-    if "Item" not in response:
+    item = table.get_item(Key={"patientId": patient_id}, ConsistentRead=True).get("Item")
+    if not item:
         raise HTTPException(status_code=404, detail="Patient not found")
-
-    if response["Item"].get("status") == "DELETED":
+    if is_erased_patient(item):
         raise HTTPException(status_code=400, detail="Cannot suspend a deleted account")
 
-    table.update_item(
-        Key={"patientId": patient_id},
-        UpdateExpression="SET #s = :s, suspendedAt = :now, suspendedBy = :admin, suspendReason = :reason",
-        ExpressionAttributeNames={"#s": "status"},
-        ExpressionAttributeValues={
-            ":s": "SUSPENDED",
-            ":now": datetime.now(timezone.utc).isoformat(),
-            ":admin": admin["id"],
-            ":reason": body.reason,
-        },
+    # The status before the suspension comes back at reactivation; a second suspension updates the reason only.
+    before = item.get("statusBeforeSuspension") if item.get("status") == SUSPENDED_PATIENT_STATUS else item.get("status")
+    _change_patient(
+        table, patient_id, item,
+        UpdateExpression="SET #s = :s, statusBeforeSuspension = :before, suspendedAt = :now, suspendedBy = :admin, suspendReason = :reason",
+        values={":s": SUSPENDED_PATIENT_STATUS, ":before": before or ACTIVE_PATIENT_STATUS, ":now": datetime.now(timezone.utc).isoformat(),
+                ":admin": admin["id"], ":reason": body.reason},
     )
 
     await write_audit_log(
@@ -135,22 +146,16 @@ async def reactivate_patient(
     """Reactivate a suspended patient account."""
     table = get_table(TABLE_PATIENTS, region)
 
-    response = table.get_item(Key={"patientId": patient_id})
-    if "Item" not in response:
+    item = table.get_item(Key={"patientId": patient_id}, ConsistentRead=True).get("Item")
+    if not item:
         raise HTTPException(status_code=404, detail="Patient not found")
-
-    if response["Item"].get("status") != "SUSPENDED":
+    if is_erased_patient(item) or item.get("status") != SUSPENDED_PATIENT_STATUS:
         raise HTTPException(status_code=400, detail="Patient is not suspended")
 
-    table.update_item(
-        Key={"patientId": patient_id},
-        UpdateExpression="SET #s = :s, reactivatedAt = :now, reactivatedBy = :admin REMOVE suspendedAt, suspendedBy, suspendReason",
-        ExpressionAttributeNames={"#s": "status"},
-        ExpressionAttributeValues={
-            ":s": "ACTIVE",
-            ":now": datetime.now(timezone.utc).isoformat(),
-            ":admin": admin["id"],
-        },
+    _change_patient(
+        table, patient_id, item,
+        UpdateExpression="SET #s = :s, reactivatedAt = :now, reactivatedBy = :admin REMOVE statusBeforeSuspension, suspendedAt, suspendedBy, suspendReason",
+        values={":s": item.get("statusBeforeSuspension") or ACTIVE_PATIENT_STATUS, ":now": datetime.now(timezone.utc).isoformat(), ":admin": admin["id"]},
     )
 
     await write_audit_log(

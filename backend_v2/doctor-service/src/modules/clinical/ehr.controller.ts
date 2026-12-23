@@ -92,7 +92,7 @@ export const getViewUrl = async (req: Request, res: Response) => {
 
     // 🟢 HIPAA SECURITY FIX: IDOR Prevention
     const targetPatientId = s3Key.split('/')[0];
-    if (!await requirePatientClinicalAccess(req as any, res, targetPatientId)) return;
+    if (!await requirePatientClinicalAccess(req as any, res, targetPatientId, true)) return;
 
     try {
         const command = new GetObjectCommand({
@@ -124,7 +124,7 @@ export const handleEhrAction = async (req: Request, res: Response) => {
     if (!patientId) return res.status(400).json({ error: "patientId is required" });
     // Patient-scoped: the patient, or an approved clinician with a care link (T8-45). Before, any account with a
     // doctors-table row (approved or not, any patient) passed.
-    if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
+    if (!await requirePatientClinicalAccess(req as any, res, patientId, action === "list_records")) return;
 
     try {
         switch (action) {

@@ -3,21 +3,34 @@
  * languages the assistant supports (English, German, French, Spanish). Pattern matching is a safety net, not a guarantee:
  * a name or place written without any of the usual signs stays. Ordinary medical numbers (120/80, 38.5, 1000-2000 mg)
  * must survive, because an answer built on "[REDACTED]" readings would mislead.
+ *
+ * Three uses: scrubPII for any text (also whole prompts), scrubUserText for what a person typed to the assistant or the
+ * symptom checker (it also looks for names), scrubChatText for patient-doctor chat.
  */
+import { assistantKnowledge, guessLanguage } from './assistant-content';
+import capitalised from '../content/capitalised-words.json';
+
 const MONTHS = 'jan(?:uary|uar|vier)?|j[aä]nner|ene(?:ro)?|feb(?:ruary|ruar|rero)?|f[eé]vr(?:ier)?|mar(?:ch|s|zo)?|m[aä]rz|apr(?:il)?|avr(?:il)?|abr(?:il)?|may|mai|mayo|june?|juni|juin|junio|july?|juli|juillet|julio|aug(?:ust)?|ao[uû]t|ago(?:sto)?|sep(?:t|tember|tembre|tiembre)?|oct(?:ober|obre|ubre)?|okt(?:ober)?|nov(?:ember|embre|iembre)?|dec(?:ember)?|dez(?:ember)?|d[eé]c(?:embre)?|dic(?:iembre)?';
 /** A unit after a number range: "1000-2000 mg" is a dose, not a phone number. */
-const UNIT_AFTER = /^\s*(?:mg|mcg|µg|ug|g|kg|ml|l|dl|iu|i\.?u\.?|ie|units?|einheiten|k?cal|kcal|calor|steps|schritte|bpm|mmhg|mmol|cells|\/|%|°)/i;
+const UNIT_AFTER = /^\s*(?:(?:mg|mcg|µg|ug|g|kg|ml|cl|l|dl|iu|i\.?u\.?|i\.?e\.?|units?|einheiten|unit[eé]s?|unidades|k?cal|calor[a-z]*|steps|schritte|pas|pasos|bpm|mmhg|mmol|cells|per|pro|par|por|tablets?|pills?|drops?|puffs?|tabletten|comprim[a-z]+|times|days?|weeks?|hours?)(?![\p{L}\d])|\/|%|°)/iu;
+/** Numbers after such a word are measurements ("glucose was 110 125 130"), not a phone or card number. */
+const READING_BEFORE = /\b(?:readings?|levels?|values?|counts?|glucose|sugars?|pressure|bp|pulse|heart rate|platelets?|weights?|cholesterol|results?|blutzucker|blutdruck|puls|werte?|gewicht|thrombozyten|glyc[eé]mie|tension|pouls|poids|valeurs?|plaquettes|glucosa|az[uú]car|presi[oó]n|pulso|peso|valores?|plaquetas)\b[^.!?\n]{0,60}$/iu;
+/** A six-digit number is taken for a one-time code only next to one of these words, or when it is the whole text. */
+const CODE_WORD = /\b(?:code|codes|otp|pin|passcode|token|verification|sms|c[oó]digo|kode|best[aä]tigungscode)\b/iu;
 
-const EMAIL = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+const EMAIL = /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const URL = /\b(?:https?|ftp|file):\/\/[-A-Z0-9+&@#/%?=~_|!:,.;]*[-A-Z0-9+&@#/%=~_|]/ig;
 const IBAN = /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b/gi;
-const LABELLED_ID = /(?<![\p{L}\d])(mrn|nhs number|(?:medical |health |patient )?record (?:number|no\.?|id)|patient (?:id|number|no\.?)|(?:kranken)?akten(?:nummer|zeichen)|patienten(?:nummer|-?id)|versicherten(?:nummer|-?nr\.?)|num[eé]ro de (?:dossier|patient|s[eé]curit[eé] sociale)|n[uú]mero de (?:historia(?: cl[ií]nica)?|paciente|expediente))((?:\s*(?::|#|=|\bis\b|\bist\b|\best\b|\bes\b))*\s*)((?=[A-Z-]{0,8}\d)[A-Z0-9][A-Z0-9-]{2,24}(?: \d{2,4}){0,3})/giu;
-const SSN = /\b\d{3}[- ]\d{2}[- ]\d{4}\b/g;
+const LABELLED_ID = /(?<![\p{L}\d])(mrn|(?:member(?:ship)?|customer|client|policy|insurance|account|case|subscriber) (?:id|number|no\.?|nr\.?)|(?:kunden|mitglieds|versicherungs|konto|vertrags)-?(?:nummer|nr\.?)|num[eé]ro (?:de |d['’])?(?:client|membre|adh[eé]rent|police|compte|contrat)|n[uú]mero de (?:cliente|socio|socia|miembro|p[oó]liza|cuenta)|nhs number|(?:medical |health |patient )?record (?:number|no\.?|id)|patient (?:id|number|no\.?)|(?:kranken)?akten(?:nummer|zeichen)|patienten(?:nummer|-?id)|versicherten(?:nummer|-?nr\.?)|num[eé]ro de (?:dossier|patient|s[eé]curit[eé] sociale)|n[uú]mero de (?:historia(?: cl[ií]nica)?|paciente|expediente))((?:\s*(?::|#|=|\bis\b|\bist\b|\best\b|\bes\b))*\s*)((?=[A-Z-]{0,8}\d)[A-Z0-9][A-Z0-9-]{2,24}(?: \d{2,4}){0,3})/giu;
+const SSN = /\b\d{3}([-. ])\d{2}\1\d{4}\b/g;
 const ISO_DATE = /\b(?:19|20)\d{2}([-/.])\d{1,2}\1\d{1,2}(?!\d)(?:T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?)?/g;
 const NUMERIC_DATE = /(?<![\d.,/-])(\d{1,2})([-/.])(\d{1,2})\2(?:\d{4}|\d{2})(?![\d/-]|\.\d)/g;
-const WRITTEN_DATE = new RegExp(`(?<![\\p{L}\\d])(?:\\d{1,2}(?:st|nd|rd|th|er|\\.)? (?:of |de )?(?:${MONTHS})\\.?,? (?:de |del )?(?:(?:19|20)\\d{2}|['’]?\\d{2}(?= *(?:$|[^\\s\\p{L}\\d:%/])))|(?:${MONTHS})\\.? \\d{1,2}(?:st|nd|rd|th)?,? (?:19|20)\\d{2})(?!\\d)`, 'giu');
+const WRITTEN_DATE = new RegExp(`(?<![\\p{L}\\d])(?:\\d{1,2}(?:st|nd|rd|th|er|\\.)? (?:of |de )?(?:${MONTHS})\\.?,? (?:de |del )?(?:(?:19|20)\\d{2}|['’]?\\d{2}(?= *(?:$|[^\\s\\p{L}\\d:%/])))|(?:${MONTHS})\\.? \\d{1,2}(?:(?:st|nd|rd|th)?,? (?:19|20)\\d{2}|(?:st|nd|rd|th),? ['’]?\\d{2}(?= *(?:$|[^\\s\\p{L}\\d:%/]))))(?!\\d)`, 'giu');
 const IP_ADDR = /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/g;
 const CREDIT_CARD = /\b(?:\d[ -]*?){13,16}\b/g;
+const CARD_GROUPS = /^\d{4}([ -]?)\d{4}\1\d{4}\1\d{1,4}$/;
+/** Any grouping of 13 to 19 digits; used together with the check digit. */
+const CARD_CANDIDATE = /(?<![\d.])\d(?:[ .-]?\d){12,18}(?![\d]|\.\d)/g;
 /** +49 30 1234..., 0044 ..., and national numbers that start with 0; never a later group of a card number. */
 const PHONE_PREFIXED = /(?<![\p{L}\d.,/+])(?<!\d[ -])(?:\+\d|\(?0\d)(?:[ ().-]{0,2}\d){6,14}(?![\d/])/gu;
 /** Other groupings: (212) 555-0147, 612 345 678, 5551234567. Six joined digits are treated as a one-time code. */
@@ -68,19 +81,40 @@ function isIban(value: string): boolean {
     for (const char of compact.slice(4) + compact.slice(0, 4)) for (const digit of String(parseInt(char, 36))) remainder = (remainder * 10 + Number(digit)) % 97;
     return remainder === 1;
 }
-/**
- * Patient-doctor chat keeps the narrower rule set it always had. Both sides know each other, the text is stored encrypted,
- * and removing a written date ("come back on 2026-01-15") or an address from it would change what the doctor said.
- */
-const CHAT_PATTERNS: [RegExp, string][] = [
-    [SSN, "[REDACTED_ID]"], [CREDIT_CARD, "[REDACTED_PAYMENT]"],
-    [/(?:(?:\+|00)[1-9]\d{0,3}[\s.-]?)?(?:\(?\d{2,5}\)?[\s.-]?)?\d{3,4}[\s.-]?\d{3,4}\b/g, "[REDACTED_CONTACT]"],
-    [EMAIL, "[REDACTED_EMAIL]"], [URL, "[REDACTED_URL]"], [IP_ADDR, "[REDACTED_IP]"],
-    [/\b(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\b/g, "[REDACTED_DATE]"],
-];
-export const scrubChatText = (text: string): string => CHAT_PATTERNS.reduce((value, [pattern, token]) => value.replace(pattern, token), shorten(text));
-
+/** The check digit of payment cards (Luhn), so a row of readings is not taken for a card. */
+function isCardNumber(value: string): boolean {
+    const digits = value.replace(/\D/g, '');
+    let sum = 0;
+    for (let i = 0; i < digits.length; i++) {
+        let digit = Number(digits[digits.length - 1 - i]);
+        if (i % 2 && (digit *= 2) > 9) digit -= 9;
+        sum += digit;
+    }
+    return digits.length >= 13 && /[1-9]/.test(digits) && sum % 10 === 0;
+}
 const digitsIn = (value: string) => value.replace(/\D/g, '').length;
+const unitFollows = (whole: string, end: number) => UNIT_AFTER.test(whole.slice(end, end + 16));
+
+/**
+ * Patient-doctor chat (D-30). Both sides know each other and the text is stored encrypted; what is removed here is lost for
+ * both, and nobody is told. So a dose, amount, reading, date, name or place is never touched. Removed are only: e-mail
+ * addresses, links, separated social security numbers, card numbers with a valid check digit, and phone numbers that start
+ * with + or 00 or follow a word such as "call" or "phone", never when a unit follows. Anything uncertain stays.
+ */
+const PHONE_INTERNATIONAL = /(?<![\p{L}\d.,/+])(?:\+|00)[1-9](?:[ ().-]{0,2}\d){6,14}(?![\d/])/gu;
+const PHONE_INTRODUCED = /(?<![\p{L}\d])((?:phone|telephone|tel|cell|mobile|call|text|ring|whatsapp|fax|telefon|handy|mobil|anrufen|ruf(?:en|t)?|t[eé]l[eé]phone|t[eé]l|appele[rz]|appelle|portable|tel[eé]fono|m[oó]vil|celular|ll[aá]m(?:e|a|ar)(?:me|nos)?)(?:[\s:.#-]|(?<!\p{L})(?:me|us|back|at|on|under|number|no|nr|is|my|sie|mich|uns|an|unter|nummer|ist|moi|nous|au|sur|num[eé]ro|est|n[uú]mero|es|al|en)(?!\p{L})){0,8})(\(?\d(?:[ ().-]{0,2}\d){6,14})(?![\d/]|[.,]\d)/giu;
+/** "2026-01-15", "15.01.2027", "0800-2200" after such a word are a date or times. */
+const DATE_OR_TIMES = /^(?:\d{4}[-. ]\d{1,2}[-. ]\d{1,2}|\d{1,2}[-. ]\d{1,2}[-. ]\d{4}|(?:[01]\d|2[0-3])[0-5]\d ?- ?(?:[01]\d|2[0-4])[0-5]\d)$/;
+export function scrubChatText(text: string): string {
+    return shorten(text)
+        .replace(EMAIL, "[REDACTED_EMAIL]")
+        .replace(URL, "[REDACTED_URL]")
+        .replace(SSN, (match, separator) => separator === '.' ? match : "[REDACTED_ID]")
+        .replace(CARD_CANDIDATE, match => isCardNumber(match) ? "[REDACTED_PAYMENT]" : match)
+        .replace(PHONE_INTERNATIONAL, (match, offset: number, whole: string) => unitFollows(whole, offset + match.length) ? match : "[REDACTED_CONTACT]")
+        .replace(PHONE_INTRODUCED, (match, sign, number, offset: number, whole: string) =>
+            DATE_OR_TIMES.test(number) || unitFollows(whole, offset + match.length) ? match : `${sign}[REDACTED_CONTACT]`);
+}
 
 /** `maxLength` null: the caller bounds the text itself (a cut model prompt would lose the question or the answer at its end). */
 export function scrubPII(text: string, maxLength: number | null = MAX_LENGTH): string {
@@ -100,8 +134,66 @@ export function scrubPII(text: string, maxLength: number | null = MAX_LENGTH): s
         .replace(EN_CAPITALISED, "[REDACTED_ADDRESS]").replace(EN_LOWER, "[REDACTED_ADDRESS]")
         .replace(IP_ADDR, "[REDACTED_IP]")
         .replace(PHONE_PREFIXED, "[REDACTED_CONTACT]")
-        .replace(CREDIT_CARD, "[REDACTED_PAYMENT]")
-        .replace(PHONE, (match, offset: number, whole: string) =>
-            (digitsIn(match) >= 7 || /^\d{6}$/.test(match)) && !UNIT_AFTER.test(whole.slice(offset + match.length, offset + match.length + 12))
-                ? "[REDACTED_CONTACT]" : match);
+        .replace(CARD_CANDIDATE, match => isCardNumber(match) ? "[REDACTED_PAYMENT]" : match)
+        // Without a valid check digit it still counts as a (mistyped) card when written like one.
+        .replace(CREDIT_CARD, match => CARD_GROUPS.test(match) ? "[REDACTED_PAYMENT]" : match)
+        .replace(PHONE, (match, offset: number, whole: string) => {
+            if (unitFollows(whole, offset + match.length) || READING_BEFORE.test(whole.slice(Math.max(0, offset - 80), offset))) return match;
+            if (/^\d{6}$/.test(match)) return whole.trim() === match || CODE_WORD.test(whole.slice(Math.max(0, offset - 40), offset + match.length + 40)) ? "[REDACTED_CONTACT]" : match;
+            return digitsIn(match) >= 7 ? "[REDACTED_CONTACT]" : match;
+        });
+}
+
+// ── Names in a message a person typed ───────────────────────────────────────────────────────────────────────────────
+const foldWord = (word: string) => word.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/ß/g, 'ss').replace(/['’]s?$/, '').replace(/['’]/g, '');
+const wordsOf = (text: string) => (text.match(/[\p{L}'’]+/gu) ?? []).map(foldWord);
+/** Words that are no name although they start with a capital: the listed ones and every word of the approved knowledge. */
+const KNOWN_WORDS = new Set([...capitalised.words.flatMap(wordsOf), ...assistantKnowledge.entries.flatMap(entry => wordsOf([entry.title, entry.text, ...entry.keywords].join(' ')))]);
+const AFTER_I_AM = new Set(wordsOf(capitalised.afterIAm));
+const known = (word: string) => KNOWN_WORDS.has(foldWord(word)) || KNOWN_WORDS.has(foldWord(word).replace(/s$/, ''));
+/** A lower-case word that is plainly no name: listed, or with the ending of an adverb, adjective or participle. */
+const ordinary = (word: string) => known(word) || AFTER_I_AM.has(foldWord(word)) || /(?:ing|ed|ly|ous|ful|able|ible|less|ness|ment|tion|ic)$/i.test(word);
+
+const CAP = `\\p{Lu}(?:[\\p{Ll}'’-]|\\p{Lu}(?=\\p{Ll}))+`;
+const FULL_NAME = `${CAP}(?: (?:(?:${PARTICLES}) ){0,2}${CAP}){1,3}`;
+const CAP_RUN = new RegExp(`(?<![\\p{L}\\d_[])${CAP}(?: (?:(?:${PARTICLES}) ){0,2}${CAP})+(?![\\p{L}\\d_])`, 'gu');
+/** "hier schreibt Hiltrud Eschenbacher", "Guten Tag, Eva Beispiel,", "Mit freundlichen Grüßen Eva Beispiel": also in German. */
+const NAME_INTRODUCED = new RegExp(`(?<![\\p{L}\\d])((?:hier (?:schreibt|ist|spricht)|[Hh]allo|[Gg]uten (?:[Tt]ag|[Mm]orgen|[Aa]bend)|[Gg]r(?:ü|ue)(?:ß|ss)en?|[Gg]ru(?:ß|ss))[,!]?\\s+)(${FULL_NAME})(?![\\p{L}\\d])`, 'gu');
+const NAME_HERE = new RegExp(`(?<![\\p{L}\\d])(${FULL_NAME})( (?:here|hier|speaking|ici|aqu[ií])(?![\\p{L}\\d]))`, 'gu');
+const LOWER_NAME_HERE = /(?<=^|[.!?,;\n]\s*)(\p{Ll}{2,} \p{Ll}{2,})( here(?=\s*(?:[,.!?;\n]|$)))/gu;
+const TITLED_NAME = new RegExp(`(?<![\\p{L}\\d])((?:Mr|Mrs|Ms|Miss|Dr|Prof|Doctor|Doktor|Docteur|Doctora|Dra|Herr|Frau|Madame|Monsieur|Mme|Se[nñ]ora?|Sra?)\\.? )((?:(?:${PARTICLES}) ){0,2}${CAP}(?: ${CAP}){0,2})(?![\\p{L}\\d])`, 'gu');
+const DOCTOR_IS = new RegExp(`(?<![\\p{L}\\d])((?:[Dd]octor|[Tt]herapist|[Nn]urse|[Ss]urgeon|[Dd]entist|[Aa]rzt|[ÄäAa]rztin|[Mm][eé]decin|[Mm][eé]dico)(?:['’]s name)? (?:is|named|called|ist|hei(?:ß|ss)t|est|es|se llama) )(${CAP}(?: ${CAP})?)(?![\\p{L}\\d])`, 'gu');
+const I_AM_LOWER = /(?<![\p{L}\d])(i(?:['’]?m| am) )(\p{Ll}{2,}) (\p{Ll}{2,})(?=\s*(?:[,.!?;\n]|$|and\b))/giu;
+
+/** Removes the parts of a run of capitalised words that are two or more words not known otherwise. */
+function scrubRun(run: string): string {
+    const parts = run.split(' '), out: string[] = [];
+    let name: string[] = [];
+    const close = () => {
+        while (name.length && !/^\p{Lu}/u.test(name[name.length - 1])) out.push(...name.splice(-1)); // a particle left at the end
+        out.push(...(name.filter(word => /^\p{Lu}/u.test(word)).length >= 2 ? ['[REDACTED_NAME]'] : name)); name = [];
+    };
+    for (const part of parts) {
+        if (/^\p{Lu}/u.test(part) ? known(part) : !name.length) { close(); out.push(part); } else name.push(part);
+    }
+    close();
+    return out.join(' ');
+}
+
+/**
+ * What a person typed to the assistant or the symptom checker, before a language service or model sees it: scrubPII, plus
+ * names. A name is found after or before an introducing word or a title, and outside German (where every noun has a capital)
+ * as two or more capitalised words in a row that are not known words. What stays: a single first name, a name in lower case
+ * or all capitals without an introducing word, a name made of ordinary words ("Will May"), and a German name without a sign.
+ */
+export function scrubUserText(text: string): string {
+    const unlessKnown = (_match: string, sign: string, name: string) => name.split(' ').filter(word => /^\p{Lu}/u.test(word)).every(known) ? `${sign}${name}` : `${sign}[REDACTED_NAME]`;
+    const scrubbed = scrubPII(text)
+        .replace(TITLED_NAME, unlessKnown).replace(DOCTOR_IS, unlessKnown).replace(NAME_INTRODUCED, unlessKnown)
+        .replace(NAME_HERE, (match, name, sign) => scrubRun(name) === name ? match : `${scrubRun(name)}${sign}`)
+        .replace(LOWER_NAME_HERE, (match, name: string, sign) => name.split(' ').some(ordinary) ? match : `[REDACTED_NAME]${sign}`)
+        .replace(I_AM_LOWER, (match, sign, first, second) => ordinary(first) || ordinary(second) ? match : `${sign}[REDACTED_NAME]`);
+    const words = scrubbed.replace(/\[REDACTED_[A-Z]+\]/g, '').match(/[\p{L}'’-]+/gu) ?? [];
+    const titleCase = words.length >= 5 && words.filter(word => /^\p{Lu}/u.test(word)).length > words.length * 0.6;
+    return titleCase || guessLanguage(scrubbed) === 'de' ? scrubbed : scrubbed.replace(CAP_RUN, scrubRun);
 }
