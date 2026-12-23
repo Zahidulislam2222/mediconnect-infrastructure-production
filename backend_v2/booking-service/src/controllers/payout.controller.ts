@@ -267,6 +267,7 @@ export const executePayouts = catchAsync(async (req: Request, res: Response) => 
                         netPayout: Math.round(shares.doctorShare * 100) / 100,
                         stripeTransferId: '',
                         status: 'pending',
+                        createdAt: new Date().toISOString(),
                     },
                 } },
                 ...appointments.map((apt: any) => ({ Update: {
@@ -346,7 +347,7 @@ export const getPayoutHistory = catchAsync(async (req: Request, res: Response) =
 
     // A scan answers in no order, so all rows are read to find the latest.
     const payouts = (await allItems(db, ExclusiveStartKey => new ScanCommand({ TableName: doctorPayoutsTable(), ExclusiveStartKey })))
-        .sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')));
+        .sort((a, b) => String(b.createdAt ?? b.periodEnd ?? '').localeCompare(String(a.createdAt ?? a.periodEnd ?? ''))); // rows from before 2026-12-23 have no createdAt
 
     res.json({ payouts: payouts.slice(0, PAYOUT_HISTORY_SIZE) });
 });

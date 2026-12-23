@@ -699,6 +699,10 @@ const erasureStripe = async (parameterPath: string) => {
     return new Stripe(key);
 };
 await workflow.stage('subscription', async () => {
+    // Money that a failed refund still owes this person: without the account nobody could reach them (docs/OPERATIONS.md).
+    const bills = await allItems(dynamicDb, startKey => new QueryCommand({ TableName: setting('TABLE_TRANSACTIONS'), IndexName: 'PatientIndex',
+        KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId }, ExclusiveStartKey: startKey }));
+    if (bills.some(bill => Number(bill.refundOwedMinor) > 0)) throw new Error('PRIVACY_REFUND_OWED');
     const stored = (await rawDb.send(new GetCommand({ TableName: setting('TABLE_SUBSCRIPTIONS'), Key: { patientId: userId }, ConsistentRead: true }))).Item;
     // Asked even without a stored row: a subscription on an unknown price is acknowledged without one.
     const stripe = await erasureStripe(setting('SUBSCRIPTION_STRIPE_PARAMETER_PATH'));

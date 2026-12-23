@@ -8,9 +8,11 @@ import pytest
     lambda: socket.create_connection(("203.0.113.1", 443), timeout=1),
     lambda: socket.socket().connect(("203.0.113.1", 443)),
     lambda: socket.socket().connect_ex(("203.0.113.1", 443)),
+    lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("203.0.113.1", 53)),
     lambda: socket.getaddrinfo("example.com", 443),
+    lambda: socket.gethostbyname("example.com"),
     lambda: socket.create_connection(("example.com", 443), timeout=1),
-], ids=["create_connection", "connect", "connect_ex", "name lookup", "by name"])
+], ids=["create_connection", "connect", "connect_ex", "datagram", "name lookup", "old name lookup", "by name"])
 def test_an_outside_address_is_refused(reach):
     with pytest.raises(RuntimeError, match="may not connect"):
         reach()

@@ -275,21 +275,30 @@ export const defaultProviderDependencies: ProviderDependencies = {
 /**
  * What the model calls of one request mean for the person's daily allowance. An outage costs a person nothing, or ten tries
  * during one would end their day; the service's own ledger keeps its reservations. Two things count: an answered call, and a
- * request that every provider refused as unusable, because otherwise one client could use up the shared calls for free.
+ * request that every provider refused as unusable. The other calls are only noted: they use up the calls everybody shares, so
+ * one person may cause a share of them a day (ASSISTANT_MAX_DAILY_SHARE).
  */
 export interface AiTurnUsage {
     counts: boolean;
+    /** Calls taken from the shared daily number. */
+    calls: number;
     /** What the answered calls cost, in input tokens: output and cache writes count at their price. */
     tokens: number;
 }
 
-export const newTurnUsage = (): AiTurnUsage => ({ counts: false, tokens: 0 });
+export const newTurnUsage = (): AiTurnUsage => ({ counts: false, calls: 0, tokens: 0 });
 
 const turnUsage = new AsyncLocalStorage<AiTurnUsage>();
 
 /** Runs a request's work so that the model calls made inside it are added to `usage`. */
 export function runAiTurn<T>(usage: AiTurnUsage, work: () => Promise<T>): Promise<T> {
     return turnUsage.run(usage, work);
+}
+
+/** Notes that the current request took one of the shared calls (no-op outside runAiTurn). */
+export function addAiCall(): void {
+    const usage = turnUsage.getStore();
+    if (usage) usage.calls++;
 }
 
 /** Adds what an answered call cost to the current request (no-op outside runAiTurn). 0 for a request refused as unusable. */
@@ -396,6 +405,7 @@ export class AIProvider {
                 safeLog(`AI ${this.purpose} call or spend cap reached; no model call made`);
                 throw new AIUnavailableError();
             }
+            addAiCall();
 
             let message: Anthropic.Message;
             const startedAt = Date.now();

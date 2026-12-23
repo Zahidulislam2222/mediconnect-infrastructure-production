@@ -14,7 +14,7 @@ for (const line of readFileSync(new URL('../.env.example', import.meta.url), 'ut
 Object.assign(process.env, { AWS_EC2_METADATA_DISABLED: 'true', NODE_ENV: 'test', REDIS_URL: '', DOCTOR_SERVICE_URL: '', TABLE_CHATBOT_USAGE: 'test-usage', TABLE_SUBSCRIPTIONS: 'test-subscriptions' });
 const require = createRequire(new URL('../communication-service/package.json', import.meta.url));
 const load = path => require(`./dist/${path}.js`), service = path => load(`communication-service/src/${path}`);
-const { addAiCost } = service('utils/ai-provider'), { AICircuitBreaker } = service('utils/ai-circuit-breaker');
+const { addAiCall, addAiCost } = service('utils/ai-provider'), { AICircuitBreaker } = service('utils/ai-circuit-breaker');
 const { emergencyLine } = service('utils/emergency'), { assistantCopy: { tools } } = service('utils/assistant-content'), { getAssistantSettings } = load('shared/settings');
 const { validate, ClinicalImageBody, PredictRiskBody, SummarizeConsultationBody } = load('shared/validation');
 
@@ -27,11 +27,11 @@ mock.method(load('shared/aws-config'), 'getRegionalClient', () => ({ send: async
   const person = input.Key.patientId, row = usage[person] ?? {}, values = input.ExpressionAttributeValues;
   if (name === 'GetCommand') return { Item: usage[person] };
   if (!holds(row, input.ConditionExpression, input.ExpressionAttributeNames, values)) throw Object.assign(new Error('refused'), { name: 'ConditionalCheckFailedException' });
-  usage[person] = values[':maxMessages'] !== undefined ? { messagesUsed: (row.messagesUsed ?? 0) + 1, tokensUsed: (row.tokensUsed ?? 0) + values[':tokens'] }
-    : { messagesUsed: row.messagesUsed - values[':unusedMessages'], tokensUsed: row.tokensUsed + values[':tokenChange'] };
+  usage[person] = values[':maxMessages'] !== undefined ? { ...row, messagesUsed: (row.messagesUsed ?? 0) + 1, tokensUsed: (row.tokensUsed ?? 0) + values[':tokens'] }
+    : { messagesUsed: row.messagesUsed - values[':unusedMessages'], tokensUsed: row.tokensUsed + values[':tokenChange'], unansweredCalls: (row.unansweredCalls ?? 0) + values[':unanswered'] };
   return { Attributes: { messagesUsed: usage[person].messagesUsed } };
 } }));
-const answer = (prompt, system) => { calls.push({ prompt, system }); if (reply instanceof Error) throw reply; addAiCost(0); return { text: reply, provider: 'test' }; };
+const answer = (prompt, system) => { calls.push({ prompt, system }); addAiCall(); if (reply instanceof Error) throw reply; addAiCost(0); return { text: reply, provider: 'test' }; };
 mock.method(AICircuitBreaker.prototype, 'generateResponse', async (prompt, _logs, _region, system) => answer(prompt, system));
 mock.method(AICircuitBreaker.prototype, 'generateVisionResponse', async (prompt, _image, _region, system) => answer(prompt, system));
 
@@ -111,6 +111,15 @@ test('what a tool really cost counts, output included; a long visit is refused b
 test('visit note: names and contact data of the people in the room are not sent', async () => {
   await post('/summarize', 'doctor:d', { transcript: 'Hello Maria Garcia, how is the cough? Emma Miller is my carer, her number is 555 010 1234. I take metformin 500 mg.' });
   assert.doesNotMatch(calls[0].prompt, /Garcia|Miller|1234/); assert.match(calls[0].prompt, /cough[^]*metformin 500 mg/);
+});
+
+// Review of c8a501d: an outage costs a person no message, so nothing kept one person from using up the calls everybody shares.
+test('during an outage one person can cause only a share of the shared calls; answers and other people are not affected', async () => {
+  const most = Number(process.env.AI_DAILY_CALL_CAP) * Number(process.env.ASSISTANT_MAX_DAILY_SHARE);
+  reply = new (service('utils/clinical-assessment').AIUnavailableError)(); calls = [];
+  for (let n = 0; n < most + 10; n++) assert.equal((await post('/summarize', 'doctor:d', visit)).status, 503);
+  assert.deepEqual([calls.length, usage.d.messagesUsed, usage.d.unansweredCalls], [most, 0, most]);
+  reply = 'x'; assert.equal((await post('/summarize', 'doctor:e', visit)).status, 200, 'somebody else'); assert.equal(usage.e.unansweredCalls, 0);
 });
 
 test('no call, no charge; no database, no call', async () => {

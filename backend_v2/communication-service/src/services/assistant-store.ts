@@ -11,7 +11,7 @@ const TABLE_CHATBOT_USAGE = setting("TABLE_CHATBOT_USAGE");
 const DAY_SECONDS = 24 * 60 * 60;
 
 export interface PlanLimits { messages: number; tokens: number }
-export interface Usage { messagesUsed?: number; tokensUsed?: number }
+export interface Usage { messagesUsed?: number; tokensUsed?: number; unansweredCalls?: number }
 export interface HistoryMessage { role: string; content: string }
 /** `question` is scrubbed by the caller: what a person typed is never stored as typed. Without `answer` the person saw a fixed text. */
 export interface StoredTurn { sessionId: string; patientId: string; startedAt: number; question: string; answer?: string; intent: string; cached: boolean }
@@ -21,9 +21,9 @@ export interface AssistantStore {
     plan(patientId: string): Promise<string>;
     usage(patientId: string, date: string): Promise<Usage | undefined>;
     /** Claims one message and `tokens` in one step; the new message count, or which limit refused it. Throws when the store fails. */
-    claim(patientId: string, date: string, limits: PlanLimits, tokens: number): Promise<number | 'messages' | 'tokens'>;
-    /** Replaces a claim with what the turn used; { messages: 0, tokens: 0 } gives it back. Best effort. */
-    settle(patientId: string, date: string, reserved: number, used: { messages: 0 | 1; tokens: number }): Promise<void>;
+    claim(patientId: string, date: string, limits: PlanLimits, tokens: number): Promise<number | 'messages' | 'tokens' | 'unanswered'>;
+    /** Replaces a claim with what the turn used; { messages: 0, tokens: 0 } gives it back. `unanswered`: model calls nobody answered. Best effort. */
+    settle(patientId: string, date: string, reserved: number, used: { messages: 0 | 1; tokens: number; unanswered?: number }): Promise<void>;
     /** The latest messages of this patient's own session, oldest first. */
     history(sessionId: string, patientId: string, limit: number): Promise<HistoryMessage[]>;
     saveTurn(turn: StoredTurn): Promise<void>;
@@ -38,7 +38,7 @@ export interface AssistantStore {
 export const turnIndex = (startedAt: number): number => startedAt * 1000 + randomInt(0, 500) * 2;
 const SAVE_ATTEMPTS = 4;
 
-export function createAssistantStore(region: string, settings: Pick<AssistantSettings, 'limits' | 'sessionTtlDays' | 'usageTtlDays'>): AssistantStore {
+export function createAssistantStore(region: string, settings: Pick<AssistantSettings, 'limits' | 'sessionTtlDays' | 'usageTtlDays' | 'maxUnansweredCalls'>): AssistantStore {
     const db = getRegionalClient(region);
     return {
         async plan(patientId) {
@@ -68,10 +68,10 @@ export function createAssistantStore(region: string, settings: Pick<AssistantSet
                     TableName: TABLE_CHATBOT_USAGE,
                     Key,
                     UpdateExpression: 'SET messagesUsed = if_not_exists(messagesUsed, :zero) + :one, tokensUsed = if_not_exists(tokensUsed, :zero) + :tokens, #ttl = if_not_exists(#ttl, :ttl)',
-                    ConditionExpression: '(attribute_not_exists(messagesUsed) OR messagesUsed < :maxMessages) AND (attribute_not_exists(tokensUsed) OR tokensUsed <= :tokenCeiling)',
+                    ConditionExpression: '(attribute_not_exists(messagesUsed) OR messagesUsed < :maxMessages) AND (attribute_not_exists(tokensUsed) OR tokensUsed <= :tokenCeiling) AND (attribute_not_exists(unansweredCalls) OR unansweredCalls < :maxUnanswered)',
                     ExpressionAttributeNames: { '#ttl': 'ttl' },
                     ExpressionAttributeValues: {
-                        ':zero': 0, ':one': 1, ':tokens': tokens, ':maxMessages': limits.messages, ':tokenCeiling': limits.tokens - tokens,
+                        ':zero': 0, ':one': 1, ':tokens': tokens, ':maxMessages': limits.messages, ':tokenCeiling': limits.tokens - tokens, ':maxUnanswered': settings.maxUnansweredCalls,
                         ':ttl': Math.floor(Date.now() / 1000) + settings.usageTtlDays * DAY_SECONDS,
                     },
                     ReturnValues: 'UPDATED_NEW',
@@ -80,7 +80,7 @@ export function createAssistantStore(region: string, settings: Pick<AssistantSet
             } catch (err: any) {
                 if (err?.name !== 'ConditionalCheckFailedException') throw err;
                 const { Item } = await db.send(new GetCommand({ TableName: TABLE_CHATBOT_USAGE, Key, ConsistentRead: true }));
-                return (Item?.messagesUsed ?? 0) >= limits.messages ? 'messages' : 'tokens';
+                return (Item?.unansweredCalls ?? 0) >= settings.maxUnansweredCalls ? 'unanswered' : (Item?.messagesUsed ?? 0) >= limits.messages ? 'messages' : 'tokens';
             }
         },
 
@@ -90,9 +90,9 @@ export function createAssistantStore(region: string, settings: Pick<AssistantSet
                 await db.send(new UpdateCommand({
                     TableName: TABLE_CHATBOT_USAGE,
                     Key: { patientId, date },
-                    UpdateExpression: 'SET messagesUsed = messagesUsed - :unusedMessages, tokensUsed = tokensUsed + :tokenChange',
+                    UpdateExpression: 'SET messagesUsed = messagesUsed - :unusedMessages, tokensUsed = tokensUsed + :tokenChange, unansweredCalls = if_not_exists(unansweredCalls, :zero) + :unanswered',
                     ConditionExpression: 'messagesUsed >= :one AND tokensUsed >= :reserved',
-                    ExpressionAttributeValues: { ':unusedMessages': 1 - used.messages, ':tokenChange': used.tokens - reserved, ':one': 1, ':reserved': reserved },
+                    ExpressionAttributeValues: { ':unusedMessages': 1 - used.messages, ':tokenChange': used.tokens - reserved, ':one': 1, ':reserved': reserved, ':zero': 0, ':unanswered': used.unanswered ?? 0 },
                 }));
             } catch (err: any) {
                 if (err?.name !== 'ConditionalCheckFailedException') safeError(`Usage settlement failed: ${err.message}`);

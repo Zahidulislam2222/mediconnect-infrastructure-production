@@ -202,17 +202,17 @@ test('cache tokens: writes priced at AI_CACHE_WRITE_PRICE_MULTIPLIER, reads at t
 
 test('a daily message: used by an answer or by a request nobody can use, never by an outage or an empty budget', async () => {
   const { runAiTurn, newTurnUsage } = providerModule;
-  for (const [label, options, counts] of [
-    ['empty budget', { cap: 0, script: { anthropic: [textMessage('never')] } }, false],
-    ['server errors', { script: { anthropic: [apiError(500), apiError(500)], openrouter: [apiError(500)] } }, false],
-    ['overloaded, then too many requests', { script: { anthropic: [apiError(529)], openrouter: [apiError(429)] } }, false],
-    ['our credit is used up (400), and the backup is down', { script: { anthropic: [apiError(400)], openrouter: [apiError(503)] } }, false],
-    ['our keys are refused', { script: { anthropic: [apiError(401)], openrouter: [apiError(403)] } }, false],
-    ['both refuse this request', { script: { anthropic: [apiError(400)], openrouter: [apiError(413)] } }, true],
+  for (const [label, options, counts, calls] of [
+    ['empty budget', { cap: 0, script: { anthropic: [textMessage('never')] } }, false, 0],
+    ['server errors', { script: { anthropic: [apiError(500), apiError(500)], openrouter: [apiError(500)] } }, false, 3],
+    ['overloaded, then too many requests', { script: { anthropic: [apiError(529)], openrouter: [apiError(429)] } }, false, 2],
+    ['our credit is used up (400), and the backup is down', { script: { anthropic: [apiError(400)], openrouter: [apiError(503)] } }, false, 2],
+    ['our keys are refused', { script: { anthropic: [apiError(401)], openrouter: [apiError(403)] } }, false, 2],
+    ['both refuse this request', { script: { anthropic: [apiError(400)], openrouter: [apiError(413)] } }, true, 2],
   ]) {
     const usage = newTurnUsage(), { provider } = world(options);
     await assert.rejects(runAiTurn(usage, () => provider.generate('Synthetic prompt', 'US', generation())), AIUnavailableError, label);
-    assert.deepEqual(usage, { counts, tokens: 0 }, label);
+    assert.deepEqual(usage, { counts, calls, tokens: 0 }, label);
   }
 });
 

@@ -5,7 +5,7 @@ Everything that is not on the short list below is dropped, so that an unknown, p
 what stays is the picture, the numbers a viewer needs to show it, and a few coded terms, each only with a value from its
 fixed vocabulary. A structured report keeps its text,
 because the text is the report; names, dates and identifiers around it go, but a name written inside a sentence stays.
-Not covered: text burned into the picture itself, the text of a report's findings, bytes hidden
+Not covered: text burned into the picture itself, free text of a report (its findings and the meaning of its codes), bytes hidden
 inside compressed picture data, and numbers, which are not checked for a meaning.
 """
 import re
@@ -64,6 +64,10 @@ _REPORT = {
 }
 
 
+class UnreadableScan(ValueError):
+    """The file is DICOM, but this service cannot say what of it is the picture."""
+
+
 def _values(element) -> list:
     return list(element.value) if element.VM > 1 else [element.value]
 
@@ -98,7 +102,10 @@ def _keep(dataset: Dataset, report: bool) -> None:
 def _cut_after_picture(dataset: Dataset, compressed: bool) -> None:
     """Bytes behind the last pixel are not part of the picture. A compressed picture does not say how long it is."""
     if "PixelData" in dataset and not compressed:
-        length = get_expected_length(dataset)
+        try:
+            length = get_expected_length(dataset)
+        except Exception as error:
+            raise UnreadableScan("The picture does not say its size or colours in a known way.") from error
         dataset.PixelData = dataset.PixelData[:length + length % 2]
 
 
@@ -117,6 +124,8 @@ def apply_hipaa_safe_harbor(dataset: FileDataset, secure_user_id: str) -> FileDa
         _without_names(dataset)
     _keep(dataset, report)
     syntax = getattr(getattr(dataset, "file_meta", None), "TransferSyntaxUID", None)
+    if syntax and (syntax.is_private or not syntax.is_transfer_syntax):
+        raise UnreadableScan("The format of the picture is not a DICOM standard one.")
     _cut_after_picture(dataset, bool(syntax and syntax.is_compressed))
 
     dataset.PatientName = "ANONYMIZED^PATIENT"

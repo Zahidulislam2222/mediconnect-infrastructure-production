@@ -65,7 +65,7 @@ test("a person's shifts: the newest fifty of all of them", async () => {
 
 for (const [what, service, load, sortKey, date, size] of [
   ['processed HL7 messages', 'patient', from => from('./dist/patient-service/src/modules/clinical/hl7.controller.js').getHL7Messages, 'messageId', 'receivedAt', 50],
-  ['payouts', 'booking', from => from('./dist/booking-service/src/controllers/payout.controller.js').getPayoutHistory, 'payoutId', 'createdAt', 100],
+  ['payouts', 'booking', from => from('./dist/booking-service/src/controllers/payout.controller.js').getPayoutHistory, 'payoutId', 'periodEnd', 100],
 ]) test(`${what}: the newest ${size} of all of them`, async () => {
   const from = createRequire(new URL(`../${service}-service/package.json`, import.meta.url));
   const rows = Array.from({ length: 113 }, (_, i) => ({ [sortKey]: String((i * 37) % 113).padStart(3, '0'), [date]: new Date(Date.UTC(2026, 0, 1 + i)).toISOString() })), read = table(rows, sortKey);

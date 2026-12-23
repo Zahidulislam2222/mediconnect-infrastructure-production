@@ -29,7 +29,7 @@ const metrics = require('./dist/shared/metrics.js');
 const { modelRouter } = require('./dist/communication-service/src/utils/model-router.js');
 const { AIUnavailableError } = require('./dist/communication-service/src/utils/clinical-assessment.js');
 const { answerCacheKey } = require('./dist/communication-service/src/services/assistant-turn.js');
-const { addAiCost } = require('./dist/communication-service/src/utils/ai-provider.js');
+const { addAiCall, addAiCost } = require('./dist/communication-service/src/utils/ai-provider.js');
 const redis = require('./dist/shared/redis.js');
 const answerCache = new Map();
 const chatbot = require('./dist/communication-service/src/controllers/chatbot.controller.js');
@@ -81,7 +81,7 @@ async function harness({ user, route, usage }) {
     const latest = rows.get(key);
     if (!holds(latest, input.ConditionExpression, input.ExpressionAttributeNames, values)) throw conditionFailed();
     const next = { ...input.Key, ...latest };
-    for (const [, target, base, sign, amount] of input.UpdateExpression.matchAll(/(messagesUsed|tokensUsed) = (if_not_exists\(\1, :zero\)|\1) ([+-]) (:\w+)/g)) {
+    for (const [, target, base, sign, amount] of input.UpdateExpression.matchAll(/(messagesUsed|tokensUsed|unansweredCalls) = (if_not_exists\(\1, :zero\)|\1) ([+-]) (:\w+)/g)) {
       const current = next[target] ?? (base.startsWith('if_not_exists') ? 0 : assert.fail(`${target} is missing`));
       next[target] = current + (sign === '+' ? 1 : -1) * values[amount];
     }
@@ -124,10 +124,20 @@ async function harness({ user, route, usage }) {
   return { send, close, routed, writes, queries, usageRow };
 }
 
+test('during an outage one person uses at most their share of the calls everybody shares; an emergency is still answered', async () => {
+  const most = Number(process.env.AI_DAILY_CALL_CAP) * Number(process.env.ASSISTANT_MAX_DAILY_SHARE); let calls = 0;
+  const world = await harness({ user: { sub: 'test-patient' }, usage: { messagesUsed: 0, tokensUsed: 0, unansweredCalls: most - 3 }, route: async () => { calls += 3; for (let n = 0; n < 3; n++) addAiCall(); throw new AIUnavailableError(); } });
+  try {
+    assert.equal((await world.send('How do I book an appointment with a doctor?')).status, 200);
+    const refused = await world.send('How do I change an appointment?'); assert.deepEqual([refused.status, refused.body.error, calls], [503, 'ASSISTANT_UNAVAILABLE', 3]);
+    const emergency = await world.send('I have chest pain and cannot breathe'); assert.equal(emergency.status, 200); assert.match(emergency.body.message, /911/);
+  } finally { await world.close(); }
+});
+
 for (const [label, unusable] of [['no model answered', false], ['every provider refused the request itself', true]]) {
   test(`real local HTTP (${label}): no history, no validation call; the claimed message is kept only if a call counted`, async () => {
     const world = await harness({ user: { sub: 'test-patient' }, route: async () => {
-      if (unusable) addAiCost(0);
+      addAiCall(); if (unusable) addAiCost(0);
       throw new AIUnavailableError();
     } });
     try {
@@ -139,6 +149,7 @@ for (const [label, unusable] of [['no model answered', false], ['every provider 
       assert.equal(world.usageRow('test-patient').messagesUsed, unusable ? 1 : 0, 'claimed before the model call; given back when no model answered');
       if (!unusable) assert.equal(world.usageRow('test-patient').tokensUsed, 0, 'the token reservation is given back too');
       assert.equal(body.remaining, unusable ? 9 : 10);
+      assert.equal(world.usageRow('test-patient').unansweredCalls, unusable ? 0 : 1, 'noted against the share of the calls everybody uses');
     } finally {
       await world.close();
     }

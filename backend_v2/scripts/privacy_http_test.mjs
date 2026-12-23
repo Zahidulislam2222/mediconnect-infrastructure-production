@@ -499,3 +499,12 @@ test('HTTP erasure returns what is still unreturned of a visit ahead, and nothin
     assert.deepEqual(rows, [['full', -50], ['part', -30]]);
   }, { approved: true, analyticsAvailable: true, tableRows: { 'test-appointments': [visit('full', 'paid'), visit('part', 'partially_refunded'), visit('returned', 'refunded')] } });
 });
+
+// Review of c8a501d: the contact data went while a failed refund was still owed.
+test('HTTP erasure waits while a failed refund is still owed to the person', async t => {
+  withSettings(t, { TABLE_TRANSACTIONS: 'test-transactions' });
+  await scenario(async h => {
+    const answer = await fetch(`${h.base}/me`, { method: 'DELETE' }); assert.notEqual(answer.status, 200);
+    assert.deepEqual([h.row().erasure.failedStage, h.row().erasure.completed, h.row().name], ['subscription', [], 'Synthetic Person']);
+  }, { approved: true, analyticsAvailable: true, tableRows: { 'test-transactions': [{ billId: 'b1', patientId: 'test-patient', type: 'BOOKING_FEE', status: 'PAID', amount: 50, refundOwedMinor: 5000 }] } });
+});

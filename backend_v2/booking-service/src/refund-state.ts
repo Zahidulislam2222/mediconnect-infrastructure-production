@@ -30,8 +30,9 @@ export async function refundTotals(refunds: Pick<Stripe.RefundsResource, 'list'>
     }
     const failed = (one: Stripe.Refund) => one.status === 'failed' || one.status === 'canceled';
     // A refund can fail days after it was made. The provider books the money back at that moment, so only a refund made
-    // after it repays the customer; one that was already there does not.
-    const failedAt = (one: Stripe.Refund) => typeof one.failure_balance_transaction === 'object' && one.failure_balance_transaction?.created || (one.created ?? 0);
+    // after it repays the customer; one that was already there does not. Without that booking the moment is unknown: the money stays
+    // owed until the whole payment is back, so that a person looks at it.
+    const failedAt = (one: Stripe.Refund) => typeof one.failure_balance_transaction === 'object' && one.failure_balance_transaction?.created || Infinity;
     const steps = [...all].reverse().flatMap(one => [{ at: one.created ?? 0, owed: -one.amount }, ...(failed(one) ? [{ at: failedAt(one), owed: one.amount }] : [])]).sort((x, y) => x.at - y.at);
     const owedMinor = steps.reduce((owed, step) => Math.max(0, owed + step.owed), 0);
     return { refundedMinor: all.filter(one => !failed(one)).reduce((sum, one) => sum + one.amount, 0), owedMinor, anyFailed: all.some(failed) };
@@ -54,7 +55,9 @@ export interface RefundWrite {
 
 /** Brings bill and visit to the provider's totals in one transaction. Returns the change of the refunded amount and the analytics row to load. */
 export async function recordRefunds(db: Database, { bill, visit, totals, paidMinor, fullyRefunded, refundId, doctorId, occurredAt }: RefundWrite): Promise<{ changeMinor: number; pending?: PendingRefundAnalytics }> {
-    const now = new Date().toISOString(), { refundedMinor, owedMinor, anyFailed } = totals;
+    const now = new Date().toISOString(), { refundedMinor, anyFailed } = totals;
+    // Never more than what has not come back yet.
+    const owedMinor = paidMinor === undefined ? totals.owedMinor : Math.min(totals.owedMinor, Math.max(0, paidMinor - refundedMinor));
     const amountOn = (row: Row | undefined): number => typeof row?.refundedAmountMinor === 'number' ? row.refundedAmountMinor : 0;
     const changeMinor = refundedMinor - amountOn(bill ?? visit);
     const full = refundedMinor > 0 && (paidMinor === undefined ? fullyRefunded : refundedMinor >= paidMinor);

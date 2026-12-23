@@ -28,12 +28,13 @@ export async function withDailyAllowance<T>(person: Person, region: string, inpu
         safeError('Daily AI allowance could not be claimed', { error: error?.name });
         throw new AIUnavailableError();
     });
+    if (claimed === 'unanswered') throw new AIUnavailableError();
     if (typeof claimed !== 'number') throw new DailyAllowanceUsed();
     const usage = newTurnUsage();
     try {
         return await runAiTurn(usage, call);
     } finally {
-        await store.settle(person.sub, date, reserved, { messages: usage.counts ? 1 : 0, tokens: Math.ceil(usage.tokens) });
+        await store.settle(person.sub, date, reserved, { messages: usage.counts ? 1 : 0, tokens: Math.ceil(usage.tokens), unanswered: usage.counts ? 0 : usage.calls });
     }
 }
 

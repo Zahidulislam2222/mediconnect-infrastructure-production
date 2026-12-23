@@ -185,6 +185,21 @@ def test_a_coded_field_with_a_known_value_stays(sample_dicom_dataset_with_pixels
     assert {keyword: (list(safe[keyword].value) if isinstance(value, list) else safe[keyword].value) for keyword, value in coded.items()} == coded
 
 
+@pytest.mark.parametrize("change", [lambda ds: setattr(ds.file_meta, "TransferSyntaxUID", "1.2.840.113619.5.2"), lambda ds: delattr(ds, "SamplesPerPixel")],
+                         ids=["maker's own format", "colours not stated"])
+def test_a_picture_nobody_can_measure_is_refused(client, mock_require_auth, stored, sample_dicom_dataset_with_pixels, change):
+    """The end of the picture is unknown, so what follows it could not be removed: a clear 400, not a server error."""
+    from pydicom.uid import UID
+    ds = sample_dicom_dataset_with_pixels; ds.file_meta = FileMetaDataset()
+    ds.file_meta.TransferSyntaxUID, ds.file_meta.MediaStorageSOPClassUID, ds.file_meta.MediaStorageSOPInstanceUID = ExplicitVRLittleEndian, ds.SOPClassUID, ds.SOPInstanceUID
+    change(ds)
+    ds.file_meta.TransferSyntaxUID = UID(ds.file_meta.TransferSyntaxUID)
+    ds.is_little_endian, ds.is_implicit_VR = True, False
+    buffer = io.BytesIO(); ds.save_as(buffer, write_like_original=False)
+    answer = client.post("/api/v1/upload", files={"file": ("x.dcm", buffer.getvalue(), "application/dicom")})
+    assert answer.status_code == 400 and stored() == {}, answer.text
+
+
 def test_an_upload_the_export_could_not_find_has_failed(client, mock_require_auth, dicom_file, stored):
     with patch("routers.imaging.store_study_metadata", new_callable=AsyncMock, side_effect=RuntimeError("table unavailable")):
         assert client.post("/api/v1/upload", files={"file": ("ct.dcm", dicom_file[0], "application/dicom")}).status_code == 500

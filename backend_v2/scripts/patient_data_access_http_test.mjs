@@ -41,7 +41,7 @@ test('Blue Button reads, status and disconnect deny non-owners before any databa
 
 test('Vitals enforce patient relationship, record state, real measurements, bounded limits and persisted read audit', async () => {
   let user = { id: 'test-other-patient', region: 'EU' };
-  let linked = false, erasureState = undefined, auditFails = false;
+  let decision; let linked = false, erasureState = undefined, auditFails = false;
   let rows = [{ timestamp: '2026-01-01T00:00:00Z' }];
   let vitalsQueries = 0;
   mock.method(aws, 'getRegionalClient', region => {
@@ -53,7 +53,7 @@ test('Vitals enforce patient relationship, record state, real measurements, boun
         assert.deepEqual(command.input.Key, { PK: 'PATIENT#test-patient', SK: `DOCTOR#${user.id}` });
         return { Item: linked ? { relationship: 'isTreatedBy' } : undefined };
       }
-      return { Item: { isIdentityVerified: true, erasure: { state: erasureState } } };
+      return { Item: { isIdentityVerified: true, erasure: { requestId: 'r1', state: erasureState }, erasureApproval: decision && { requestId: 'r1', decision } } };
     } };
   });
   mock.method(audit, 'writeAuditLog', async (_actor, _subject, _action, _details, metadata) => {
@@ -80,7 +80,10 @@ test('Vitals enforce patient relationship, record state, real measurements, boun
     user = { id: 'test-patient', region: 'EU' };
     assert.equal((await request()).status, 200);
     for (erasureState of ['IN_PROGRESS', 'RETRY_REQUIRED', 'COMPLETED']) assert.equal((await request()).status, 403);
-    erasureState = undefined;
+    // From the approval on, not only once it runs: an upload link given out before the start would outlive the erasure.
+    erasureState = 'REVIEW_REQUIRED'; assert.equal((await request()).status, 200, 'asked for, not decided');
+    decision = 'REFUSED'; assert.equal((await request()).status, 200); decision = 'APPROVED'; assert.equal((await request()).status, 403);
+    erasureState = undefined; decision = undefined;
     for (const limit of ['-1', '0', 'NaN', '1.5', '999999']) assert.equal((await request(limit)).status, 400);
     auditFails = true;
     const unavailable = await request(); assert.equal(unavailable.status, 503);

@@ -703,6 +703,17 @@ test('two refunds, and one fails days later: it is owed, whichever of the two it
   } finally { mock.restoreAll(); }
 });
 
+test('a failure without a known moment stays owed until the whole payment is back', async () => {
+  try {
+    const h = harness({ chargeBill: { amount: 50 } }); h.payment.follow = false;
+    const charge = amount => ({ id: 'ch_test', amount: 5000, amount_refunded: amount, refunded: amount === 5000, metadata: { patientId: 'test-patient', billId: 'test-bill', region: 'EU' } });
+    h.payment.refunds = [{ id: 're_a', amount: 2000, status: 'canceled', created: 1 }, { id: 're_b', amount: 1000, status: 'succeeded', created: 9 }];
+    await h.deliver('charge.refunded', charge(1000)); assert.equal(h.chargeBill().refundOwedMinor, 2000, 'an unrelated later refund does not repay it');
+    h.payment.refunds.push({ id: 're_c', amount: 4000, status: 'succeeded', created: 20 }); await h.deliver('charge.refunded', charge(5000));
+    assert.deepEqual([h.chargeBill().status, h.chargeBill().refundOwedMinor], ['REFUNDED', undefined]);
+  } finally { mock.restoreAll(); }
+});
+
 test('a refund first seen through the failure of another one is announced and audited once', async () => {
   try {
     const h = harness({ chargeBill: { amount: 50 } }); h.payment.follow = false;

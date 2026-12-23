@@ -195,6 +195,7 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
     const claim = async (tokens: number): Promise<number | AssistantResult> => {
         try {
             const claimed = await store.claim(patientId, date, limits, tokens);
+            if (claimed === 'unanswered') return refuse(503, { error: 'ASSISTANT_UNAVAILABLE', message: errors.unavailable });
             return typeof claimed === 'number' ? claimed : claimed === 'messages' ? refuseMessages() : refuseTokens();
         } catch (err: any) {
             safeError(`Chatbot message claim failed: ${err.message}`);
@@ -278,7 +279,7 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
     }
     const trace: AssistantTrace = { outcome: 'unavailable', offered: offered.map(source => source.id), rawAnswer };
     // What all calls of this turn cost, the check of the answer included (AiTurnUsage).
-    const settle = (count: boolean) => store.settle(patientId, date, reservedTokens, count ? { messages: 1, tokens: Math.ceil(aiUsage.tokens) } : { messages: 0, tokens: 0 });
+    const settle = (count: boolean) => store.settle(patientId, date, reservedTokens, count ? { messages: 1, tokens: Math.ceil(aiUsage.tokens) } : { messages: 0, tokens: 0, unanswered: aiUsage.calls });
 
     let answerText = safe(fixed.unavailable);
     let sources: AnswerSource[] = [];

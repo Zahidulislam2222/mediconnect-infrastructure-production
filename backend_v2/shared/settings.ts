@@ -356,6 +356,8 @@ export interface AssistantSettings {
     enabled: boolean;
     /** Messages and tokens per UTC day by plan; "public" (the strictest) and "free" always exist. */
     limits: Record<string, { messages: number; tokens: number }>;
+    /** Model calls without an answer one person may cause per UTC day; after that the assistant is unavailable to them. */
+    maxUnansweredCalls: number;
     messageMaxLength: number;
     historyMessages: number;
     /** Longest earlier message put into a prompt. */
@@ -386,10 +388,10 @@ export function getAssistantSettings(): AssistantSettings {
     // The whole service shares AI_DAILY_CALL_CAP, and an answer takes two calls (answer and validation): one person may use a share of it.
     const share = requiredUnitInterval('ASSISTANT_MAX_DAILY_SHARE');
     if (share === 0) throw new Error('Invalid configuration: ASSISTANT_MAX_DAILY_SHARE');
-    const mostMessages = Math.max(1, Math.floor(requiredPositiveInteger('AI_DAILY_CALL_CAP') * share / 2));
+    const mostCalls = requiredPositiveInteger('AI_DAILY_CALL_CAP') * share, mostMessages = Math.max(1, Math.floor(mostCalls / 2));
     for (const limit of Object.values(limits)) limit.messages = Math.min(limit.messages, mostMessages);
     return {
-        enabled: enabled === 'true', limits,
+        enabled: enabled === 'true', limits, maxUnansweredCalls: Math.max(1, Math.floor(mostCalls)),
         messageMaxLength: requiredPositiveInteger('ASSISTANT_MESSAGE_MAX_LENGTH'),
         historyMessages: requiredPositiveInteger('ASSISTANT_HISTORY_MESSAGES'),
         historyItemMaxLength: requiredPositiveInteger('ASSISTANT_HISTORY_ITEM_MAX_LENGTH'),

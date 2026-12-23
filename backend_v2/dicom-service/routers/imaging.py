@@ -6,7 +6,7 @@ from typing import Dict, Any
 from fastapi import APIRouter, UploadFile, File, Header, HTTPException, Depends
 from pydicom import dcmread
 from pydicom.errors import InvalidDicomError
-from services.deidentify import apply_hipaa_safe_harbor
+from services.deidentify import UnreadableScan, apply_hipaa_safe_harbor
 from services.pixel_processor import extract_thumbnail
 from services.dicom_store import send_to_pacs
 from services.fhir_mapper import dicom_to_fhir_imaging_study
@@ -51,7 +51,10 @@ async def process_dicom(
         scan_id = str(uuid.uuid4())
 
         # 2. HIPAA De-identification (applies to both images and SRs)
-        safe_dataset = apply_hipaa_safe_harbor(dataset, x_user_id)
+        try:
+            safe_dataset = apply_hipaa_safe_harbor(dataset, x_user_id)
+        except UnreadableScan as error:
+            raise HTTPException(status_code=400, detail=str(error))
 
         # 3. Check if this is a Structured Report
         if is_structured_report(safe_dataset):

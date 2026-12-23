@@ -25,9 +25,10 @@ def _local_only(real, host_of):
 
 
 # No test may leave this computer, whatever it forgot to replace (2026-12-23). The Node suites have scripts/fixtures/no-cloud.mjs.
-_socket.getaddrinfo = _local_only(_socket.getaddrinfo, lambda args: args[0])
-for _name in ("connect", "connect_ex"):
-    setattr(_socket.socket, _name, _local_only(getattr(_socket.socket, _name), lambda args: args[1][0] if isinstance(args[1], tuple) else None))
+for _name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex"):
+    setattr(_socket, _name, _local_only(getattr(_socket, _name), lambda args: args[0]))
+for _name in ("connect", "connect_ex", "sendto"):  # the address is the last argument
+    setattr(_socket.socket, _name, _local_only(getattr(_socket.socket, _name), lambda args: args[-1][0] if isinstance(args[-1], tuple) else None))
 
 # Mock boto3 before importing app to prevent real AWS connections at module load
 with patch("boto3.resource") as mock_resource, \
