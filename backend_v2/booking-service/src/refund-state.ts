@@ -31,11 +31,17 @@ export async function refundTotals(refunds: Pick<Stripe.RefundsResource, 'list'>
     const failed = (one: Stripe.Refund) => one.status === 'failed' || one.status === 'canceled';
     // A refund can fail days after it was made. The provider books the money back at that moment, so only a refund made
     // after it repays the customer; one that was already there does not. Without that booking the moment is unknown: then
-    // a later refund of the same amount counts as the new try, and any other one leaves the money owed, so that a person looks.
-    const retried = (one: Stripe.Refund) => all.slice(0, all.indexOf(one)).some(later => later.amount === one.amount);
-    const failedAt = (one: Stripe.Refund) => typeof one.failure_balance_transaction === 'object' && one.failure_balance_transaction?.created
-        || (retried(one) ? one.created ?? 0 : Infinity);
-    const steps = [...all].reverse().flatMap(one => [{ at: one.created ?? 0, owed: -one.amount }, ...(failed(one) ? [{ at: failedAt(one), owed: one.amount }] : [])]).sort((x, y) => x.at - y.at);
+    // each later refund of the same amount that arrived makes up for one lost refund. Anything else stays owed, so that a person looks.
+    const oldestFirst = [...all].reverse(), madeUpBy = new Map<Stripe.Refund, Stripe.Refund>();
+    const knownFailure = (one: Stripe.Refund) => typeof one.failure_balance_transaction === 'object' ? one.failure_balance_transaction?.created : undefined;
+    for (const [index, lost] of oldestFirst.entries()) {
+        if (!failed(lost) || knownFailure(lost)) continue;
+        const again = oldestFirst.slice(index + 1).find(later => !failed(later) && later.amount === lost.amount && ![...madeUpBy.values()].includes(later));
+        if (again) madeUpBy.set(lost, again);
+    }
+    // Half a second before the refund that made up for it: the provider counts in whole seconds.
+    const failedAt = (one: Stripe.Refund) => knownFailure(one) || (madeUpBy.has(one) ? (madeUpBy.get(one)!.created ?? 0) - 0.5 : Infinity);
+    const steps = oldestFirst.flatMap(one => [{ at: one.created ?? 0, owed: -one.amount }, ...(failed(one) ? [{ at: failedAt(one), owed: one.amount }] : [])]).sort((x, y) => x.at - y.at);
     const owedMinor = steps.reduce((owed, step) => Math.max(0, owed + step.owed), 0);
     return { refundedMinor: all.filter(one => !failed(one)).reduce((sum, one) => sum + one.amount, 0), owedMinor, anyFailed: all.some(failed) };
 }

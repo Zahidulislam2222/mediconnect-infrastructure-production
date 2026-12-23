@@ -1,7 +1,7 @@
 import { Response } from "express";
 import { AIUnavailableError } from "./clinical-assessment";
 import { UnsupportedImageError } from "./ai-provider";
-import { assistantCopy } from "./assistant-content";
+import { assistantCopy, guessLanguage } from "./assistant-content";
 import { DailyAllowanceUsed } from "../services/daily-allowance";
 
 /**
@@ -16,7 +16,8 @@ export function sendAIFailure(res: Response, error: unknown): boolean {
         return true;
     }
     if (error instanceof DailyAllowanceUsed) {
-        res.status(429).json({ success: false, error: 'RATE_LIMIT_EXCEEDED', message: assistantCopy.tools.limit });
+        const transcript = res.req?.body?.transcript; // the only text of these tools that shows a language; the others get English
+        res.status(429).json({ success: false, error: 'RATE_LIMIT_EXCEEDED', message: assistantCopy.tools.limit[guessLanguage(typeof transcript === 'string' ? transcript : '')] });
         return true;
     }
     if (error instanceof AIUnavailableError) {

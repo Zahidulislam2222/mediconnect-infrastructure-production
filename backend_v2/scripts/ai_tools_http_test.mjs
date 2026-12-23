@@ -91,7 +91,9 @@ test('every tool counts against the daily allowance of the person, and one perso
   let served = 0, last;
   for (let i = 0; i < 60; i++) { last = await post('/predict', 'doctor:d', risk); if (last.status === 200) served++; }
   assert.equal(served, limits.clinician.messages); assert.ok(served <= cap / 4); assert.equal(calls.length, served);
-  assert.deepEqual([last.status, last.body.error, last.body.message], [429, 'RATE_LIMIT_EXCEEDED', tools.limit]);
+  assert.deepEqual([last.status, last.body.error, last.body.message], [429, 'RATE_LIMIT_EXCEEDED', tools.limit.en]);
+  const german = await post('/summarize', 'doctor:d', { transcript: 'Guten Tag, ich habe seit gestern Kopfschmerzen und kann nicht schlafen.' });
+  assert.deepEqual([german.status, german.body.message], [429, tools.limit.de]);
   assert.equal((await post('/summarize', 'doctor:d', visit)).status, 429); assert.equal((await post('/summarize', 'doctor:e', visit)).status, 200);
   reply = 'A picture.'; served = 0;
   for (let i = 0; i < 20; i++) if ((await post('/imaging', 'patient:p', { imageBase64: 'aGk=' })).status === 200) served++;

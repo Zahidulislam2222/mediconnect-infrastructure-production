@@ -703,12 +703,14 @@ test('two refunds, and one fails days later: it is owed, whichever of the two it
   } finally { mock.restoreAll(); }
 });
 
-test('a failure without a known moment: only a new try of the same amount, or the whole payment, clears it', async () => {
+test('a failure without a known moment: one arrived refund of the same amount each, or the whole payment, clears it', async () => {
   try {
     const refund = (id, amount, created, status = 'succeeded') => ({ id, amount, status, created }), lost = refund('re_a', 2000, 1, 'canceled');
     for (const [refunds, owed] of [
       [[lost], 2000], [[lost, refund('re_b', 1000, 9)], 2000], [[lost, refund('re_b', 2000, 9)], undefined], [[refund('re_b', 2000, 0), lost], 2000],
-      [[lost, refund('re_a2', 2000, 2, 'canceled'), refund('re_b', 2000, 9)], undefined], [[lost, refund('re_a2', 2000, 2, 'canceled')], 2000], [[lost, refund('re_b', 5000, 9)], undefined],
+      [[lost, refund('re_a2', 2000, 2, 'canceled'), refund('re_b', 2000, 9)], 2000], [[lost, refund('re_a2', 2000, 2, 'canceled'), refund('re_b', 2000, 9), refund('re_c', 2000, 9)], undefined], [[lost, refund('re_a2', 2000, 2, 'canceled')], 4000],
+      // One arrived refund makes up for one lost one; a later refund of another amount is for something else.
+      [[lost, refund('re_a2', 2000, 2, 'canceled'), refund('re_b', 2000, 9), refund('re_d', 1000, 10)], 2000], [[lost, refund('re_b', 5000, 9)], undefined],
     ]) {
       const h = harness({ chargeBill: { amount: 50 } }); h.payment.follow = false; h.payment.refunds = structuredClone(refunds);
       const back = refunds.filter(one => one.status === 'succeeded').reduce((sum, one) => sum + one.amount, 0);

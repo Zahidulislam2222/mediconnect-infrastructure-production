@@ -21,7 +21,7 @@ const copySchema = z.object({
     /** The symptom checker: every text a person reads there. The model only chooses which one. */
     symptoms: z.object({ en: symptoms, de: symptoms, fr: symptoms, es: symptoms }).strict(),
     /** The AI tools for doctors (visit note, risk) and the picture description. */
-    tools: z.object({ limit: text, scribeSystem: lines, riskSystem: lines, imagingSystem: lines, imagingCheck: lines, imagingRequest: text, imagingNote: text }).strict(),
+    tools: z.object({ limit: z.object({ en: text, de: text, fr: text, es: text }).strict(), scribeSystem: lines, riskSystem: lines, imagingSystem: lines, imagingCheck: lines, imagingRequest: text, imagingNote: text }).strict(),
     languageHints: z.object({ en: hints, de: hints, fr: hints, es: hints }).strict(),
 }).strict();
 

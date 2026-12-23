@@ -454,8 +454,9 @@ test('round 5 (6): model text leaves as plain text; a link keeps its text, and i
 
 test('round 5: no text makes the checks on answers slow', () => {
   for (const part of ['a', 'a.', '<a ', '[a](', '![a][', 'a@', 'you have a ', 'ibuprofen ', 'metoprolol ', 'vous avez de la ', 'http://']) for (const [name, check] of [['advice', givesMedicalAdvice], ['health', touchesHealth], ['abuse', isAbuse], ['plain', text => toPlainText(text, 'x')]]) {
-    const text = part.repeat(Math.ceil(8000 / part.length)); check(text); const times = [0, 1, 2].map(() => { const start = performance.now(); check(text); return performance.now() - start; }).sort((a, b) => a - b);
-    assert.ok(times[0] < 100, `${name} ${part}: ${times[0]} ms`); // the fastest run: a busy machine slows the others
+    const text = part.repeat(Math.ceil(8000 / part.length)); let fastest = Infinity;
+    for (let run = 0; run < 20 && fastest >= 100; run++) { const start = performance.now(); check(text); fastest = Math.min(fastest, performance.now() - start); }
+    assert.ok(fastest < 100, `${name} ${part}: ${fastest} ms`); // a busy machine slows some of the runs, a slow pattern all of them
   }
 });
 

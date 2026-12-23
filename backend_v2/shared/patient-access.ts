@@ -50,7 +50,8 @@ export async function canReadPatientClinicalData(req: PatientAccessContext, pati
 
 /**
  * The patient's records may be used: identity verified and no erasure started or done. An approval alone does not close them:
- * nothing starts an erasure by itself, and until it runs the doctors still treat this person.
+ * nothing starts an erasure by itself, and until it runs the doctors still treat this person. The same holds for one that
+ * stopped because a refund is still owed before anything of the record was touched: that can take days.
  */
 export async function isPatientRecordOpen(db: { send(command: GetCommand): Promise<{ Item?: Record<string, any> }> }, patientId: string): Promise<boolean> {
   const profile = await db.send(new GetCommand({
@@ -58,9 +59,13 @@ export async function isPatientRecordOpen(db: { send(command: GetCommand): Promi
     TableName: setting('TABLE_PATIENTS'), Key: { patientId },
     ProjectionExpression: 'isIdentityVerified, erasure', ConsistentRead: true,
   }));
-  return profile.Item?.isIdentityVerified === true &&
-    !['IN_PROGRESS', 'RETRY_REQUIRED', 'COMPLETED'].includes(profile.Item.erasure?.state);
+  const erasure = profile.Item?.erasure;
+  return profile.Item?.isIdentityVerified === true && (!['IN_PROGRESS', 'RETRY_REQUIRED', 'COMPLETED'].includes(erasure?.state) || waitsForRefund(erasure));
 }
+
+/** Stopped at the owed refund with only the subscription ended: the record is still whole. */
+const waitsForRefund = (erasure: Record<string, any> | undefined): boolean => erasure?.state === 'RETRY_REQUIRED'
+  && erasure.failedStage === 'refund-owed' && Array.isArray(erasure.completed) && erasure.completed.every((stage: string) => stage === 'subscription');
 
 /** No file may be added from the approval of an erasure on: its upload link could still work after the files were deleted. */
 export async function acceptsPatientFiles(region: string, patientId: string): Promise<boolean> {
