@@ -74,7 +74,9 @@ mock.method(aws, 'getRegionalClient', () => ({ send: async command => {
     // Two rows per page so the handler must follow LastEvaluatedKey.
     const rows = ledger.filter(row => row.doctorId === input.ExpressionAttributeValues[':did']);
     const start = input.ExclusiveStartKey?.offset ?? 0;
-    return { Items: rows.slice(start, start + 2).map(row => structuredClone(row)),
+    // Like the real table: only the named fields come back.
+    const fields = input.ProjectionExpression.split(',').map(name => input.ExpressionAttributeNames[name.trim()] ?? name.trim());
+    return { Items: rows.slice(start, start + 2).map(row => Object.fromEntries(fields.filter(name => name in row).map(name => [name, structuredClone(row[name])]))),
       LastEvaluatedKey: start + 2 < rows.length ? { offset: start + 2 } : undefined };
   }
   if (kind === 'UpdateCommand') {
@@ -163,6 +165,7 @@ test('GET /doctors/me/earnings derives earnings from the booking ledger; payouts
   fee('g', 60, 'PENDING');                                               // never captured
   fee('h', 35, 'REFUNDED');                                              // dispute lost: no refund amount, all returned
   fee('i', 50, 'REFUNDED', { refundedAmountMinor: 2000, disputeOutcome: 'lost' }); // partly refunded, then the dispute was lost: all returned
+  fee('j', 50, 'PAID', { reviewReason: 'APPOINTMENT_NOT_PAYABLE' }); fee('k', 50, 'PAID', { reviewReason: 'BOOKING_NOT_SAVED' }); // paid, but there is no visit
   fee('free', 0, 'PAID');                                                // free GP visit: no money
   ledger.push({ billId: 'rx-bill', referenceId: 'rx-1', doctorId: 'doc-1', type: 'PHARMACY', amount: 15, status: 'PAID' });
   ledger.push({ billId: 'other', referenceId: 'z', doctorId: 'doc-9', type: 'BOOKING_FEE', amount: 100, status: 'PAID' });

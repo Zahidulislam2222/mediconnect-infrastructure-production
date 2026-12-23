@@ -23,6 +23,7 @@ import { safeError } from '../../../shared/logger';
 import { publishEvent, EventType } from '../../../shared/event-bus';
 import { requiredResourceName, setting } from '../../../shared/settings';
 import { doctorErasureConfirmed } from '../../../shared/erasure';
+import { PAID_WITHOUT_VISIT_REASONS } from '../../../shared/billing-status';
 import {
     DoctorTier,
     DOCTOR_TIERS,
@@ -193,7 +194,8 @@ const money = (value: unknown): number => {
  * Summarises a doctor's booking ledger. Each consultation fee is matched with the refund rows for the same appointment;
  * the larger of the Stripe-confirmed refund (refundedAmountMinor on the fee) and the recorded refunds counts, so a
  * refund is never subtracted twice, and a refund still awaiting Stripe's confirmation already counts. Disputed fees, refunds
- * that need manual review and failed refunds that were not made again (refundOwedMinor) are held back, not earned.
+ * that need manual review and failed refunds that were not made again (refundOwedMinor) are held back, not earned. Money taken
+ * without a visit (it goes back to the patient) is left out, as in the revenue figures.
  */
 export function summarizeDoctorLedger(rows: LedgerRow[], doctorPercentage: number): EarningsSummary {
     const refundsByAppointment = new Map<string, { processed: number; review: number }>();
@@ -209,7 +211,7 @@ export function summarizeDoctorLedger(rows: LedgerRow[], doctorPercentage: numbe
     let grossCollected = 0, refunded = 0, onHold = 0, netCollected = 0, totalVisits = 0;
     const collectedStatuses: string[] = [LEDGER.paid, LEDGER.partiallyRefunded, LEDGER.refunded, LEDGER.disputed];
     for (const row of rows) {
-        if (row.type !== LEDGER.fee || !collectedStatuses.includes(row.status)) continue;
+        if (row.type !== LEDGER.fee || !collectedStatuses.includes(row.status) || PAID_WITHOUT_VISIT_REASONS.includes(row.reviewReason)) continue;
         const gross = Math.max(0, money(row.amount));
         if (gross === 0) continue;
         const recorded = typeof row.referenceId === 'string' ? refundsByAppointment.get(row.referenceId) : undefined;
@@ -253,7 +255,7 @@ export const getDoctorEarnings = async (req: Request, res: Response) => {
                 TableName: transactionsTable(),
                 IndexName: 'DoctorIndex',
                 KeyConditionExpression: 'doctorId = :did',
-                ProjectionExpression: 'billId, referenceId, #t, amount, #s, refundedAmountMinor, refundOwedMinor, disputeOutcome',
+                ProjectionExpression: 'billId, referenceId, #t, amount, #s, refundedAmountMinor, refundOwedMinor, disputeOutcome, reviewReason',
                 ExpressionAttributeNames: { '#t': 'type', '#s': 'status' },
                 ExpressionAttributeValues: { ':did': doctorId },
                 ExclusiveStartKey: page,
