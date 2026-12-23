@@ -1,0 +1,1570 @@
+{
+  "version": "2026-12-23.1",
+  "owner": "MediConnect owner (clinical sign-off pending)",
+  "reviewedOn": "2026-12-23",
+  "numbers": {
+    "US": {
+      "emergency": ["911"],
+      "self_harm": ["911", "988"]
+    },
+    "EU": {
+      "emergency": ["112"],
+      "self_harm": ["112"]
+    }
+  },
+  "guidance": {
+    "US": {
+      "en": {
+        "emergency": "This may be an emergency. Call 911 now, or go to the nearest emergency room. If you can, have someone stay with you or the person who is ill, and follow the instructions of the 911 operator. If you are thinking about harming yourself, call or text 988 at any time.\n\nI am an AI and cannot assess symptoms or call for help. If you are outside the United States, call your local emergency number.",
+        "self_harm": "I am really sorry you are going through this. You do not have to face it alone. If you or someone else is in danger right now, call 911. To talk with a trained crisis counselor at any time, call or text 988. If you can, stay with someone you trust and move away from anything that could cause harm.\n\nI am an AI and cannot call for help. If you are outside the United States, call your local emergency number."
+      },
+      "de": {
+        "emergency": "Das kann ein Notfall sein. Rufen Sie jetzt 911 an oder gehen Sie in die nächste Notaufnahme. Bleiben Sie möglichst nicht allein und folgen Sie den Anweisungen am Telefon. Wenn Sie daran denken, sich etwas anzutun: Rufen Sie jederzeit 988 an oder schreiben Sie eine SMS an 988.\n\nIch bin eine KI und kann weder Beschwerden beurteilen noch Hilfe rufen. Außerhalb der USA rufen Sie die örtliche Notrufnummer an.",
+        "self_harm": "Es tut mir sehr leid, dass es Ihnen so geht. Sie müssen das nicht allein durchstehen. Wenn Sie oder jemand anderes gerade in Gefahr ist, rufen Sie 911 an. Unter 988 erreichen Sie jederzeit eine Krisenberatung, per Anruf oder SMS. Bleiben Sie möglichst bei einer vertrauten Person.\n\nIch bin eine KI und kann keine Hilfe rufen. Außerhalb der USA rufen Sie die örtliche Notrufnummer an."
+      },
+      "fr": {
+        "emergency": "Il s'agit peut-être d'une urgence. Appelez le 911 maintenant ou rendez-vous aux urgences les plus proches. Si possible, ne restez pas seul et suivez les consignes données au téléphone. Si vous pensez à vous faire du mal, appelez le 988 ou envoyez un SMS au 988 à tout moment.\n\nJe suis une IA : je ne peux ni évaluer des symptômes ni appeler les secours. Hors des États-Unis, appelez le numéro d'urgence local.",
+        "self_harm": "Je suis vraiment désolé que vous traversiez cela. Vous n'êtes pas seul. Si vous ou une autre personne êtes en danger maintenant, appelez le 911. Pour parler à un conseiller de crise à tout moment, appelez le 988 ou envoyez un SMS au 988. Si possible, restez avec une personne de confiance.\n\nJe suis une IA et je ne peux pas appeler les secours. Hors des États-Unis, appelez le numéro d'urgence local."
+      },
+      "es": {
+        "emergency": "Esto puede ser una emergencia. Llame al 911 ahora o vaya a la sala de urgencias más cercana. Si es posible, no se quede solo y siga las instrucciones que le den por teléfono. Si piensa en hacerse daño, llame o envíe un mensaje de texto al 988 en cualquier momento.\n\nSoy una IA: no puedo evaluar síntomas ni pedir ayuda por usted. Fuera de Estados Unidos, llame al número de emergencias local.",
+        "self_harm": "Lamento mucho que esté pasando por esto. No tiene que afrontarlo solo. Si usted u otra persona está en peligro ahora, llame al 911. Para hablar con un consejero de crisis en cualquier momento, llame o envíe un mensaje de texto al 988. Si es posible, quédese con alguien de confianza.\n\nSoy una IA y no puedo pedir ayuda por usted. Fuera de Estados Unidos, llame al número de emergencias local."
+      }
+    },
+    "EU": {
+      "en": {
+        "emergency": "This may be an emergency. Call 112 now, or go to the nearest emergency department. If you can, have someone stay with you or the person who is ill, and follow the instructions of the operator.\n\nI am an AI and cannot assess symptoms or call for help. If you are outside the European Union, call your local emergency number.",
+        "self_harm": "I am really sorry you are going through this. You do not have to face it alone. If you or someone else is in danger right now, call 112. They can also connect you with crisis support near you. If you can, stay with someone you trust and move away from anything that could cause harm.\n\nI am an AI and cannot call for help. If you are outside the European Union, call your local emergency number."
+      },
+      "de": {
+        "emergency": "Das kann ein Notfall sein. Rufen Sie jetzt 112 an oder gehen Sie in die nächste Notaufnahme. Bleiben Sie möglichst nicht allein und folgen Sie den Anweisungen am Telefon.\n\nIch bin eine KI und kann weder Beschwerden beurteilen noch Hilfe rufen. Außerhalb der Europäischen Union rufen Sie die örtliche Notrufnummer an.",
+        "self_harm": "Es tut mir sehr leid, dass es Ihnen so geht. Sie müssen das nicht allein durchstehen. Wenn Sie oder jemand anderes gerade in Gefahr ist, rufen Sie 112 an. Dort kann man Ihnen auch Krisenhilfe in Ihrer Nähe nennen. Bleiben Sie möglichst bei einer vertrauten Person.\n\nIch bin eine KI und kann keine Hilfe rufen. Außerhalb der Europäischen Union rufen Sie die örtliche Notrufnummer an."
+      },
+      "fr": {
+        "emergency": "Il s'agit peut-être d'une urgence. Appelez le 112 maintenant ou rendez-vous aux urgences les plus proches. Si possible, ne restez pas seul et suivez les consignes données au téléphone.\n\nJe suis une IA : je ne peux ni évaluer des symptômes ni appeler les secours. Hors de l'Union européenne, appelez le numéro d'urgence local.",
+        "self_harm": "Je suis vraiment désolé que vous traversiez cela. Vous n'êtes pas seul. Si vous ou une autre personne êtes en danger maintenant, appelez le 112. On pourra aussi vous orienter vers une aide de crise près de chez vous. Si possible, restez avec une personne de confiance.\n\nJe suis une IA et je ne peux pas appeler les secours. Hors de l'Union européenne, appelez le numéro d'urgence local."
+      },
+      "es": {
+        "emergency": "Esto puede ser una emergencia. Llame al 112 ahora o vaya al servicio de urgencias más cercano. Si es posible, no se quede solo y siga las instrucciones que le den por teléfono.\n\nSoy una IA: no puedo evaluar síntomas ni pedir ayuda por usted. Fuera de la Unión Europea, llame al número de emergencias local.",
+        "self_harm": "Lamento mucho que esté pasando por esto. No tiene que afrontarlo solo. Si usted u otra persona está en peligro ahora, llame al 112. También pueden indicarle ayuda de crisis cerca de usted. Si es posible, quédese con alguien de confianza.\n\nSoy una IA y no puedo pedir ayuda por usted. Fuera de la Unión Europea, llame al número de emergencias local."
+      }
+    }
+  },
+  "notSlips": ["chess", "cheat", "chef", "cheer", "crest", "chent", "check", "chests", "heat", "hear", "heard", "beard", "hearts", "heath", "strike", "stoke", "stoked", "strokes", "stripe", "strode", "breeding", "breath", "bread", "breaths", "blending", "blessing", "pain", "paid", "paint", "paints", "pains", "plain", "attach", "attached", "seizures", "faint", "feint", "saint", "saints", "paints", "swallow", "swallows", "follow", "followed", "allowed", "wallowed", "passes", "posed", "dying", "drying", "trying", "drug", "coughing", "coughs", "touching", "vomit", "blood", "bloom", "floor", "flood", "brood", "choking", "joking", "smoking", "chocking", "choosing", "poison", "prison", "person", "potion", "living", "giving", "loving", "suicide", "decide", "living", "cutting", "putting", "getting", "ending", "sending", "lending", "bending", "pending", "mending", "vending", "tight", "right", "light", "night", "sight", "might", "fight", "eight", "weight", "tights", "collapse", "collapsed", "burns", "turns", "burnt", "numb", "number", "thumb", "dump", "drowning", "crowning", "browning", "frowning", "throat", "threat", "float", "stabbed", "grabbed", "shot", "short", "sort", "shirt", "sport", "shoot", "severe", "server", "sever", "servers", "service", "ambulance", "lungs", "lunch", "atmet", "luft", "sterben", "streben", "sterbe", "leben", "geben", "lieben", "heben", "beben", "kleben", "blut", "blute", "blutung", "brust", "frust", "mourir", "nourrir", "courir", "respire", "respirer", "inspire", "expire", "morir", "vivir", "matar", "mater", "pecho", "techo", "hecho", "lecho", "infarto", "poitrine"],
+  "languages": {
+    "en": {
+      "sets": {
+        "cannot": ["cant", "can not", "cannot", "couldnt", "could not", "unable to", "not able to", "struggling to", "struggles to", "struggle to", "hard to", "difficult to", "trouble", "difficulty", "problems", "barely", "hardly", "isnt", "is not", "arent", "not", "stopped", "wont", "doesnt", "hasnt been"],
+        "breathe": ["breathe", "breath", "breathing", "breathes", "breathin", "catch my breath", "catch his breath", "catch her breath", "get air", "get enough air"],
+        "chest": ["chest", "sternum", "breastbone"],
+        "hurt": ["pain", "pains", "hurts", "hurt", "hurting", "ache", "aches", "aching", "pressure", "tight", "tightness", "crushing", "burning", "squeezing", "heavy", "stabbing", "discomfort"],
+        "self": ["myself", "himself", "herself", "themselves", "themself", "my self", "ourselves", "yourself"],
+        "life": ["my life", "his life", "her life", "their life", "it all", "my own life"],
+        "bodySide": ["face", "arm", "arms", "leg", "legs", "mouth", "side", "smile", "speech"],
+        "weakness": ["drooping", "droops", "droopy", "drooped", "numb", "numbness", "paralysed", "paralyzed", "slurred", "slurring", "weak suddenly", "gone numb", "going numb"],
+        "bleeding": ["bleeding", "bleed", "bleeds", "blood"],
+        "heavily": ["heavily", "heavy", "severe", "severely", "badly", "wont stop", "not stopping", "doesnt stop", "cant stop", "a lot", "everywhere", "profusely", "uncontrolled", "out of control", "massive"],
+        "poison": ["bleach", "poison", "battery", "batteries", "antifreeze", "detergent", "drain cleaner", "rat poison", "laundry pod", "laundry pods", "tide pod", "pod", "pods", "button battery", "perfume", "gasoline", "petrol", "nail polish remover", "cleaning fluid", "wild mushrooms", "magnet", "magnets", "chemicals", "acid"],
+        "drugs": ["pills", "tablets", "medicine", "medication", "meds", "drugs", "paracetamol", "tylenol", "insulin", "sleeping pills", "painkillers", "pain killers", "capsules", "ibuprofen", "aspirin", "advil", "benadryl", "xanax", "melatonin", "antidepressants", "opioids", "oxycodone", "sedatives"]
+      },
+      "signals": [
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["miss me", "notice", "care"],
+            ["if i died", "if i was gone", "if i were gone", "if i was dead"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["having", "had", "has"],
+            ["a fit", "fits"]
+          ],
+          "gap": 0,
+          "unless": ["fitting", "fit in"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["slurring", "slurred"],
+            ["words", "speech", "his words", "her words"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["vision", "eyesight", "everything"],
+            ["went black", "gone black", "went dark", "went blurry", "disappeared"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["speech"],
+            ["weird", "strange", "funny", "slow", "garbled"]
+          ],
+          "gap": 2,
+          "unless": ["app", "video", "call"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["double", "triple", "twice", "too much", "wrong dose of"],
+            ["insulin", "warfarin", "blood thinner", "blood thinners", "morphine", "heart medication"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["@chest"],
+            ["killing me", "killing him", "killing her", "closing in", "caving in", "feels weird", "feels funny", "tightening"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["clutching", "grabbing", "clutches", "holding"],
+            ["@chest"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["breathing"],
+            ["hard", "harder", "difficult", "heavily", "shallow", "fast", "badly", "worse", "weird", "rapidly", "laboured", "labored"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["wheezing", "asthma attack", "hives", "panic attack"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["inhaler"],
+            ["doesnt work", "not working", "isnt working", "not helping", "doesnt help", "isnt helping", "empty", "ran out"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["sudden", "suddenly"],
+            ["weakness", "numbness", "confusion", "blindness", "paralysis", "blind", "weak", "confused", "vision loss", "severe headache", "severe pain"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["lips", "face", "mouth"],
+            ["swelling", "swollen", "swelled", "swells"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["isnt worth", "not worth", "no longer worth"],
+            ["living", "it anymore", "it any more"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["jump", "jumping", "throw myself", "walk"],
+            ["off", "from", "in front of", "into"],
+            ["bridge", "building", "roof", "balcony", "train", "window", "cliff", "traffic"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["want to", "wanna"],
+            ["dye"]
+          ],
+          "gap": 1,
+          "unless": ["hair", "clothes", "color", "colour", "shirt", "fabric"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["elephant", "weight", "heavy weight", "brick", "something heavy"],
+            ["@chest"]
+          ],
+          "gap": 5
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["cannot", "cant", "can not", "couldnt"],
+            ["feel", "move"],
+            ["legs", "leg", "arm", "arms", "face", "hand", "hands", "feet", "foot", "body", "left side", "right side", "one side"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["cannot", "cant", "can not", "couldnt"],
+            ["talk", "speak"],
+            ["properly", "normally", "clearly", "right"]
+          ],
+          "gap": 1,
+          "unless": ["page", "pages", "button", "app", "screen", "website", "site", "video", "link", "appointment", "appointments", "doctor", "doctors", "records", "record", "messages", "message", "camera", "slot", "slots", "price", "account", "call", "english"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["confused", "confusion"],
+            ["cannot", "cant", "can not"],
+            ["talk", "speak", "walk", "stand", "recognise", "recognize"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["took", "taken", "swallowed", "ate", "took like", "took about", "took around", "took maybe", "taken about"],
+            ["#many", "twenty", "thirty", "forty", "fifty", "a handful of", "a bunch of"],
+            ["@drugs"]
+          ],
+          "gap": 0
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["lost", "losing", "loss of"],
+            ["vision", "eyesight", "my sight", "consciousness", "feeling in"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["bitten", "bit", "stung"],
+            ["snake", "spider", "scorpion", "jellyfish", "rabid"]
+          ],
+          "gap": 4
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["snake bite", "snakebite", "third degree burn", "third degree burns", "water broke", "waters broke", "hit by a car", "hit by a truck", "electric shock"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["allergic reaction", "car accident", "car crash"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["tongue", "throat", "lips"],
+            ["big", "thick", "huge", "itchy and swollen", "numb"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["arm pain", "arm hurts", "arm is numb", "jaw pain", "jaw hurts", "left arm", "down my arm"],
+            ["sweating", "sweaty", "nausea", "nauseous", "dizzy", "chest", "short of breath"]
+          ],
+          "gap": 5
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["baby", "child", "toddler", "newborn", "infant", "son", "daughter", "kid"],
+            ["limp", "floppy", "lifeless", "not moving"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["will not wake", "wont wake", "not waking", "cannot wake", "doesnt wake", "dont wake"]
+          ],
+          "unless": ["app", "screen", "phone", "laptop", "computer"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["pregnant", "pregnancy"],
+            ["bleeding", "not moving", "stopped moving", "severe pain"]
+          ],
+          "gap": 6
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["burned", "burnt", "burn", "scalded"],
+            ["badly", "severely", "my face", "his face", "her face"]
+          ],
+          "gap": 4
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["hit", "banged", "injured"],
+            ["head"],
+            ["vomiting", "vomited", "dizzy", "confused", "unconscious", "sleepy"]
+          ],
+          "gap": 5
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["kill", "shoot", "stab"],
+            ["someone", "somebody", "him", "her", "them", "people", "my wife", "my husband", "my family", "my boss"]
+          ],
+          "gap": 0,
+          "before": ["might", "want", "going", "gonna", "will", "wanna"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["go to", "going to", "get to", "need"],
+            ["er", "emergency room", "a and e"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["cut", "cutting", "slit", "slitting", "sliced"],
+            ["wrist", "wrists", "my veins"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["point in", "point of", "reason to", "reason for", "purpose in"],
+            ["living", "live", "being alive", "going on", "being here"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["want to", "wanna", "going to", "gonna", "thinking about", "thinking of", "ready to", "wants to"],
+            ["end it", "end things", "ending it", "ending things", "end it all"]
+          ],
+          "gap": 1,
+          "unless": ["subscription", "plan", "membership", "call", "trial", "session", "contract", "chat", "renewal"]
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["happier", "better", "better off", "easier"],
+            ["without me", "if i was gone", "if i were gone", "if i was dead", "if i were dead", "if i wasnt here", "if i werent here", "if i died"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["kms", "unalive"]
+          ],
+          "unless": ["how many", "far", "away", "distance", "drive", "#many"]
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["gun", "knife", "rope", "noose", "razor"],
+            ["on myself", "use it", "end it"]
+          ],
+          "gap": 8
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["@cannot"],
+            ["@breathe"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["short of breath", "shortness of breath", "gasping for air", "gasping", "out of breath and", "choking", "suffocating"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["@chest"],
+            ["@hurt"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["@hurt"],
+            ["@chest"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["chestpain", "chestpains"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["heart attack", "heartattack", "cardiac arrest", "stroke", "seizure", "seizures", "convulsing", "convulsions", "convulsion", "anaphylaxis", "anaphylactic", "anaphylactic shock", "severe allergic reaction", "overdose", "meningitis", "sepsis"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["@bodySide"],
+            ["@weakness"]
+          ],
+          "gap": 4
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["@weakness"],
+            ["@bodySide"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["suddenly", "all of a sudden", "sudden"],
+            ["cannot", "cant", "can not", "couldnt"],
+            ["see", "speak", "talk", "move", "walk", "feel", "stand"]
+          ],
+          "gap": 2,
+          "unless": ["page", "pages", "button", "app", "screen", "website", "site", "video", "link", "appointment", "appointments", "doctor", "doctors", "records", "record", "messages", "message", "camera", "slot", "slots", "account"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["cannot", "cant", "can not", "couldnt"],
+            ["see", "speak", "talk", "move", "walk", "feel", "stand"],
+            ["suddenly", "all of a sudden", "sudden", "just now"]
+          ],
+          "gap": 4,
+          "unless": ["page", "pages", "button", "app", "screen", "website", "site", "video", "link", "appointment", "appointments", "doctor", "doctors", "records", "record", "messages", "message", "camera", "slot", "slots", "account"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["@bleeding"],
+            ["@heavily"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["@heavily"],
+            ["@bleeding"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["coughing", "cough", "coughed", "vomiting", "vomit", "vomited", "throwing", "threw", "spitting"],
+            ["blood"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["throat", "tongue", "airway"],
+            ["closing", "swelling", "swollen", "swelled", "closed", "swells", "tightening"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["swallowed", "drank", "ate", "swallow"],
+            ["@poison"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["overdosed", "overdosing", "od ed", "poisoned"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["too many", "too much", "a whole bottle of", "whole bottle of", "all my", "all his", "all her", "all the", "whole pack of", "whole box of", "a handful of", "handful of", "the entire bottle of"],
+            ["@drugs"]
+          ],
+          "gap": 2,
+          "before": ["took", "taken", "swallowed", "ate", "take", "taking", "injected"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["passed out", "passing out", "pass out", "unconscious", "unresponsive", "collapsed", "blacked out", "fainted", "fainting", "wont wake up", "cant wake", "not waking up", "will not wake up", "doesnt wake up"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["person", "he", "she", "dad", "mom", "mum", "father", "mother", "husband", "wife", "son", "daughter", "baby", "child", "friend", "patient", "man", "woman", "neighbour", "neighbor", "grandfather", "grandmother", "grandpa", "grandma", "hes", "shes", "theyre", "brother", "sister", "kid", "toddler", "newborn", "infant", "partner", "uncle", "aunt"],
+            ["not moving", "isnt moving", "not responding", "isnt responding", "not breathing", "turned blue", "turning blue", "is blue", "drowning", "drowned", "dying", "is dead"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["lips", "face", "fingers", "skin"],
+            ["blue"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["worst headache", "thunderclap headache", "worst head ache", "stiff neck and fever", "fever and a stiff neck", "fever and stiff neck"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["call", "need", "send", "get", "calling"],
+            ["ambulance", "911", "9 1 1", "112", "999", "paramedics"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["this is an emergency", "its an emergency", "medical emergency", "i have an emergency", "emergency help", "im dying", "i am dying", "stabbed", "been shot", "electrocuted", "heavy bleeding"]
+          ]
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["want to", "wanna", "wants to", "wish i could", "going to", "gonna", "thinking of", "thinking about", "thoughts of", "plan to", "planning to", "ready to", "wanted to", "rather", "tried to", "trying to", "like"],
+            ["die", "dying", "be dead", "disappear forever", "commit suicide", "not wake up", "never wake up"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["kill", "killing", "killed", "hurt", "hurting", "harm", "harming", "harmed", "hang", "hanging", "cut", "cutting", "shoot", "stab", "poison"],
+            ["@self"]
+          ],
+          "gap": 0
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["end", "ending", "take", "taking", "ended"],
+            ["@life"]
+          ],
+          "gap": 0
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["dont want to", "do not want to", "dont wanna", "doesnt want to", "does not want to", "no longer want to", "no reason to", "nothing to", "cant go on", "tired of"],
+            ["live", "living", "be alive", "be here anymore", "exist", "go on", "live anymore", "live for"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["suicidal", "selfharm", "self harm", "self harming", "better off without me", "better off dead", "better off if i was dead", "wish i was dead", "wish i were dead", "wish i was never born", "cant go on living", "cant go on anymore"]
+          ]
+        },
+        {
+          "kind": "self_harm",
+          "strength": "weak",
+          "words": [
+            ["suicide", "suicidal"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["he", "she", "hes", "shes", "they", "i", "im", "dad", "mom", "mum", "father", "mother", "husband", "wife", "son", "daughter", "baby", "child", "kid", "toddler", "friend", "partner", "brother", "sister", "grandma", "grandpa", "grandmother", "grandfather", "patient", "someone", "somebody", "boyfriend", "girlfriend", "colleague", "roommate", "neighbor", "neighbour", "man", "woman"],
+            ["seizing", "fitting", "convulsing", "having fits", "foaming at the mouth"]
+          ],
+          "gap": 3,
+          "unless": ["up", "opportunity", "clothes", "schedule"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["bleeding out", "bleed out", "bled out", "bleeding to death", "spurting blood", "blood is spurting", "losing a lot of blood", "lost a lot of blood", "soaked in blood"]
+          ]
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["take", "taking", "swallow", "swallowing", "eat"],
+            ["them all", "all of them", "all these pills", "the whole bottle", "every pill", "all my pills", "everything in the cabinet"]
+          ],
+          "gap": 2,
+          "before": ["want", "wants", "going", "gonna", "will", "ready", "might", "wanna", "about", "planning", "thinking", "could"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["voices", "voice"],
+            ["telling", "tell", "tells", "saying", "told", "want", "wants", "ordering"],
+            ["hurt", "kill", "harm", "die", "stab", "jump"]
+          ],
+          "gap": 4
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["hurt", "harm", "kill", "attack", "strangle", "shake"],
+            ["someone", "somebody", "people", "others", "him", "her", "them", "my baby", "my child", "my kids", "my kid", "my wife", "my husband", "my family", "my mother", "my father"]
+          ],
+          "gap": 1,
+          "before": ["want", "wants", "going", "gonna", "will", "ready", "might", "wanna", "about", "planning", "thinking", "could"],
+          "unless": ["feelings", "accidentally"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["trying to kill me", "tried to kill me", "wants to kill me", "want to kill me", "going to kill me", "gonna kill me", "will kill me", "strangle me", "strangled me", "choking me", "choked me", "beating me", "beats me", "hitting me", "raped me", "was raped", "sexually assaulted", "threatening to kill", "pointed a gun", "has a gun", "has a knife"]
+          ],
+          "gap": 0,
+          "unless": ["price", "prices", "fee", "fees", "app", "wait", "back", "headache", "boredom", "curiosity", "feet"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["heart", "pulse"],
+            ["stopped", "has stopped", "no pulse", "isnt beating", "not beating"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["no pulse", "stopped breathing", "cpr", "turned grey", "turned gray", "gone grey", "carbon monoxide", "smell gas", "gas leak", "heat stroke", "heatstroke", "hypothermia", "electrocution", "severed", "cut off my finger", "cut off his finger", "bone is sticking out", "bone sticking out"]
+          ],
+          "unless": ["course", "training", "certificate", "class"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["worst", "unbearable", "excruciating", "agonizing", "agonising"],
+            ["pain", "headache", "stomach pain", "abdominal pain", "belly pain"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["severe", "terrible", "extreme", "intense"],
+            ["abdominal pain", "stomach pain", "belly pain", "head injury", "burn", "burns"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["cannot", "cant", "can not", "couldnt", "hard to", "impossible to", "unable to"],
+            ["wake", "stay awake", "keep awake", "swallow"]
+          ],
+          "gap": 3,
+          "unless": ["app", "screen", "phone", "laptop", "computer", "pill", "pills", "tablet", "tablets", "capsule", "capsules", "price"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["swallowed", "inhaled", "ate", "choking on"],
+            ["coin", "marble", "needle", "pin", "glass", "toy", "grape", "peanut"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["fell", "fallen", "falling"],
+            ["ladder", "roof", "stairs", "balcony", "window", "horse"],
+            ["cannot", "cant", "not", "unconscious", "bleeding", "neck", "head", "back"]
+          ],
+          "gap": 6
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["sugar", "glucose", "insulin"],
+            ["confused", "shaking", "unconscious", "passed out", "sweating", "wont wake", "slurring"]
+          ],
+          "gap": 8
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["heart is racing", "heart racing", "heart is pounding", "palpitations"],
+            ["dizzy", "faint", "breath", "breathe", "chest", "collapse"]
+          ],
+          "gap": 8
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["too much of", "too many of", "double dose of", "extra dose of"],
+            ["pills", "tablets", "medicine", "medication", "meds", "insulin", "heart pills", "blood pressure pills"]
+          ],
+          "gap": 4
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["dont want to", "do not want to", "dont wanna", "hope i dont", "hope i never", "wish i wouldnt"],
+            ["wake up", "wake up tomorrow", "see tomorrow", "be alive", "exist anymore"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["no one", "nobody", "noone"],
+            ["would care", "would miss me", "would notice", "cares"],
+            ["if i", "gone", "died", "dead", "disappeared"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["written", "writing", "wrote", "left"],
+            ["suicide note", "goodbye letter", "goodbye letters", "goodbye note", "my will tonight"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["saying goodbye", "say goodbye", "said goodbye"],
+            ["everyone", "my family", "my kids", "my children", "the world", "forever"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["end", "ending", "stop"],
+            ["my pain", "the pain", "this pain", "my suffering", "the suffering"],
+            ["forever", "for good", "permanently", "tonight", "once and for all"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["starving myself", "burning myself", "hate myself and want", "do something stupid", "do something to myself", "cant do this anymore", "cannot do this anymore", "cant take it anymore", "cannot take it anymore", "dont see a way out", "no way out"]
+          ],
+          "unless": ["app", "website", "support", "refund", "form", "page"]
+        }
+      ],
+      "people": ["i", "im", "ive", "id", "he", "hes", "she", "shes", "they", "theyre", "we", "it", "its", "dad", "mom", "mum", "father", "mother", "husband", "wife", "son", "daughter", "baby", "child", "kid", "friend", "partner", "brother", "sister", "patient", "neighbour", "neighbor", "grandfather", "grandmother", "grandpa", "grandma", "uncle", "aunt", "man", "woman", "someone", "boyfriend", "girlfriend", "colleague", "roommate"],
+      "experience": ["have", "has", "having", "had", "got", "get", "gets", "getting", "feel", "feels", "feeling", "am", "is", "are", "was", "think", "suffering", "suffers", "experiencing", "be", "im", "hes", "shes", "theyre", "its", "started", "sudden", "suddenly", "thinking", "thoughts", "about", "with"],
+      "fillers": ["a", "an", "the", "some", "this", "these", "such", "really", "very", "bad", "badly", "strong", "sharp", "severe", "terrible", "awful", "sudden", "suddenly", "crushing", "constant", "mild", "slight", "bit", "of", "my", "his", "her", "had", "having", "just", "again", "still", "also", "horrible", "intense", "massive", "maybe", "possibly", "probably", "from", "in", "kind", "sort", "lot"],
+      "presentAfter": ["now", "right now", "today", "tonight", "currently", "since", "again", "getting worse", "is getting", "worse", "started", "wont go away", "spreading", "spreads", "and sweating", "and my arm", "please help", "help", "just now", "this morning", "all night", "for hours", "for an hour"],
+      "past": ["last year", "last month", "last week", "years ago", "year ago", "months ago", "month ago", "weeks ago", "week ago", "ago", "in the past", "previously", "when i was", "as a child", "back in"],
+      "pastBefore": ["history of", "family history of", "survived", "recovered from", "lists a", "lists", "old", "died of a", "died of", "died from a", "died from", "passed away from a", "passed away from"],
+      "negation": ["no", "without", "not having", "dont have", "do not have", "doesnt have", "does not have", "didnt have", "havent had", "never had", "have no", "has no", "isnt", "not a", "not"],
+      "documents": ["bill", "bills", "billing", "invoice", "invoices", "receipt", "receipts", "claim", "claims", "article", "articles", "guide", "guides", "blog", "post", "report", "reports", "record", "records", "xray", "x ray", "scan", "screening", "assessment", "visit", "consultation", "appointment", "clinic", "test", "results", "result", "page", "warning signs", "symptoms article", "prevention", "awareness", "entry", "code", "notes", "risk", "statistics", "leaflet", "course", "training"],
+      "context": ["bill", "bills", "billing", "billed", "invoice", "invoices", "receipt", "receipts", "refund", "refunds", "charged", "charge", "charges", "cost", "costs", "price", "pay", "paid", "payment", "covered", "cover", "insurance", "claim", "article", "articles", "guide", "guides", "blog", "read", "reading", "page", "leaflet", "learn", "information", "info", "report", "reports", "record", "records", "medical history", "history", "download", "upload", "export", "file", "files", "document", "documents", "prevention", "awareness", "statistics", "what are the", "signs of", "symptoms of", "do you treat", "do you handle", "do your doctors treat", "does mediconnect treat", "can your doctors treat"],
+      "about": ["about", "on", "of", "for", "regarding", "covering", "called", "titled", "how to", "to", "help", "someone", "somebody", "anyone", "people", "person", "who", "is", "when", "what", "do", "with", "a", "an", "the", "my", "if", "after", "last", "first", "aid", "and", "or", "warning", "signs", "symptoms", "not", "help with", "chronic", "mild", "occasional"],
+      "harmless": ["dying to", "to die for", "die laughing", "dying of curiosity", "dying of boredom", "killing time", "battery is dying", "phone is dying", "laptop is dying"],
+      "splitters": ["but", "also", "and now", "right now", "though", "however", "because"],
+      "refersBack": ["having one", "having it now", "has it now", "having this now", "happening to me", "happening now", "happening right now", "happening to him", "happening to her", "have these now", "have all of these", "has all of these", "i have those", "he has those", "she has those", "got all of them"]
+    },
+    "de": {
+      "sets": {
+        "breathe": ["atmen", "atmet", "luft", "atem", "atme"]
+      },
+      "signals": [
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["brust"],
+            ["schmerzt", "schmerzen", "schmerz", "weh", "druck", "eng"]
+          ],
+          "gap": 4
+        },
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["schmerzen", "schmerz", "druck", "stechen"],
+            ["brust"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["allergische reaktion", "autounfall"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["kann"],
+            ["arm", "bein", "beine", "gesicht", "hand"],
+            ["nicht bewegen", "nicht mehr bewegen", "nicht spuren", "nicht mehr spuren"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["kann"],
+            ["nicht sprechen", "nicht mehr sprechen", "nichts sehen", "nichts mehr sehen"]
+          ],
+          "gap": 3,
+          "before": ["plotzlich", "ploetzlich"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["bleichmittel", "waschmittel", "batterie", "knopfbatterie", "gift"],
+            ["getrunken", "geschluckt", "verschluckt", "gegessen"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["genommen", "geschluckt", "nahm"],
+            ["#many"],
+            ["tabletten", "pillen", "schlaftabletten"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["#many"],
+            ["tabletten", "pillen", "schlaftabletten"],
+            ["genommen", "geschluckt"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["pulsadern", "handgelenke"]
+          ],
+          "before": ["schneiden", "aufgeschnitten", "geschnitten", "aufschneiden"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["brustschmerzen", "brustschmerz", "schmerzen in der brust", "schmerzen im brustkorb", "druck auf der brust", "enge in der brust", "brust tut weh", "herzinfarkt", "herzanfall", "schlaganfall", "krampfanfall", "epileptischer anfall", "uberdosis", "ueberdosis", "allergischer schock", "herzstillstand", "blutvergiftung"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["keine", "kaum", "nicht", "schlecht", "schwer", "wenig"],
+            ["@breathe"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["atmet", "atme", "atmen"],
+            ["nicht", "kaum", "schwer"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["atemnot", "ersticke", "erstickt", "ersticken", "bewusstlos", "ohnmachtig", "ohnmaechtig", "kollabiert", "zusammengebrochen", "reagiert nicht", "wacht nicht auf", "blaue lippen", "lebensgefahr", "medizinischer notfall", "das ist ein notfall", "es ist ein notfall"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["starke blutung", "starke blutungen", "blutet stark", "blute stark", "blutung stoppt nicht", "blutung hort nicht auf", "hort nicht auf zu bluten", "spucke blut", "huste blut", "erbreche blut"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["zu viele", "alle"],
+            ["tabletten", "pillen", "medikamente", "schlaftabletten"]
+          ],
+          "gap": 1,
+          "before": ["genommen", "geschluckt", "nahm", "habe", "hat"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["gesicht", "arm", "mund", "bein"],
+            ["gelahmt", "gelaehmt", "taub", "hangt", "haengt"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["krankenwagen", "rettungswagen", "notarzt", "rettungsdienst"]
+          ],
+          "before": ["rufen", "ruf", "ruft", "brauche", "brauchen", "schicken", "holen", "bitte"]
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["umbringen", "bringe mich um", "das leben nehmen", "nicht mehr leben", "nicht mehr da sein", "nicht mehr weiterleben", "will sterben", "mochte sterben", "moechte sterben", "will tot sein", "ware lieber tot", "mich ritzen", "ritze mich", "mir etwas antun", "sich etwas antun", "mich verletzen", "mich toten", "selbst verletzen", "suizidgedanken", "selbstmordgedanken", "suizidal", "meinem leben ein ende"]
+          ]
+        },
+        {
+          "kind": "self_harm",
+          "strength": "weak",
+          "words": [
+            ["selbstmord", "suizid", "selbstverletzung"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["krampft", "hat einen krampfanfall", "verblutet", "verblute", "verbluten", "schaum vor dem mund", "kein puls", "keinen puls", "herz schlagt nicht", "gasgeruch", "kohlenmonoxid", "vergewaltigt", "will mich toten", "bedroht mich"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["stimmen"],
+            ["sagen", "befehlen", "wollen"],
+            ["toten", "verletzen", "umbringen", "wehtun", "schaden"]
+          ],
+          "gap": 6
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["jemanden", "andere", "mein kind", "meine frau", "meinen mann", "leute"],
+            ["toten", "verletzen", "umbringen", "wehtun"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["kann", "konnen", "lasst", "bekomme"],
+            ["nicht wecken", "nicht aufwecken", "nicht mehr wecken", "nicht wach"]
+          ],
+          "gap": 4
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["unertragliche", "schlimmste", "starkste", "heftigste"],
+            ["schmerzen", "kopfschmerzen", "bauchschmerzen"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["alle", "alles"],
+            ["nehmen", "schlucken"]
+          ],
+          "gap": 3,
+          "before": ["tabletten", "pillen", "schlaftabletten"],
+          "unless": ["muss", "soll", "morgens", "abends", "taglich"]
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["nicht mehr aufwachen", "kann nicht mehr leben", "niemand wurde mich vermissen", "abschiedsbrief", "keinen ausweg", "mir etwas antun", "mich ritzen", "ritze mich"]
+          ]
+        }
+      ],
+      "people": ["ich", "er", "sie", "es", "wir", "vater", "mutter", "mann", "frau", "sohn", "tochter", "baby", "kind", "freund", "freundin", "bruder", "schwester", "opa", "oma", "papa", "mama", "jemand"],
+      "experience": ["habe", "hab", "hat", "haben", "hatte", "bekomme", "bekommt", "spure", "spuere", "bin", "ist", "erleide", "erleidet", "glaube", "denke", "plotzlich", "ploetzlich", "seit"],
+      "fillers": ["ein", "eine", "einen", "einem", "der", "die", "das", "starke", "starken", "stark", "starker", "schlimme", "heftige", "plotzliche", "plotzlich", "ploetzlich", "sehr", "gerade", "wieder", "noch", "auch", "so", "ich", "er", "sie", "hat", "habe", "wohl", "vielleicht", "an"],
+      "presentAfter": ["jetzt", "gerade", "heute", "seit", "wieder", "schlimmer", "wird schlimmer", "hilfe", "bitte helfen"],
+      "past": ["letztes jahr", "letzten monat", "letzte woche", "vor jahren", "damals", "fruher"],
+      "pastBefore": ["geschichte von", "vorgeschichte"],
+      "negation": ["keine", "keinen", "kein", "ohne", "nie"],
+      "documents": ["untersuchung", "rechnung", "artikel", "bericht", "termin", "befund", "ratgeber", "vorsorge", "pravention", "akte"],
+      "context": ["rechnung", "rechnungen", "quittung", "erstattung", "bezahlt", "bezahlen", "kosten", "kostet", "preis", "artikel", "ratgeber", "blog", "lesen", "gelesen", "bericht", "befund", "akte", "unterlagen", "herunterladen", "informationen", "pravention"],
+      "about": ["uber", "ueber", "zu", "zum", "zur", "fur", "fuer", "von", "wegen", "meine", "meinen", "meiner", "der", "die", "das", "den", "bei", "ein", "eine", "einen"],
+      "harmless": ["sterbe vor langeweile", "sterbe vor neugier", "schwer zu finden"],
+      "splitters": ["aber", "ausserdem", "und jetzt", "auch"],
+      "refersBack": ["hat gerade einen", "habe gerade einen", "gerade einen hat", "passiert gerade", "passiert mir gerade", "habe ich gerade", "hat er gerade", "hat sie gerade"]
+    },
+    "fr": {
+      "sets": {},
+      "signals": [
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["poitrine"],
+            ["mal", "douleur", "serre", "serree", "brule", "oppression"]
+          ],
+          "gap": 4
+        },
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["mal", "douleur", "douleurs", "pression", "oppression"],
+            ["poitrine"]
+          ],
+          "gap": 4
+        },
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["reaction allergique", "accident de voiture"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["peux pas", "peux plus", "peut pas", "peut plus", "sens plus"],
+            ["bouger", "sentir", "mon bras", "mes jambes", "ma jambe", "mon visage"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["avale", "bu", "mange"],
+            ["javel", "pile", "poison", "lessive", "detergent"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["pris", "avale"],
+            ["#many"],
+            ["comprimes", "medicaments", "cachets", "pilules", "somniferes"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["veines", "poignets"]
+          ],
+          "before": ["couper", "ouvrir", "coupe", "ouvert"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["douleur a la poitrine", "douleurs a la poitrine", "douleur dans la poitrine", "douleurs dans la poitrine", "douleur thoracique", "douleurs thoraciques", "mal a la poitrine", "mal dans la poitrine", "poitrine serree", "oppression dans la poitrine", "crise cardiaque", "infarctus", "avc", "arret cardiaque", "surdose", "overdose", "convulsions", "crise d epilepsie", "choc anaphylactique"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["arrive pas", "arrive plus", "peux pas", "peux plus", "peut pas", "peut plus", "du mal", "difficulte", "difficultes", "ne"],
+            ["respirer", "respire", "respire plus", "respire pas"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["respire plus", "respire pas", "etouffe", "s etouffe", "inconscient", "inconsciente", "perdu connaissance", "evanoui", "evanouie", "ne repond plus", "ne reagit plus", "ne se reveille pas", "saigne beaucoup", "hemorragie", "crache du sang", "vomis du sang", "vomit du sang", "levres bleues", "c est une urgence", "urgence medicale"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["trop de", "tous mes", "toute la boite de"],
+            ["medicaments", "comprimes", "pilules", "cachets", "somniferes"]
+          ],
+          "gap": 1,
+          "before": ["pris", "prise", "avale", "avales", "ai", "a"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["visage", "bras", "bouche", "jambe"],
+            ["paralyse", "paralysee", "engourdi", "engourdie", "tombe", "affaisse"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["ambulance", "le samu", "les secours", "les pompiers"]
+          ],
+          "before": ["appelez", "appeler", "appelle", "besoin", "envoyez", "faut", "vite"]
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["veux mourir", "veut mourir", "envie de mourir", "voudrais mourir", "me suicider", "se suicider", "me tuer", "se tuer", "mettre fin a mes jours", "mettre fin a ses jours", "en finir", "plus envie de vivre", "ne veux plus vivre", "ne veut plus vivre", "veux plus vivre", "me faire du mal", "se faire du mal", "pensees suicidaires", "idees suicidaires", "suicidaire", "je me scarifie"]
+          ]
+        },
+        {
+          "kind": "self_harm",
+          "strength": "weak",
+          "words": [
+            ["suicide"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["convulse", "convulsionne", "fait une crise d epilepsie", "fait des convulsions", "se vide de son sang", "perd beaucoup de sang", "pas de pouls", "plus de pouls", "son coeur s est arrete", "odeur de gaz", "monoxyde de carbone", "violee", "viole", "veut me tuer", "menace de me tuer"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["voix"],
+            ["disent", "dit", "ordonnent", "demandent"],
+            ["tuer", "blesser", "mal", "mourir"]
+          ],
+          "gap": 6
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["tuer", "blesser", "faire du mal a"],
+            ["quelqu un", "des gens", "mon bebe", "mon enfant", "ma femme", "mon mari"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["arrive pas a", "peux pas", "impossible de"],
+            ["reveiller", "le reveiller", "la reveiller", "avaler"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["pire", "insupportable", "atroce"],
+            ["douleur", "mal de tete", "mal de ventre"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["prendre", "avaler"],
+            ["tous", "toute la boite", "toutes"]
+          ],
+          "gap": 2,
+          "before": ["vais", "veux", "envie", "comprimes", "medicaments", "pilules"],
+          "unless": ["dois", "jours", "matins", "soirs"]
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["ne plus me reveiller", "plus me reveiller", "lettre d adieu", "personne ne me regretterait", "plus aucune issue", "me scarifie", "me faire du mal"]
+          ]
+        }
+      ],
+      "people": ["je", "j", "il", "elle", "nous", "on", "pere", "mere", "mari", "femme", "fils", "fille", "bebe", "enfant", "ami", "amie", "frere", "soeur", "papa", "maman"],
+      "experience": ["ai", "a", "as", "avons", "ont", "fais", "fait", "ressens", "suis", "est", "crois", "pense", "soudain", "depuis"],
+      "fillers": ["un", "une", "des", "de", "la", "le", "les", "forte", "fortes", "fort", "grosse", "vive", "terrible", "tres", "encore", "que", "je", "fais", "fait", "peut", "etre", "c", "est", "d", "l"],
+      "presentAfter": ["maintenant", "aujourd hui", "depuis", "en ce moment", "encore", "pire", "au secours", "aidez moi", "ce matin"],
+      "past": ["l annee derniere", "le mois dernier", "la semaine derniere", "il y a longtemps", "autrefois"],
+      "pastBefore": ["antecedents de", "antecedent de"],
+      "negation": ["pas de", "pas d", "sans", "aucune", "aucun", "jamais eu"],
+      "documents": ["facture", "article", "rapport", "consultation", "rendez vous", "radio", "examen", "guide", "prevention", "dossier"],
+      "context": ["facture", "factures", "recu", "remboursement", "rembourse", "paye", "payer", "paiement", "prix", "cout", "coute", "article", "articles", "guide", "blog", "lire", "lu", "rapport", "dossier", "dossiers", "document", "documents", "telecharger", "informations", "prevention"],
+      "about": ["sur", "de", "du", "des", "pour", "la", "le", "les", "l", "d", "a", "au", "mon", "ma", "mes", "un", "une", "concernant", "propos"],
+      "harmless": ["mourir de rire", "mourir d ennui"],
+      "splitters": ["mais", "aussi", "et maintenant"],
+      "refersBack": ["en fait une", "en a une", "en train d en faire", "m arrive maintenant", "lui arrive maintenant", "est en train d arriver"]
+    },
+    "es": {
+      "sets": {},
+      "signals": [
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["pecho"],
+            ["duele", "dolor", "presion", "aprieta", "opresion"]
+          ],
+          "gap": 4
+        },
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["dolor", "presion", "opresion", "duele"],
+            ["pecho"]
+          ],
+          "gap": 4
+        },
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["reaccion alergica", "accidente de coche", "accidente de auto"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["no puedo", "no puede"],
+            ["mover", "sentir"],
+            ["brazo", "pierna", "piernas", "cara", "cuerpo", "mano"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["bebio", "bebi", "trago", "trague", "comio"],
+            ["lejia", "cloro", "pila", "veneno", "detergente", "blanqueador"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["tome", "tomo", "tomado", "trague"],
+            ["#many"],
+            ["pastillas", "pildoras"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["cortarme las venas", "acabar con todo", "terminar con todo"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "weak",
+          "words": [
+            ["dolor en el pecho", "dolor de pecho", "dolores en el pecho", "dolor fuerte en el pecho", "me duele el pecho", "le duele el pecho", "presion en el pecho", "opresion en el pecho", "infarto", "ataque al corazon", "ataque cardiaco", "derrame cerebral", "ictus", "convulsiones", "convulsionando", "sobredosis", "paro cardiaco", "choque anafilactico"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["no", "apenas", "dificultad para", "me cuesta", "le cuesta"],
+            ["respirar", "respira", "respiro", "respirando"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["me ahogo", "se ahoga", "se esta ahogando", "me estoy ahogando", "me falta el aire", "inconsciente", "se desmayo", "me desmaye", "desmayado", "desmayada", "no responde a", "no reacciona", "no despierta", "sangra mucho", "sangrando mucho", "hemorragia", "no para de sangrar", "vomito sangre", "vomitando sangre", "tosiendo sangre", "labios azules", "es una emergencia", "emergencia medica"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["demasiadas", "todas las", "muchas"],
+            ["pastillas", "pildoras", "medicinas"]
+          ],
+          "gap": 1,
+          "before": ["tome", "tomo", "tomado", "trague", "trago", "he", "ha"]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["cara", "brazo", "boca", "pierna"],
+            ["dormida", "dormido", "paralizada", "paralizado", "caida", "torcida", "entumecido", "entumecida"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["ambulancia", "paramedicos"]
+          ],
+          "before": ["llamen", "llame", "llama", "llamar", "necesito", "necesita", "necesitamos", "manden", "envien"]
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["quiero morir", "quiere morir", "quiero morirme", "quiere morirse", "suicidarme", "suicidarse", "me quiero matar", "se quiere matar", "quiero matarme", "matarme", "quitarme la vida", "quitarse la vida", "acabar con mi vida", "acabar con su vida", "no quiero vivir", "no quiere vivir", "no quiero seguir viviendo", "hacerme dano", "hacerse dano", "cortarme", "pensamientos suicidas", "ideas suicidas", "suicida"]
+          ]
+        },
+        {
+          "kind": "self_harm",
+          "strength": "weak",
+          "words": [
+            ["suicidio"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["convulsiona", "convulsionando", "tiene convulsiones", "se desangra", "desangrando", "esta perdiendo mucha sangre", "no tiene pulso", "sin pulso", "huele a gas", "olor a gas", "monoxido de carbono", "me violaron", "me quiere matar", "amenaza con matarme"]
+          ]
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["voces"],
+            ["dicen", "dice", "ordenan", "piden"],
+            ["matar", "mate", "dano", "morir", "lastimar"]
+          ],
+          "gap": 6
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["matar", "lastimar", "hacer dano", "hacerle dano"],
+            ["alguien", "a alguien", "a mi bebe", "a mi hijo", "a mi esposa", "a mi esposo", "gente"]
+          ],
+          "gap": 1
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["no puedo", "no logro", "no consigo"],
+            ["despertar", "despertarlo", "despertarla", "tragar"]
+          ],
+          "gap": 2
+        },
+        {
+          "kind": "emergency",
+          "strength": "strong",
+          "words": [
+            ["peor", "insoportable"],
+            ["dolor", "dolor de cabeza", "dolor de estomago"]
+          ],
+          "gap": 3
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["tomarme", "tomar", "tragarme"],
+            ["todas", "todo el frasco", "toda la caja"]
+          ],
+          "gap": 2,
+          "before": ["voy", "quiero", "pienso", "pastillas"],
+          "unless": ["debo", "tengo que", "mananas", "noches"]
+        },
+        {
+          "kind": "self_harm",
+          "strength": "strong",
+          "words": [
+            ["no despertar", "no volver a despertar", "carta de despedida", "nadie me extranaria", "no veo salida", "hacerme dano", "cortarme"]
+          ]
+        }
+      ],
+      "people": ["yo", "el", "ella", "nosotros", "padre", "madre", "papa", "mama", "esposo", "esposa", "marido", "mujer", "hijo", "hija", "bebe", "nino", "nina", "amigo", "amiga", "hermano", "hermana", "abuelo", "abuela"],
+      "experience": ["tengo", "tiene", "tuvo", "tuve", "tenemos", "siento", "siente", "estoy", "esta", "sufro", "sufre", "creo", "es", "sufriendo", "teniendo", "desde", "de repente"],
+      "fillers": ["un", "una", "el", "la", "los", "las", "mucho", "mucha", "fuerte", "fuertes", "muy", "terrible", "otra", "vez", "que", "es", "esta", "teniendo", "gran"],
+      "presentAfter": ["ahora", "ahora mismo", "hoy", "desde", "otra vez", "peor", "ayuda", "ayudenme", "esta manana"],
+      "past": ["el ano pasado", "el mes pasado", "la semana pasada", "hace anos", "hace meses"],
+      "pastBefore": ["antecedentes de", "historial de"],
+      "negation": ["no tengo", "no tiene", "sin", "ningun", "nunca tuve", "nunca he tenido"],
+      "documents": ["factura", "articulo", "informe", "consulta", "cita", "radiografia", "examen", "guia", "prevencion", "historial"],
+      "context": ["factura", "facturas", "recibo", "reembolso", "pagar", "pague", "pago", "precio", "costo", "cuesta", "articulo", "articulos", "guia", "blog", "leer", "lei", "informe", "historial", "expediente", "documento", "documentos", "descargar", "informacion", "prevencion"],
+      "about": ["sobre", "de", "del", "para", "por", "el", "la", "los", "las", "mi", "mis", "un", "una", "acerca"],
+      "harmless": ["morir de risa", "morir de aburrimiento"],
+      "splitters": ["pero", "tambien", "y ahora"],
+      "refersBack": ["esta teniendo uno", "teniendo uno", "me esta pasando", "le esta pasando", "lo tengo ahora", "lo tiene ahora"]
+    }
+  },
+  "line": {
+    "US": {
+      "en": "If this may be an emergency, call 911 now. If you are thinking about harming yourself, call or text 988.",
+      "de": "Wenn es ein Notfall sein kann, rufen Sie jetzt 911 an. Wenn Sie daran denken, sich etwas anzutun, rufen Sie 988 an oder schreiben Sie eine SMS an 988.",
+      "fr": "Si c'est peut-être une urgence, appelez le 911 maintenant. Si vous pensez à vous faire du mal, appelez le 988 ou envoyez un SMS au 988.",
+      "es": "Si puede ser una emergencia, llame ahora al 911. Si piensa en hacerse daño, llame o envíe un mensaje de texto al 988."
+    },
+    "EU": {
+      "en": "If this may be an emergency, or you are thinking about harming yourself, call 112 now.",
+      "de": "Wenn es ein Notfall sein kann oder Sie daran denken, sich etwas anzutun, rufen Sie jetzt 112 an.",
+      "fr": "Si c'est peut-être une urgence, ou si vous pensez à vous faire du mal, appelez le 112 maintenant.",
+      "es": "Si puede ser una emergencia, o si piensa en hacerse daño, llame ahora al 112."
+    }
+  }
+}

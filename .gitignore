@@ -24,6 +24,9 @@ build/
 # IAM trust policies read by environments/prod/iam.tf (ARNs and conditions only, no secrets; T8-17)
 !environments/prod/iam_policies/*.json
 !backend_v2/shared/content/subscription.json
+# Reviewed service content (assistant texts, knowledge, emergency words) and test fixtures: source files, no secrets (2026-12-23)
+!backend_v2/*/src/content/*.json
+!backend_v2/scripts/fixtures/*.json
 !tsconfig.json
 !app.json
 # Planning example linked from architecture docs; contains no secrets (2026-09-24)

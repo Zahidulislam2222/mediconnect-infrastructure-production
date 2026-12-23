@@ -26,7 +26,9 @@ import {
 import { patientContactEmail, notifyPatient } from '../patient-contact';
 import { doctorTitle } from '../doctor-title';
 import { ageInYears } from '../patient-age';
-import { BOOKING_COPY } from '../content/booking';
+import { captureBookingPayment, isCardDecline } from '../booking-payment';
+import { SLOT_MINUTES, canonicalStart, isBookableStart, overlapBounds } from '../slot-rules';
+import { BOOKING_COPY, BOOKING_PAYMENT_COPY } from '../content/booking';
 import {
     PLANS,
     PlanId,
@@ -57,8 +59,57 @@ const CLEANUP_SECRET_PARAM = "/mediconnect/prod/cleanup/secret";
 
 const normalizeTimeSlot = (isoString: string) => {
     if (!isoString) return new Date().toISOString();
-    return isoString.split('Z')[0].split('.')[0] + "Z";
+    // Only a stored row could be no date; its lock was written under the text itself.
+    return canonicalStart(isoString) ?? isoString;
 };
+
+/**
+ * The slot lock stops two visits with the same start. Starts on another grid (the doctor changed the working hours after
+ * a visit was booked) are found here.
+ */
+async function overlapsAnotherVisit(docClient: ReturnType<typeof getRegionalClient>, doctorId: string, start: string): Promise<boolean> {
+    const [from, to] = overlapBounds(start);
+    let ExclusiveStartKey: Record<string, unknown> | undefined;
+    do {
+        const page = await docClient.send(new QueryCommand({
+            TableName: TABLE_APPOINTMENTS, IndexName: "DoctorIndex", KeyConditionExpression: "doctorId = :did",
+            FilterExpression: "timeSlot > :from AND timeSlot < :to", ProjectionExpression: "timeSlot, #s",
+            ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":did": doctorId, ":from": from, ":to": to }, ExclusiveStartKey,
+        }));
+        if ((page.Items ?? []).some(visit => !/^(?:CANCELLED|REFUNDED)/.test(String(visit.status)))) return true;
+        ExclusiveStartKey = page.LastEvaluatedKey;
+    } while (ExclusiveStartKey);
+    return false;
+}
+
+/**
+ * Removes the doctor-patient care link when the cancelled visit was their only one. Every page is read: a Limit is
+ * applied before the filter, so "one row, none matching" does not mean "no other visit" (D-17).
+ */
+async function endCareLinkWithoutVisits(docClient: ReturnType<typeof getRegionalClient>, cancelled: { appointmentId?: string; patientId?: string; doctorId?: string }): Promise<void> {
+    const { appointmentId, patientId, doctorId } = cancelled;
+    if (!patientId || !doctorId) return;
+    try {
+        let ExclusiveStartKey: Record<string, unknown> | undefined;
+        do {
+            const page = await docClient.send(new QueryCommand({
+                TableName: TABLE_APPOINTMENTS, IndexName: "PatientIndex", KeyConditionExpression: "patientId = :pid",
+                FilterExpression: "doctorId = :did AND appointmentId <> :currentId AND #s IN (:confirmed, :inProgress, :completed)",
+                ExpressionAttributeNames: { "#s": "status" },
+                ExpressionAttributeValues: { ":pid": patientId, ":did": doctorId, ":currentId": appointmentId,
+                    ":confirmed": "CONFIRMED", ":inProgress": "IN_PROGRESS", ":completed": "COMPLETED" },
+                ExclusiveStartKey,
+            }));
+            if (page.Items?.length) return;
+            ExclusiveStartKey = page.LastEvaluatedKey;
+        } while (ExclusiveStartKey);
+        for (const Key of [{ PK: `PATIENT#${patientId}`, SK: `DOCTOR#${doctorId}` }, { PK: `DOCTOR#${doctorId}`, SK: `PATIENT#${patientId}` }]) {
+            await docClient.send(new DeleteCommand({ TableName: setting("TABLE_GRAPH"), Key }));
+        }
+    } catch (error: any) {
+        logger.error("[BOOKING] Failed to clean graph-data on cancel", { error: error.message });
+    }
+}
 
 // Helper to handle async errors safely
 const catchAsync = (fn: any) => (req: Request, res: Response, next: NextFunction) => {
@@ -88,7 +139,8 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
         return res.status(400).json({ message: "Missing required booking fields or payment method." });
     }
 
-    const normalizedTime = normalizeTimeSlot(timeSlot);
+    const normalizedTime = canonicalStart(String(timeSlot));
+    if (!normalizedTime) return res.status(400).json({ message: "Time slot must be a valid date and time." });
 
     if (new Date(normalizedTime).getTime() <= Date.now()) {
         return res.status(400).json({ message: "Security Block: Cannot book appointments in the past." });
@@ -102,16 +154,23 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
     let patientAge = "N/A";
 
     const [patientRes, doctorRes] = await Promise.all([
-        docClient.send(new GetCommand({ TableName: requiredResourceName("TABLE_PATIENTS"), Key: { patientId } })),
+        docClient.send(new GetCommand({ TableName: requiredResourceName("TABLE_PATIENTS"), Key: { patientId }, ConsistentRead: true })),
         docClient.send(new GetCommand({ TableName: TABLE_DOCTORS, Key: { doctorId } }))
     ]);
 
     if (!patientRes.Item || patientRes.Item.status === 'DELETED' || patientRes.Item.isIdentityVerified !== true) {
         return res.status(403).json({ message: "HIPAA Block: Patient identity not verified." });
     }
+    // An approved erasure cancels and refunds upcoming visits; a new one would stay behind, paid and with a name on it.
+    if (patientRes.Item.status === 'ERASED_WITH_RETENTION' || patientRes.Item.erasureApproval?.decision === 'APPROVED') {
+        return res.status(403).json({ code: 'ACCOUNT_CLOSING', message: BOOKING_COPY.accountClosing });
+    }
 
     if (!doctorRes.Item || doctorRes.Item.verificationStatus !== 'APPROVED') {
         return res.status(404).json({ message: "Doctor is currently unavailable or unverified." });
+    }
+    if (!isBookableStart(doctorRes.Item, normalizedTime, Date.now()) || await overlapsAnotherVisit(docClient, doctorId, normalizedTime)) {
+        return res.status(409).json({ code: 'SLOT_NOT_AVAILABLE', message: BOOKING_COPY.slotUnavailable });
     }
 
     // Encryption availability is checked before reserving a slot or contacting the payment provider.
@@ -212,7 +271,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
     // ─────────────────────────────────────────────────────────────────────────
     const LOCK_RESERVATION_TTL_SECONDS = 15 * 60; // 15 min for payment processing
     const LOCK_BOOKED_BUFFER_SECONDS = 60 * 60;   // 1 hour after appointment ends
-    const appointmentEndTimeMs = new Date(normalizedTime).getTime() + (30 * 60 * 1000); // 30-min consultation
+    const appointmentEndTimeMs = new Date(normalizedTime).getTime() + SLOT_MINUTES * 60 * 1000;
     const bookedLockExpiresAt = Math.floor(appointmentEndTimeMs / 1000) + LOCK_BOOKED_BUFFER_SECONDS;
 
     try {
@@ -236,11 +295,11 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
 
     // Skip Stripe payment for free GP visits (Premium subscription benefit)
     if (!isFreeGpVisit) {
-        const stripeKey = await getSSMParameter(setting("BILLING_STRIPE_PARAMETER_PATH"), region, true);
-        if (!stripeKey) throw new Error("Stripe secret not found");
-
-        stripeInstance = createStripeClient(stripeKey);
+        // Inside the try: a missing or refused key also releases the slot reserved above.
         try {
+            const stripeKey = await getSSMParameter(setting("BILLING_STRIPE_PARAMETER_PATH"), region, true);
+            if (!stripeKey) throw new Error("Stripe secret not found");
+            stripeInstance = createStripeClient(stripeKey);
             const paymentIntent = await stripeInstance.paymentIntents.create({
                 amount: amountToCharge,
                 currency: "usd",
@@ -257,14 +316,19 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
             });
             paymentIntentId = paymentIntent.id;
         } catch (paymentError: any) {
-            logger.error("[BOOKING] Payment authorization failed", { error: paymentError.message });
+            const declined = isCardDecline(paymentError);
+            // Provider messages can name keys or settings, so only the type and code are logged and none is returned.
+            logger.error("[BOOKING] Payment authorization failed", { type: paymentError?.type, code: paymentError?.code });
             await docClient.send(new DeleteCommand({ TableName: TABLE_LOCKS, Key: { lockId: lockKey } }));
-            return res.status(402).json({ error: "Payment Failed", details: paymentError.message });
+            // Only a hold is requested here and it is never captured after an error, so nothing is charged in either case.
+            return declined
+                ? res.status(402).json({ error: "Payment Failed", code: 'CARD_DECLINED', message: BOOKING_PAYMENT_COPY.declined })
+                : res.status(503).json({ error: "Payment Failed", code: 'PAYMENT_UNAVAILABLE', message: BOOKING_PAYMENT_COPY.unavailable });
         }
     }
 
     // 🟢 FHIR R4 TRANSFORMATION: Appointment Resource
-    const appointmentEnd = new Date(new Date(normalizedTime).getTime() + 30 * 60000).toISOString();
+    const appointmentEnd = new Date(new Date(normalizedTime).getTime() + SLOT_MINUTES * 60000).toISOString();
     const fhirResource = {
         resourceType: "Appointment",
         id: appointmentId,
@@ -300,18 +364,19 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
 
     // Step 1: Capture payment BEFORE committing to database
     if (stripeInstance && paymentIntentId) {
-        try {
-            await stripeInstance.paymentIntents.capture(paymentIntentId);
-            logger.info(`Payment captured for ${appointmentId}`);
-        } catch (captureError: any) {
-            // Capture failed — release lock, do NOT write to DB
-            logger.error("Payment capture failed. Releasing lock.", { appointmentId, paymentIntentId, error: captureError.message });
-            try { await stripeInstance.paymentIntents.cancel(paymentIntentId); } catch { logger.warn('BOOKING_COMPENSATION_FAILED'); }
+        const outcome = await captureBookingPayment(stripeInstance.paymentIntents, paymentIntentId, (step, error: any) =>
+            logger.error("[BOOKING] Payment step failed", { step, appointmentId, paymentIntentId, type: error?.type, code: error?.code }));
+        if (outcome !== 'captured') {
+            // No booking is written. An unknown outcome is for a person: money may have been taken without a booking.
+            if (outcome === 'unknown') logger.error("CRITICAL ESCALATION: Booking payment outcome unknown. Manual reconciliation required.", { appointmentId, paymentIntentId });
             if (lockKey) {
                 try { await docClient.send(new DeleteCommand({ TableName: TABLE_LOCKS, Key: { lockId: lockKey } })); } catch { logger.warn('BOOKING_COMPENSATION_FAILED'); }
             }
-            return res.status(402).json({ error: "Payment capture failed. Your card was not charged.", details: captureError.message });
+            return outcome === 'released'
+                ? res.status(402).json({ error: "Payment Failed", code: 'PAYMENT_NOT_TAKEN', message: BOOKING_PAYMENT_COPY.notCharged })
+                : res.status(502).json({ error: "Payment Failed", code: 'PAYMENT_OUTCOME_UNKNOWN', message: BOOKING_PAYMENT_COPY.unknown });
         }
+        logger.info(`Payment captured for ${appointmentId}`);
     }
 
     try {
@@ -473,6 +538,14 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
             try { await docClient.send(new DeleteCommand({ TableName: TABLE_LOCKS, Key: { lockId: lockKey } })); } catch { logger.warn('BOOKING_COMPENSATION_FAILED'); }
             return res.status(409).json({ code: 'FREE_GP_VISIT_UNAVAILABLE', message: 'Your free GP visit is no longer available. Please book again to pay for this visit.' });
         }
+        // The save can have succeeded although its answer (or a later step) failed: a stored booking is kept, not refunded.
+        try {
+            const { Item: stored } = await docClient.send(new GetCommand({ TableName: TABLE_APPOINTMENTS, Key: { appointmentId }, ConsistentRead: true }));
+            if (stored) {
+                logger.error("[BOOKING] Booking is stored; a step after it failed", { appointmentId, error: dbError.message });
+                return res.status(200).json({ message: "Appointment Secured", id: appointmentId, billId: transactionId, priority, queueStatus: "WAITING" });
+            }
+        } catch { /* unreadable: fall through to the refund; its webhook marks a stored booking as refunded */ }
         // ─── DB FAIL AFTER CAPTURE: Issue refund (money was already taken) ───
         // ORIGINAL: Cancelled the payment hold (which hadn't been captured yet).
         // FIX: Now that capture happens first, we must REFUND (not cancel).
@@ -787,45 +860,8 @@ export const cancelBookingUser = catchAsync(async (req: Request, res: Response) 
         deleteFromGoogleCalendar(apt.doctorId, apt.googleEventId, region).catch(e => logger.error("[BOOKING] Calendar delete failed on user cancel", { error: e.message }));
     }
 
-    // 3b. Clean up graph-data relationship entries (only if no other active appointments with same doctor)
-    if (apt.doctorId) {
-        try {
-            // Query for other active appointments between this patient and doctor
-            const otherApts = await docClient.send(new QueryCommand({
-                TableName: TABLE_APPOINTMENTS,
-                IndexName: "PatientIndex",
-                KeyConditionExpression: "patientId = :pid",
-                FilterExpression: "doctorId = :did AND appointmentId <> :currentId AND #s IN (:confirmed, :inProgress, :completed)",
-                ExpressionAttributeNames: { "#s": "status" },
-                ExpressionAttributeValues: {
-                    ":pid": patientId,
-                    ":did": apt.doctorId,
-                    ":currentId": appointmentId,
-                    ":confirmed": "CONFIRMED",
-                    ":inProgress": "IN_PROGRESS",
-                    ":completed": "COMPLETED"
-                },
-                Limit: 1
-            }));
-
-            // Only delete graph-data if no other active appointments exist
-            if (!otherApts.Items || otherApts.Items.length === 0) {
-                const graphTable = setting("TABLE_GRAPH");
-                // Delete PATIENT→DOCTOR relationship
-                await docClient.send(new DeleteCommand({
-                    TableName: graphTable,
-                    Key: { PK: `PATIENT#${patientId}`, SK: `DOCTOR#${apt.doctorId}` }
-                }));
-                // Delete DOCTOR→PATIENT relationship
-                await docClient.send(new DeleteCommand({
-                    TableName: graphTable,
-                    Key: { PK: `DOCTOR#${apt.doctorId}`, SK: `PATIENT#${patientId}` }
-                }));
-            }
-        } catch (graphErr: any) {
-            logger.error("[BOOKING] Failed to clean graph-data on cancel", { error: graphErr.message });
-        }
-    }
+    // 3b. The care link ends with the last visit
+    await endCareLinkWithoutVisits(docClient, { appointmentId, patientId, doctorId: apt.doctorId });
 
     // 4. Audit Log
     try {
@@ -1371,41 +1407,7 @@ async function cancelAppointment(apt: any, newStatus: string, refund: RefundOutc
             doctorId: apt.doctorId, status: newStatus, refundId
         }, region).catch(() => {});
 
-        // Clean up graph-data relationship entries (only if no other active appointments with same doctor)
-        if (apt.doctorId && apt.patientId) {
-            try {
-                const otherApts = await docClient.send(new QueryCommand({
-                    TableName: TABLE_APPOINTMENTS,
-                    IndexName: "PatientIndex",
-                    KeyConditionExpression: "patientId = :pid",
-                    FilterExpression: "doctorId = :did AND appointmentId <> :currentId AND #s IN (:confirmed, :inProgress, :completed)",
-                    ExpressionAttributeNames: { "#s": "status" },
-                    ExpressionAttributeValues: {
-                        ":pid": apt.patientId,
-                        ":did": apt.doctorId,
-                        ":currentId": apt.appointmentId,
-                        ":confirmed": "CONFIRMED",
-                        ":inProgress": "IN_PROGRESS",
-                        ":completed": "COMPLETED"
-                    },
-                    Limit: 1
-                }));
-
-                if (!otherApts.Items || otherApts.Items.length === 0) {
-                    const graphTable = setting("TABLE_GRAPH");
-                    await docClient.send(new DeleteCommand({
-                        TableName: graphTable,
-                        Key: { PK: `PATIENT#${apt.patientId}`, SK: `DOCTOR#${apt.doctorId}` }
-                    }));
-                    await docClient.send(new DeleteCommand({
-                        TableName: graphTable,
-                        Key: { PK: `DOCTOR#${apt.doctorId}`, SK: `PATIENT#${apt.patientId}` }
-                    }));
-                }
-            } catch (graphErr: any) {
-                logger.error("[BOOKING] Failed to clean graph-data on cancel", { error: graphErr.message });
-            }
-        }
+        await endCareLinkWithoutVisits(docClient, apt);
 
         // Fire-and-forget cancellation notification to patient
         if (apt.patientId) {
@@ -1498,7 +1500,7 @@ async function syncToGoogleCalendar(doctorId: string, timeSlot: string, region: 
         const calendar = google.calendar({ version: 'v3', auth: oauth2Client });
 
         const startTime = new Date(timeSlot);
-        const endTime = new Date(startTime.getTime() + 30 * 60000); 
+        const endTime = new Date(startTime.getTime() + SLOT_MINUTES * 60000);
 
         const response = await calendar.events.insert({ // Capture the response
             calendarId: 'primary',

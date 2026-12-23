@@ -12,7 +12,7 @@ const assessment = z.enum(['NORMAL', 'WARNING', 'CRITICAL', 'UNKNOWN']);
 /** Public clinical contract: do not serialize storage rows or device payloads directly. */
 export function projectVitalData(raw: unknown, patientId: string): Record<string, unknown> {
     vitalPatientId.parse(patientId);
-    const input = z.record(z.unknown()).parse(raw);
+    const input = z.record(z.string(), z.unknown()).parse(raw);
     if (input.patientId !== undefined && input.patientId !== patientId) throw new Error('VITAL_SUBJECT_MISMATCH');
     const output: Record<string, unknown> = { patientId };
     for (const field of clinicalNumbers) {

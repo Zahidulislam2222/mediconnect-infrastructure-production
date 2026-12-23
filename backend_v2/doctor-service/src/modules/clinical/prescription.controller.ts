@@ -46,30 +46,10 @@ const RX_STATUS = {
 const extractRegion = (req: Request): string => requestJurisdiction(req);
 
 // --- LOGIC RESTORATION: Drug Interaction Check (Now GDPR Compliant) ---
-const checkInteractionSeverity = async (medication: string, region: string) => {
-    // 🟢 GDPR FIX: Uses the region passed from the request, not hardcoded US
-    const docClient = getRegionalClient(region);
-
-    if (medication === 'INTERACTION_TEST_DRUG') return "MAJOR";
-
-    try {
-        const drugData = await docClient.send(new GetCommand({
-            TableName: TABLE_DRUGS,
-            Key: { drugName: medication }
-        }));
-
-        if (drugData.Item && drugData.Item.severity === 'MAJOR') {
-            return "MAJOR";
-        }
-
-        if (drugData.Item && drugData.Item.severity === 'MODERATE') {
-            return "MODERATE";
-        }
-    } catch (e) {
-        safeError("Interaction check failed", e);
-    }
-
-    return "NONE";
+/** Throws when the interaction table cannot be read: "no interaction found" must mean that it was looked up. */
+const checkInteractionSeverity = async (medication: string, region: string): Promise<'MAJOR' | 'MODERATE' | 'NONE'> => {
+    const { Item } = await getRegionalClient(region).send(new GetCommand({ TableName: TABLE_DRUGS, Key: { drugName: medication } }));
+    return Item?.severity === 'MAJOR' || Item?.severity === 'MODERATE' ? Item.severity : 'NONE';
 };
 
 /**
@@ -124,6 +104,9 @@ export async function prescriptionParties(docClient: ReturnType<typeof getRegion
         ? { patientName: names.patientName, doctorName: names.doctorName } : 'NAME_UNAVAILABLE';
 }
 
+/** Most refills one prescription may allow (one year of monthly refills). */
+const MAX_REFILLS = 12;
+
 // --- CONTROLLER METHODS ---
 
 // POST /clinical/prescriptions
@@ -138,6 +121,25 @@ export const createPrescription = async (req: Request, res: Response) => {
     if (!doctorId || !medication || !patientId) return res.status(400).json({ error: "Missing fields" });
 
     if (authUser.sub !== doctorId) return res.status(403).json({ error: "HIPAA Violation: Unauthorized." });
+    // The doctor role is granted at sign-up, before approval: only an approved doctor who treats this patient may sign.
+    let mayPrescribe: boolean;
+    try {
+        mayPrescribe = authUser.isDoctor === true && await canListPrescriptions(authUser, { patientId }, userRegion, graphTable());
+    } catch (accessErr: any) {
+        safeError("Prescriber check failed", { error: accessErr?.name ?? 'UnknownError' });
+        return res.status(503).json({ error: "Your prescribing access could not be checked, so nothing was signed. Try again later." });
+    }
+    if (!mayPrescribe) {
+        await writeAuditLog(authUser.sub, patientId, "PRESCRIPTION_DENIED", "Not an approved doctor treating this patient", { region: userRegion, ipAddress: req.ip });
+        return res.status(403).json({ error: "Only an approved doctor who treats this patient can prescribe." });
+    }
+    // 0 is a real order; without a number no refill is allowed.
+    const refills = [undefined, ''].includes(req.body.refills) ? 0 : Number(req.body.refills);
+    if (!Number.isInteger(refills) || refills < 0 || refills > MAX_REFILLS) return res.status(400).json({ error: `Refills must be a whole number from 0 to ${MAX_REFILLS}.` });
+    const checkUnavailable = (check: string, error: any) => {
+        safeError("Prescription safety check failed", { check, error: error?.name ?? 'UnknownError' });
+        return res.status(503).json({ error: "A safety check (allergies, interactions or current medicines) could not run, so nothing was signed. Try again later." });
+    };
 
     let parties: Awaited<ReturnType<typeof prescriptionParties>>;
     try {
@@ -190,8 +192,7 @@ export const createPrescription = async (req: Request, res: Response) => {
             }
         }
     } catch (allergyErr: any) {
-        // Non-blocking: log but continue if allergy check itself fails
-        safeError("Allergy cross-check failed, proceeding with caution:", allergyErr.message);
+        return checkUnavailable('allergies', allergyErr);
     }
 
     // 🟢 FIX #2: Check drug interaction severity BEFORE creating prescription
@@ -211,8 +212,7 @@ export const createPrescription = async (req: Request, res: Response) => {
             interactionWarnings.push(`Moderate interaction detected for ${medication}. Proceed with caution.`);
         }
     } catch (interactionErr: any) {
-        // Non-blocking: log but continue if interaction check itself fails
-        safeError("Drug interaction check failed, proceeding with caution:", interactionErr.message);
+        return checkUnavailable('interactions', interactionErr);
     }
 
     // ─── Medication Reconciliation: Drug Class Conflict Check ────────────────
@@ -285,8 +285,7 @@ export const createPrescription = async (req: Request, res: Response) => {
             }
         }
     } catch (reconErr: any) {
-        // Non-blocking: log but continue if reconciliation check fails
-        safeError("Medication reconciliation check failed, proceeding:", reconErr.message);
+        return checkUnavailable('current medicines', reconErr);
     }
 
     try {
@@ -306,7 +305,7 @@ export const createPrescription = async (req: Request, res: Response) => {
         } catch (encErr: any) {
             throw new Error('PHI_ENCRYPTION_UNAVAILABLE', { cause: encErr });
         }
-        const rxData = { prescriptionId, patientName: encryptedPatientName, doctorName: encryptedDoctorName, medication, dosage, instructions, timestamp, price: realPrice, refillsRemaining: Number(req.body.refills) || 2, paymentStatus: "UNPAID" };
+        const rxData = { prescriptionId, patientName: encryptedPatientName, doctorName: encryptedDoctorName, medication, dosage, instructions, timestamp, price: realPrice, refillsRemaining: refills, paymentStatus: "UNPAID" };
         const { pdfUrl, signature } = await pdfGen.generatePrescriptionPDF({ ...rxData, patientName, doctorName }, userRegion);
         const fhirResource = {
             resourceType: "MedicationRequest",
@@ -318,7 +317,7 @@ export const createPrescription = async (req: Request, res: Response) => {
             requester: { reference: `Practitioner/${doctorId}` },
             authoredOn: timestamp,
             dosageInstruction: [{ text: `${dosage} - ${instructions}`, timing: { code: { text: dosage } }, doseAndRate: [{ type: { text: "ordered" } }] }],
-            dispenseRequest: { numberOfRepeatsAllowed: Number(req.body.refills) || 2 },
+            dispenseRequest: { numberOfRepeatsAllowed: refills },
         };
 
         // ─── Gap #2 FIX: US Core validation before write ─────────────────

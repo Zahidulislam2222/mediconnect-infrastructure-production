@@ -80,12 +80,12 @@ const policySchema = z.object({
     GP_SPECIALTIES: z.array(z.string().min(1)).nonempty(),
 }).strict().superRefine((value, context) => {
     for (const id of Object.values(PlanId)) {
-        if (value.PLANS[id]?.planId !== id) context.addIssue({ code: z.ZodIssueCode.custom, message: 'Missing or mismatched plan' });
+        if (value.PLANS[id]?.planId !== id) context.addIssue({ code: 'custom', message: 'Missing or mismatched plan' });
     }
     for (const tier of Object.values(DoctorTier)) {
         const entry = value.DOCTOR_TIERS[tier];
         if (!entry || entry.tier !== tier || entry.doctorPercentage + entry.platformPercentage !== 100) {
-            context.addIssue({ code: z.ZodIssueCode.custom, message: 'Missing or invalid tier shares' });
+            context.addIssue({ code: 'custom', message: 'Missing or invalid tier shares' });
         }
     }
 });

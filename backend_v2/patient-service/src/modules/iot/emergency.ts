@@ -91,6 +91,6 @@ export const triggerEmergency = async (req: Request, res: Response) => {
         return res.status(result.success ? 201 : 200).json(result);
 
     } catch (error: any) {
-        res.status(500).json({ error: "Dispatch Failed", details: error.message });
+        res.status(500).json({ error: "Dispatch Failed" });
     }
 };

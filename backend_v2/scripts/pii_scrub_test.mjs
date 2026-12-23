@@ -42,6 +42,12 @@ test('names people state, in four languages and in lower case', () => {
   for (const text of ['my name is wrong on the invoice', 'my name is spelled incorrectly', 'my name is not shown', 'the name is missing', 'mein Name ist falsch geschrieben']) assert.equal(scrubPII(text), text);
 });
 
+test('review 2026-12-23: names after a sign of a person, spaced ids and two-digit years', () => {
+  gone([["I'm Jane Roe and I need help", 'Jane', 'Roe'], ['my daughter Emma Roe is ill', 'Emma'], ['I am Jane van der Berg', 'Berg'], ['Dr. Emma Roe told me', 'Emma'], ['Ich bin Jürgen Müller', 'Müller'], ['meine Tochter Lena Vogel', 'Lena'], ['je suis Élodie Dupont', 'Dupont'], ['soy José García', 'García']], '[REDACTED_NAME]');
+  gone([['SSN 123 45 6789', '6789', '123 45']], '[REDACTED_ID]'); gone([['DOB 4 Dec 85', 'Dec 85'], ["born 12 May '79.", '79']], '[REDACTED_DATE]');
+  for (const text of ["I'm on Premium Plus", 'I am Type Two diabetic', 'This is MediConnect Premium', 'I am English and live here', 'on 4 May 10:30', 'take 2 May 5 mg']) assert.equal(scrubPII(text), text);
+});
+
 test('street addresses in the usual forms of four languages', () => gone([
   ['I live at 221B Baker Street, London', '221B', 'Baker'], ['send it to 1600 Example Ave Apt 4', '1600', 'Example'], ['12 elm street', 'elm'], ['45 North Example Rd.', 'North', '45'], ['Ich wohne in der Musterstraße 12a', 'Muster', '12a'], ['Berliner Str. 7, 10115 Berlin', 'Str. 7'], ['hauptstrasse 5', 'haupt'], ['Am Lindenweg 3', 'Linden'],
   ["j'habite au 12 rue de la Paix", 'Paix', '12'], ['5 bis, avenue Victor Hugo', 'Hugo'], ['vivo en Calle Mayor 5', 'Mayor'], ['Avenida de la Constitución, 23', 'Constituci', '23'],
@@ -65,6 +71,11 @@ test('patient-doctor chat keeps its narrower rules: what a doctor writes about d
   for (const text of ['Come back on 2026-01-15', 'See you on 12 May 2026', 'The clinic is at 12 Elm Street', 'my name is Jane Testperson']) assert.equal(scrubChatText(text), text);
   assert.equal(scrubChatText('mail a@example.com or call 555-123-4567, SSN 123-45-6789'), 'mail [REDACTED_EMAIL] or call [REDACTED_CONTACT], SSN [REDACTED_ID]');
   assert.equal(scrubChatText(''), '');
+});
+
+test('a caller that bounds the text itself gets it back whole', () => {
+  const text = `${'word '.repeat(4000)}THE-END`;
+  assert.ok(scrubPII(text, null).endsWith('THE-END')); assert.ok(!scrubPII(text).includes('THE-END')); assert.equal(scrubPII(undefined, null), '');
 });
 
 test('odd input is safe and the work is bounded', () => {

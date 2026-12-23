@@ -46,7 +46,8 @@ async function approvedErasure({ failS3Key, appointments = APPOINTMENTS } = {}) 
     if (command.constructor.name === 'ScanCommand' && table === process.env.TABLE_TRANSACTIONS) return { Items: structuredClone(TRANSACTIONS) };
     return { Items: [] };
   } }));
-  mock.method(aws, 'getSSMParameter', async () => undefined);
+  mock.method(aws, 'getSSMParameter', async () => 'sk_test_key');
+  mock.method(require('./dist/shared/privacy-subscription.js'), 'endErasedPatientSubscriptions', async () => 0);
   mock.method(GoogleAuth.prototype, 'getClient', async () => ({ getAccessToken: async () => ({ token: 'test-key' }) }));
   mock.method(GoogleAuth.prototype, 'getProjectId', async () => 'test-project');
   const realFetch = globalThis.fetch;

@@ -227,17 +227,13 @@ describe('Model Router Config — settings from .env.example', () => {
 // 5. VALIDATION RESULT STRUCTURE
 // ═══════════════════════════════════════════════════════════════════════
 
-describe('Validation — High confidence skip', () => {
-    // We can't call validateResponse without AI, but we can test the skip logic
-    // by importing and checking the confidence threshold behavior
+describe('Confidence score range', () => {
     const highConfidence = scoreConfidence(
         'appointment booking',
         'Appointment booking is available on the platform. You can book an appointment with any doctor at any time. Booking requires a valid payment method. Go to the Appointments section to get started.',
         'faq'
     );
 
-    // The validation function would skip if score >= VALIDATION_SKIP_THRESHOLD (0.85)
-    // We verify the confidence scorer produces scores in expected ranges
     assert(typeof highConfidence.score === 'number', 'Score is a number');
     assert(highConfidence.score >= 0 && highConfidence.score <= 1, 'Score is in [0, 1] range');
     assert(highConfidence.action === 'use_rag' || highConfidence.action === 'skip_rag',

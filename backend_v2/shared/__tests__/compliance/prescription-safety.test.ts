@@ -94,8 +94,8 @@ describe('Prescription Safety — Gate 2: Drug Interaction Check', () => {
     );
 
     assert(
-        prescriptionController.includes('INTERACTION_TEST_DRUG'),
-        'Test drug INTERACTION_TEST_DRUG always returns MAJOR (for testing)'
+        !prescriptionController.includes('INTERACTION_TEST_DRUG'),
+        'No made-up test drug in the prescribing code (behaviour: scripts/phi_read_sites_test.mjs)'
     );
 });
 

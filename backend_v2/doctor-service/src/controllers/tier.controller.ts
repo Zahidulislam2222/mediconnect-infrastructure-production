@@ -14,7 +14,7 @@ import { requestJurisdiction } from '../../../shared/region-context';
  * never uses them, so the doctor service cannot fail at startup because subscription tables are not configured.
  */
 
-import { NextFunction, Request, Response } from 'express';
+import { Request, Response } from 'express';
 import { GetCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import type { QueryCommandOutput } from '@aws-sdk/lib-dynamodb';
 import { getRegionalClient } from '../../../shared/aws-config';
@@ -37,9 +37,7 @@ const doctorsTable = () => setting("DYNAMO_TABLE");
 const transactionsTable = () => requiredResourceName("TABLE_TRANSACTIONS");
 
 const extractRegion = (req: Request): string => requestJurisdiction(req);
-const catchAsync = (fn: any) => (req: Request, res: Response, next: NextFunction) => {
-    Promise.resolve(fn(req, res, next)).catch(next);
-};
+
 const signedInDoctor = (req: Request): string | undefined => (req as any).user?.sub;
 
 // Ledger protocol values written by the booking service and its payment webhook (booking.controller.ts,
@@ -272,73 +270,3 @@ export const getDoctorEarnings = async (req: Request, res: Response) => {
         return res.status(503).json({ code: 'EARNINGS_UNAVAILABLE', error: 'Earnings are temporarily unavailable. Please try again.' });
     }
 };
-
-// Not routed (unchanged by T3-11): admin tier assignment and Stripe Connect linking.
-
-// ─── SET DOCTOR TIER (Admin Only) ───────────────────────────────────────
-
-export const setDoctorTier = catchAsync(async (req: Request, res: Response) => {
-    const region = extractRegion(req);
-    const db = getRegionalClient(region);
-    const adminId = (req as any).user?.sub || (req as any).user?.id;
-    const { doctorId } = req.params;
-    const { tier } = req.body;
-
-    if (!(req as any).user?.isAdmin) {
-        return res.status(403).json({ error: 'ADMIN_REQUIRED' });
-    }
-
-    const tierConfig = DOCTOR_TIERS[tier as DoctorTier];
-    if (!tierConfig) return res.status(400).json({ error: 'INVALID_TIER' });
-
-    await db.send(new UpdateCommand({
-        TableName: doctorsTable(),
-        Key: { doctorId },
-        UpdateExpression: 'SET tier = :tier, doctorPercentage = :dp, platformPercentage = :pp, updatedAt = :now',
-        ExpressionAttributeValues: {
-            ':tier': tier,
-            ':dp': tierConfig.doctorPercentage,
-            ':pp': tierConfig.platformPercentage,
-            ':now': new Date().toISOString(),
-        },
-    }));
-
-    await writeAuditLog(
-        adminId, doctorId, 'DOCTOR_TIER_SET',
-        `Tier set to ${tier} (${tierConfig.doctorPercentage}/${tierConfig.platformPercentage})`,
-        { region }
-    );
-
-    res.json({ message: `Doctor tier set to ${tier}`, ...tierConfig });
-});
-
-// ─── LINK STRIPE CONNECT ACCOUNT ────────────────────────────────────────
-
-export const linkStripeConnect = catchAsync(async (req: Request, res: Response) => {
-    const region = extractRegion(req);
-    const db = getRegionalClient(region);
-    const doctorId = (req as any).user?.sub || (req as any).user?.id;
-    const { stripeConnectAccountId } = req.body;
-
-    if (!stripeConnectAccountId?.startsWith('acct_')) {
-        return res.status(400).json({ error: 'INVALID_ACCOUNT_ID', message: 'Must be a valid Stripe Connect account ID' });
-    }
-
-    await db.send(new UpdateCommand({
-        TableName: doctorsTable(),
-        Key: { doctorId },
-        UpdateExpression: 'SET stripeConnectAccountId = :acid, updatedAt = :now',
-        ExpressionAttributeValues: {
-            ':acid': stripeConnectAccountId,
-            ':now': new Date().toISOString(),
-        },
-    }));
-
-    await writeAuditLog(
-        doctorId, doctorId, 'STRIPE_CONNECT_LINKED',
-        'Linked Stripe Connect account',
-        { region }
-    );
-
-    res.json({ message: 'Stripe Connect account linked' });
-});

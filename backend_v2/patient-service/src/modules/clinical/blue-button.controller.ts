@@ -86,7 +86,7 @@ export const startBlueButtonAuth = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to initiate Blue Button authorization', details: error.message });
+        res.status(500).json({ error: 'Failed to initiate Blue Button authorization' });
     }
 };
 
@@ -196,7 +196,7 @@ export const handleBlueButtonCallback = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Blue Button callback failed', details: error.message });
+        res.status(500).json({ error: 'Blue Button callback failed' });
     }
 };
 
@@ -262,7 +262,7 @@ export const getBlueButtonPatient = async (req: Request, res: Response) => {
         res.json(patient);
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to fetch CMS patient data', details: error.message });
+        res.status(500).json({ error: 'Failed to fetch CMS patient data' });
     }
 };
 
@@ -289,7 +289,7 @@ export const getBlueButtonEOB = async (req: Request, res: Response) => {
         res.json(eob);
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to fetch EOB data', details: error.message });
+        res.status(500).json({ error: 'Failed to fetch EOB data' });
     }
 };
 
@@ -316,7 +316,7 @@ export const getBlueButtonCoverage = async (req: Request, res: Response) => {
         res.json(coverage);
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to fetch coverage data', details: error.message });
+        res.status(500).json({ error: 'Failed to fetch coverage data' });
     }
 };
 
@@ -351,7 +351,7 @@ export const getBlueButtonStatus = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to get Blue Button status', details: error.message });
+        res.status(500).json({ error: 'Failed to get Blue Button status' });
     }
 };
 
@@ -388,6 +388,6 @@ export const disconnectBlueButton = async (req: Request, res: Response) => {
         res.json({ status: 'disconnected', message: 'Blue Button 2.0 account disconnected' });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to disconnect Blue Button', details: error.message });
+        res.status(500).json({ error: 'Failed to disconnect Blue Button' });
     }
 };

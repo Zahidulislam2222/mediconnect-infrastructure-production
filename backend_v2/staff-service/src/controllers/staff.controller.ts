@@ -370,16 +370,17 @@ export const getAnnouncements = catchAsync(async (req: Request, res: Response) =
     const region = extractRegion(req);
     const docClient = getRegionalClient(region);
 
-    const response = await docClient.send(new ScanCommand({
-        TableName: TABLE_ANNOUNCEMENTS,
-        FilterExpression: "isActive = :active",
-        ExpressionAttributeValues: { ":active": true },
-        Limit: 50,
-    }));
-
-    const items = (response.Items || []).sort((a: any, b: any) =>
-        (b.createdAt || "").localeCompare(a.createdAt || "")
-    );
+    // The newest 50 active ones. A Limit on the scan would pick 50 arbitrary rows before the filter.
+    const active: Record<string, any>[] = [];
+    let ExclusiveStartKey: Record<string, unknown> | undefined;
+    do {
+        const page: any = await docClient.send(new ScanCommand({
+            TableName: TABLE_ANNOUNCEMENTS, FilterExpression: "isActive = :active", ExpressionAttributeValues: { ":active": true }, ExclusiveStartKey,
+        }));
+        active.push(...(page.Items ?? []));
+        ExclusiveStartKey = page.LastEvaluatedKey;
+    } while (ExclusiveStartKey);
+    const items = active.sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || "")).slice(0, 50);
 
     res.json({ announcements: items });
 });

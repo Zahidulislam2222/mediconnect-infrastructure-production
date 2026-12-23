@@ -1,0 +1,280 @@
+{
+ "note": "Differences between the test doubles and DynamoDB Local that were examined and are not defects of the service code. Each entry: class, a regular expression matched against the difference signature printed by scripts/dynamodb_local_shadow_run.mjs, the suites it may occur in, and the reason. Anything outside those suites is unexplained. An entry that no longer occurs fails the run so the list cannot rot.",
+ "differences": [
+  {
+   "class": "different-outcome",
+   "match": "double transaction-cancelled:[^|]*(TransactionConflict|ThrottlingError)",
+   "suites": [
+    "booking_refund_http_test",
+    "booking_refund_webhook_test",
+    "booking_payment_failed_test",
+    "pharmacy_access_http_test",
+    "pharmacy_payment_webhook_test",
+    "chat_send_http_test"
+   ],
+   "reason": "The test injects this provider failure (conflict or throttling) to check that the service recovers; the engine had no reason to refuse."
+  },
+  {
+   "class": "different-outcome",
+   "match": "chat-connections \\| DeleteCommand",
+   "suites": [
+    "privacy_http_test"
+   ],
+   "reason": "The double refuses the delete on purpose, as if the connection row had been taken over by another user."
+  },
+  {
+   "class": "different-outcome",
+   "match": "mediconnect-patients \\| UpdateCommand .*erasureOwner = :owner",
+   "suites": [
+    "privacy_live_schema_test"
+   ],
+   "reason": "This double keeps only the erasure progress, not the owner and lease attributes written by the same update, so the mirrored row starts without them. erasure_lease_http_test runs the claim, takeover and release conditions with a stored row, here on the engine as well."
+  },
+  {
+   "class": "different-stored-row",
+   "match": "attributes erasureLeaseUntil,erasureOwner",
+   "suites": [
+    "privacy_live_schema_test"
+   ],
+   "reason": "This double keeps only the erasure progress, not the owner and lease attributes written by the same update, so the mirrored row starts without them. erasure_lease_http_test runs the claim, takeover and release conditions with a stored row, here on the engine as well."
+  },
+  {
+   "class": "different-stored-row",
+   "match": "attributes [^|]*lastUpdated",
+   "suites": [
+    "privacy_live_schema_test"
+   ],
+   "reason": "This double records which keys an anonymising update touched and does not rewrite the row; the engine applied the update to the full live key."
+  },
+  {
+   "class": "different-stored-row",
+   "match": "chatbot-usage",
+   "suites": [
+    "chatbot_fallback_test"
+   ],
+   "reason": "The double answers from a scripted counter that is not stored as a row, so the values differ. The limit itself was checked on this engine on 2026-12-22: of 30 parallel messages exactly the 10 allowed were answered."
+  },
+  {
+   "class": "different-return-values",
+   "match": "chatbot-usage",
+   "suites": [
+    "chatbot_fallback_test"
+   ],
+   "reason": "The double answers from a scripted counter that is not stored as a row, so the values differ. The limit itself was checked on this engine on 2026-12-22: of 30 parallel messages exactly the 10 allowed were answered."
+  },
+  {
+   "class": "different-return-values",
+   "match": "SET #sch = :s, #tz = :t",
+   "suites": [
+    "t845_live_keys_test"
+   ],
+   "reason": "The double returns no Attributes for UPDATED_NEW; the service does not read them after this update."
+  },
+  {
+   "class": "different-stored-row",
+   "match": "allergies \\| DeleteCommand",
+   "suites": [
+    "clinical_route_access_http_test"
+   ],
+   "reason": "Route-access test: the double accepts the delete without keeping rows. The engine deleted by the full live key."
+  },
+  {
+   "class": "different-stored-row",
+   "match": "dispensedAt,dispensedBy,status",
+   "suites": [
+    "pharmacy_access_http_test"
+   ],
+   "reason": "Dispense and cancel race in this test and both reach the store in the same tick; the engine and the double each accept exactly one of them."
+  },
+  {
+   "class": "different-stored-row",
+   "match": "disputeId,disputeReason,disputedAt,status",
+   "suites": [
+    "webhook_delivery_http_test"
+   ],
+   "reason": "Delivery test: the double acknowledges the update without keeping it."
+  },
+  {
+   "class": "different-stored-row",
+   "match": "mediconnect-(transactions|prescriptions|graph-data) \\| TransactWriteCommand",
+   "suites": [
+    "phi_read_sites_test"
+   ],
+   "reason": "The test captures the transaction items instead of storing them; the engine accepted all of them."
+  },
+  {
+   "class": "different-stored-row",
+   "match": "subscriptions \\| UpdateCommand \\| attributes updatedAt",
+   "suites": [
+    "subscription_routes_http_test"
+   ],
+   "reason": "The double keeps the fixed updatedAt the test compares with."
+  },
+  {
+   "class": "double-returns-rows-the-engine-does-not",
+   "match": "chat-sessions \\| QueryCommand \\| index PatientIndex",
+   "suites": [
+    "privacy_http_test",
+    "privacy_live_schema_test"
+   ],
+   "reason": "The test row has no sort key for this index, so the engine leaves it out. Every row the service writes carries it (prescriptions: timestamp, appointments: createdAt, chat sessions: createdAt)."
+  },
+  {
+   "class": "double-returns-rows-the-engine-does-not",
+   "match": "prescriptions \\| QueryCommand \\| index (PatientIndex|DoctorIndex)",
+   "suites": [
+    "pharmacy_access_http_test",
+    "privacy_live_schema_test"
+   ],
+   "reason": "The test row has no sort key for this index, so the engine leaves it out. Every row the service writes carries it (prescriptions: timestamp, appointments: createdAt, chat sessions: createdAt)."
+  },
+  {
+   "class": "double-returns-rows-the-engine-does-not",
+   "match": "appointments \\| QueryCommand \\| index StatusIndex",
+   "suites": [
+    "booking_payout_names_test"
+   ],
+   "reason": "The test row has no sort key for this index, so the engine leaves it out. Every row the service writes carries it (prescriptions: timestamp, appointments: createdAt, chat sessions: createdAt)."
+  },
+  {
+   "class": "double-returns-rows-the-engine-does-not",
+   "match": "care-plans \\| ScanCommand",
+   "suites": [
+    "care_plan_access_http_test"
+   ],
+   "reason": "The double returns another patient's row on purpose, to prove the service filters again after the read."
+  },
+  {
+   "class": "double-returns-rows-the-engine-does-not",
+   "match": "patients \\| ScanCommand \\| ProjectionExpression: dob",
+   "suites": [
+    "phi_read_sites_test"
+   ],
+   "reason": "The double ignores the projection; the service reads only dob and role."
+  },
+  {
+   "class": "engine-returns-rows-the-double-does-not",
+   "match": "transactions \\| QueryCommand \\| index PatientIndex",
+   "suites": [
+    "pharmacy_access_http_test",
+    "pharmacy_payment_webhook_test"
+   ],
+   "reason": "The double hides the row on purpose to imitate an index that has not caught up; the local engine's indexes are always current."
+  },
+  {
+   "class": "empty-string-stored-as-null",
+   "match": "referrals",
+   "suites": [
+    "t845_live_keys_test"
+   ],
+   "reason": "The document client setting convertEmptyValues stores an empty optional text as null; readers treat both as absent."
+  },
+  {
+   "class": "refused-by-engine",
+   "match": "mediconnect-(chat-connections|appointments|transactions)",
+   "suites": [
+    "privacy_receipts_http_test"
+   ],
+   "reason": "This older suite uses one table name for every setting, so its commands meet the wrong table definition. The same reads and writes run against each table's live definition in privacy_live_schema_test and t845_live_keys_test."
+  },
+  {
+   "class": "row-not-storable",
+   "match": "mediconnect-(chat-connections|appointments|transactions)",
+   "suites": [
+    "privacy_receipts_http_test"
+   ],
+   "reason": "This older suite uses one table name for every setting, so its commands meet the wrong table definition. The same reads and writes run against each table's live definition in privacy_live_schema_test and t845_live_keys_test."
+  },
+  {
+   "class": "refused-by-engine",
+   "match": "mediconnect-patients \\| QueryCommand",
+   "suites": [
+    "privacy_http_test"
+   ],
+   "reason": "This older suite uses one table name for every setting, so its commands meet the wrong table definition. The same reads and writes run against each table's live definition in privacy_live_schema_test and t845_live_keys_test."
+  },
+  {
+   "class": "refused-by-engine",
+   "match": "mediconnect-doctors \\| QueryCommand \\| .*PatientIndex",
+   "suites": [
+    "patient_data_access_http_test"
+   ],
+   "reason": "The test gives the appointments table and the doctors table the same name; the appointments table has PatientIndex live."
+  },
+  {
+   "class": "refused-by-engine",
+   "match": "document path provided in the update expression is invalid",
+   "suites": [
+    "t845_live_keys_test",
+    "patient_data_access_http_test",
+    "doctor_listing_approval_test"
+   ],
+   "reason": "The test row has no FHIR resource map. Registration writes resource (and resource.meta) on every patient and doctor row."
+  },
+  {
+   "class": "row-not-storable",
+   "match": "One of the required keys was not given a value",
+   "suites": [
+    "care_plan_access_http_test",
+    "clinical_route_access_http_test",
+    "monitoring_socket_test",
+    "patient_data_access_http_test",
+    "chat_identity_http_test",
+    "comm_ai_patient_access_test",
+    "phi_read_sites_test",
+    "phi_failure_http_test",
+    "socket_ticket_http_test"
+   ],
+   "reason": "An access-check fixture without its key attribute, which cannot be stored as a row; the read itself uses the full live key."
+  },
+  {
+   "class": "refused-by-engine",
+   "match": "(GetCommand|chat-connections).*One of the required keys was not given a value",
+   "suites": [
+    "phi_read_sites_test",
+    "socket_ticket_http_test"
+   ],
+   "reason": "The test runs two services in one process and the table name DYNAMO_TABLE means doctors in one and patients in the other."
+  },
+  {
+   "class": "refused-by-engine",
+   "match": "number of conditions on the keys",
+   "suites": [
+    "patient_data_access_http_test"
+   ],
+   "reason": "The test sends a requester without an id on purpose; the service answers 403."
+  },
+  {
+   "class": "refused-by-engine",
+   "match": "Type mismatch for key",
+   "suites": [
+    "privacy_live_schema_test"
+   ],
+   "reason": "The generated fixture gives messageIndex a text value; the service writes a number."
+  },
+  {
+   "class": "row-not-storable",
+   "match": "number of conditions on the keys",
+   "suites": [
+    "patient_data_access_http_test"
+   ],
+   "reason": "The test sends a requester without an id on purpose; the service answers 403."
+  },
+  {
+   "class": "row-not-storable",
+   "match": "Type mismatch for key",
+   "suites": [
+    "privacy_live_schema_test"
+   ],
+   "reason": "The generated fixture gives messageIndex a text value; the service writes a number."
+  },
+  {
+   "class": "different-outcome",
+   "match": "mediconnect-patients \\| UpdateCommand .*erasureOwner = :owner, erasureLeaseUntil = :lease REMOVE #ttl",
+   "suites": [
+    "erasure_lease_http_test"
+   ],
+   "reason": "Two tests hand the service an old read after a newer write (a legal hold, a finished erasure). The mirror takes a delivered read as the current row, so the engine no longer has the newer value. Both conditions were checked directly on this engine on 2026-12-22."
+  }
+ ]
+}

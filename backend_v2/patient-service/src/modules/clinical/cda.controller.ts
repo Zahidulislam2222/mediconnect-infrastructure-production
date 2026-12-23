@@ -161,6 +161,6 @@ export const generatePatientCDA = async (req: Request, res: Response) => {
         res.send(cda);
     } catch (error: any) {
         safeError("CDA generation failed", error.message);
-        res.status(500).json({ error: "CDA generation failed", details: error.message });
+        res.status(500).json({ error: "CDA generation failed" });
     }
 };

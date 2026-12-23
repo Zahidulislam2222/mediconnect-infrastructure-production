@@ -83,7 +83,7 @@ const exactOrigin = z.string().transform((value, context) => {
             !['', '/'].includes(url.pathname) || url.hostname.includes('*')) throw new Error('Invalid origin');
         return url.protocol === 'capacitor:' ? `${url.protocol}//${url.host}` : url.origin;
     } catch {
-        context.addIssue({ code: z.ZodIssueCode.custom, message: 'Expected an exact HTTPS or explicit local-client origin' });
+        context.addIssue({ code: 'custom', message: 'Expected an exact HTTPS or explicit local-client origin' });
         return z.NEVER;
     }
 });
@@ -146,7 +146,7 @@ export const STRIPE_HANDLER_API_VERSION = '2023-10-16';
 export function getStripeSettings() {
     return z.object({
         apiVersion: z.literal(STRIPE_HANDLER_API_VERSION, {
-            errorMap: () => ({ message: `STRIPE_API_VERSION must be ${STRIPE_HANDLER_API_VERSION} (the version the handlers are written for)` }),
+            error: `STRIPE_API_VERSION must be ${STRIPE_HANDLER_API_VERSION} (the version the handlers are written for)`,
         }),
         host: z.string().regex(/^[a-z0-9]+(?:[.-][a-z0-9]+)*$/),
         timeoutMs: z.coerce.number().int().positive(),
@@ -197,6 +197,15 @@ export function getBookingRateLimitSettings() {
         createPerMinute: setting('BOOKING_CREATE_RATE_LIMIT_PER_MINUTE'),
         paymentPerMinute: setting('BOOKING_PAYMENT_RATE_LIMIT_PER_MINUTE'),
     });
+}
+
+/** Settings an approved erasure needs at the payment provider: missing ones stop the start, not the erasure. */
+export function getErasureStartupSettings() {
+    return {
+        subscriptionsTable: requiredResourceName('TABLE_SUBSCRIPTIONS'),
+        subscriptionKeyPath: setting('SUBSCRIPTION_STRIPE_PARAMETER_PATH'),
+        billingKeyPath: setting('BILLING_STRIPE_PARAMETER_PATH'),
+    };
 }
 
 export const BOOKING_STARTUP_ENV_NAMES = ['TABLE_PATIENTS', 'TABLE_TRANSACTIONS', 'TABLE_SUBSCRIPTIONS',
@@ -347,7 +356,12 @@ export interface AssistantSettings {
     limits: Record<string, { messages: number; tokens: number }>;
     messageMaxLength: number;
     historyMessages: number;
+    /** Longest earlier message put into a prompt. */
+    historyItemMaxLength: number;
     knowledgeMaxEntries: number;
+    /** The optional retrieval service. Off by default: turn it on only after its content was reviewed and holds nothing but approved health texts. */
+    libraryEnabled: boolean;
+    libraryMaxLength: number;
     retrievalTimeoutMs: number;
     cacheTtlSeconds: number;
     sessionTtlDays: number;
@@ -358,6 +372,8 @@ export interface AssistantSettings {
 export function getAssistantSettings(): AssistantSettings {
     const enabled = requiredEnv('ASSISTANT_ENABLED');
     if (enabled !== 'true' && enabled !== 'false') throw new Error('Invalid configuration: ASSISTANT_ENABLED');
+    const library = requiredEnv('ASSISTANT_LIBRARY_ENABLED');
+    if (library !== 'true' && library !== 'false') throw new Error('Invalid configuration: ASSISTANT_LIBRARY_ENABLED');
     const limits: AssistantSettings['limits'] = {};
     for (const entry of requiredEnv('ASSISTANT_PLAN_LIMITS').split(';')) {
         const match = /^\s*([a-z]+):([1-9]\d{0,5}):([1-9]\d{0,8})\s*$/.exec(entry);
@@ -369,7 +385,10 @@ export function getAssistantSettings(): AssistantSettings {
         enabled: enabled === 'true', limits,
         messageMaxLength: requiredPositiveInteger('ASSISTANT_MESSAGE_MAX_LENGTH'),
         historyMessages: requiredPositiveInteger('ASSISTANT_HISTORY_MESSAGES'),
+        historyItemMaxLength: requiredPositiveInteger('ASSISTANT_HISTORY_ITEM_MAX_LENGTH'),
         knowledgeMaxEntries: requiredPositiveInteger('ASSISTANT_KNOWLEDGE_MAX_ENTRIES'),
+        libraryEnabled: library === 'true',
+        libraryMaxLength: requiredPositiveInteger('ASSISTANT_LIBRARY_MAX_LENGTH'),
         retrievalTimeoutMs: requiredPositiveInteger('ASSISTANT_RETRIEVAL_TIMEOUT_MS'),
         cacheTtlSeconds: requiredPositiveInteger('ASSISTANT_CACHE_TTL_SECONDS'),
         sessionTtlDays: requiredPositiveInteger('ASSISTANT_SESSION_TTL_DAYS'),
@@ -422,3 +441,7 @@ export const TABLE_NAMES = {
         return requiredResourceName("TABLE_INVENTORY");
     },
 } as const;
+
+/** The bucket of a region: the EU one is the configured name with "-eu", unless the setting already names it. */
+export const regionalBucket = (name: string, region: string): string =>
+    region.toUpperCase() === 'EU' && !name.endsWith('-eu') ? `${name}-eu` : name;

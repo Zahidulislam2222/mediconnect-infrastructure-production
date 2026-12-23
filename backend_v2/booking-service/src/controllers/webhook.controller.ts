@@ -858,6 +858,7 @@ async function handleRefundUpdated(refund: Stripe.Refund, regionalDb: ReturnType
                 ConditionExpression: 'refundId = :id AND refundStatus = :pending', ExpressionAttributeValues: values,
             } },
         ] }));
+        await writeAuditLog('SYSTEM', refund.metadata.patientId || 'UNKNOWN', 'REFUND_COMPLETED', `Refund issued for appointment ${appointmentId}`, { region });
     } catch (error) {
         const codes = cancellationCodes(error);
         if (!codes.length || codes.some(code => !['None', 'ConditionalCheckFailed'].includes(code))) throw error;
@@ -1324,8 +1325,11 @@ async function handleSubscriptionCreated(subscription: Stripe.Subscription, regi
     // Only a cancelled subscription is replaced, and only by one that started later (an old `created` event delivered late
     // must not win). Its stored cycle end does not matter: a cancelled row gives no benefits, and after a renewal that was
     // never paid that date lies a month ahead, which used to refuse a patient who had just paid for a new subscription.
-    if (existing && (existing.status !== SubscriptionStatus.CANCELLED || !Number.isFinite(Date.parse(existing.cycleStart)) ||
-        Date.parse(cycleStart) < Date.parse(existing.cycleStart))) throw new Error('Subscription replacement requires reconciliation');
+    // One that was never paid gives no benefits either: creating this one cancelled it at Stripe, and that event may still
+    // be on its way. It must have started strictly earlier, because two unpaid ones say nothing else about their order.
+    const neverPaid = existing?.status === SubscriptionStatus.INCOMPLETE && existing.benefitsPendingInvoice === true;
+    if (existing && ((existing.status !== SubscriptionStatus.CANCELLED && !neverPaid) || !Number.isFinite(Date.parse(existing.cycleStart)) ||
+        Date.parse(cycleStart) < Date.parse(existing.cycleStart) + (neverPaid ? 1 : 0))) throw new Error('Subscription replacement requires reconciliation');
 
     try { await regionalDb.send(new TransactWriteCommand({ TransactItems: [
         { ConditionCheck: eventClaimCondition(fence.eventId, fence.token) },
@@ -1333,7 +1337,8 @@ async function handleSubscriptionCreated(subscription: Stripe.Subscription, regi
         TableName: subscriptionsTable(),
         // T8-36: a replacement keeps the patient's dispute state (an unresolved dispute still blocks the new plan's
         // benefits); the dispute timestamps fence it against a dispute event landing between the read and this write.
-        ConditionExpression: existing ? 'stripeSubscriptionId = :previous AND #status = :cancelled AND cycleEnd = :previousEnd'
+        ConditionExpression: existing ? 'stripeSubscriptionId = :previous AND #status = :previousStatus AND cycleEnd = :previousEnd'
+            + (neverPaid ? ' AND benefitsPendingInvoice = :neverPaid' : '')
             + ` AND ${existing.disputedAt === undefined ? 'attribute_not_exists(disputedAt)' : 'disputedAt = :previousDisputedAt'}`
             + ` AND ${existing.disputeResolvedAt === undefined ? 'attribute_not_exists(disputeResolvedAt)' : 'disputeResolvedAt = :previousResolvedAt'}`
             + ` AND ${existing.disputeFrozen === undefined ? 'attribute_not_exists(disputeFrozen)' : 'disputeFrozen = :previousFrozen'}`
@@ -1342,7 +1347,8 @@ async function handleSubscriptionCreated(subscription: Stripe.Subscription, regi
             + ` AND ${existing.adminFrozenAt === undefined ? 'attribute_not_exists(adminFrozenAt)' : 'adminFrozenAt = :previousAdminFrozenAt'}`
             : 'attribute_not_exists(patientId)',
         ...(existing ? { ExpressionAttributeNames: { '#status': 'status' }, ExpressionAttributeValues: {
-            ':previous': existing.stripeSubscriptionId, ':cancelled': SubscriptionStatus.CANCELLED, ':previousEnd': existing.cycleEnd,
+            ':previous': existing.stripeSubscriptionId, ':previousStatus': existing.status, ':previousEnd': existing.cycleEnd,
+            ...(neverPaid ? { ':neverPaid': true } : {}),
             ...(existing.disputedAt === undefined ? {} : { ':previousDisputedAt': existing.disputedAt }),
             ...(existing.disputeResolvedAt === undefined ? {} : { ':previousResolvedAt': existing.disputeResolvedAt }),
             ...(existing.disputeFrozen === undefined ? {} : { ':previousFrozen': existing.disputeFrozen }),

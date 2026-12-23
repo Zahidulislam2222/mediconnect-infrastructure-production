@@ -54,6 +54,6 @@ export const uploadDicom = async (req: Request, res: Response) => {
 
         res.status(200).json({ message: "Scan processed successfully", resource: data.fhirResource });
     } catch (err: any) {
-        res.status(500).json({ error: "Failed to process DICOM", details: err.message });
+        res.status(500).json({ error: "Failed to process DICOM" });
     }
 };

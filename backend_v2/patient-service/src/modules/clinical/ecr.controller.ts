@@ -257,18 +257,14 @@ export const getECR = async (req: Request, res: Response) => {
         const db = getRegionalClient(region);
 
         // Scan for the report (reportId is SK, we need to find it)
-        const { Items = [] } = await db.send(new ScanCommand({
-            TableName: TABLE,
-            FilterExpression: 'reportId = :rid',
-            ExpressionAttributeValues: { ':rid': reportId },
-            Limit: 1,
-        }));
-
-        if (Items.length === 0) {
-            return res.status(404).json({ error: 'eCR report not found' });
-        }
-
-        const report = Items[0] as any;
+        // A Limit would be applied before the filter, so every page is read until the report is found.
+        let report: any, ExclusiveStartKey: Record<string, unknown> | undefined;
+        do {
+            const page: any = await db.send(new ScanCommand({ TableName: TABLE, FilterExpression: 'reportId = :rid', ExpressionAttributeValues: { ':rid': reportId }, ExclusiveStartKey }));
+            report = page.Items?.[0];
+            ExclusiveStartKey = page.LastEvaluatedKey;
+        } while (!report && ExclusiveStartKey);
+        if (!report) return res.status(404).json({ error: 'eCR report not found' });
 
         // Authorization: only the author or the patient can view
         if (user.id !== report.authorId && user.id !== report.patientId && !user.isAdmin) {

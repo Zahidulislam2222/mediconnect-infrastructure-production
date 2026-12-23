@@ -40,6 +40,7 @@ const cds = doctorRequire('./dist/doctor-service/src/modules/clinical/cds-hooks.
 const ehr = doctorRequire('./dist/doctor-service/src/modules/clinical/ehr.controller.js');
 const imaging = doctorRequire('./dist/doctor-service/src/modules/clinical/imaging.controller.js');
 const doctorController = doctorRequire('./dist/doctor-service/src/controllers/doctor.controller.js');
+const erasureRetry = doctorRequire('./dist/doctor-service/src/controllers/erasure-retry.controller.js');
 const { GoogleAuth } = doctorRequire('google-auth-library');
 const analyticsSink = doctorRequire('./dist/shared/analytics-sink.js');
 const eventBus = doctorRequire('./dist/shared/event-bus.js');
@@ -85,8 +86,12 @@ function matches(expression, values = {}, names = {}, row) {
     const exists = raw.trim().match(/^\(*attribute_(not_)?exists\(\s*([#\w.]+)\s*\)\)*$/);
     const term = strip(raw);
     if (exists) return (row[names[exists[2]] ?? exists[2]] === undefined) === Boolean(exists[1]);
-    const less = term.match(/^([#\w.]+)\s*<\s*(:\w+)$/);
-    if (less) return row[names[less[1]] ?? less[1]] < values[less[2]];
+    const size = raw.trim().match(/^size\(\s*([#\w.]+)\s*\)\s*>\s*(:\w+)$/);
+    if (size) return (row[names[size[1]] ?? size[1]]?.length ?? -1) > values[size[2]];
+    const starts = raw.trim().match(/^begins_with\(\s*([#\w.]+)\s*,\s*(:\w+)\s*\)$/);
+    if (starts) return String(row[names[starts[1]] ?? starts[1]] ?? '').startsWith(values[starts[2]]);
+    const order = term.match(/^([#\w.]+)\s*([<>])\s*(:\w+)$/);
+    if (order) { const actual = row[names[order[1]] ?? order[1]]; return order[2] === '<' ? actual < values[order[3]] : actual > values[order[3]]; }
     const found = term.match(/^([#\w.]+)\s*(=|<>)\s*(:\w+)$/);
     if (!found) throw new Error('test fake cannot evaluate: ' + raw);
     const equal = row[names[found[1]] ?? found[1]] === values[found[3]];
@@ -116,9 +121,29 @@ function checkPlaceholders(input) {
   }
 }
 
+/** Real DynamoDB writes all of a request or nothing (T8-70): on any error the touched tables are put back. */
 function execute(command) {
-  const kind = command.constructor.name;
-  const input = command.input;
+  const { input } = command, items = command.constructor.name === 'TransactWriteCommand' ? input.TransactItems.map(item => Object.entries(item)[0]) : undefined;
+  const touched = (items ? items.map(([, spec]) => spec.TableName) : [input.TableName]).filter(Boolean);
+  const before = new Map(touched.map(name => [name, rowsOf(name).map(row => [row, clone(row)])]));
+  try {
+    if (!items) return executeOne(command.constructor.name, input);
+    const CancellationReasons = items.map(([kind, spec]) => {
+      try { executeOne(kind === 'ConditionCheck' ? kind : `${kind}Command`, spec); return { Code: 'None' }; }
+      catch (error) { if (error.name !== 'ConditionalCheckFailedException') throw error; return { Code: 'ConditionalCheckFailed' }; }
+    });
+    if (CancellationReasons.some(({ Code }) => Code !== 'None')) throw Object.assign(dynamoError('TransactionCanceledException', 'Transaction cancelled'), { CancellationReasons });
+    return {};
+  } catch (error) {
+    // A failed condition of a single write has changed nothing (and a hook may have written as another caller by then).
+    if (error.name !== 'ConditionalCheckFailedException') for (const [name, rows] of before) {
+      for (const [row, content] of rows) { for (const field of Object.keys(row)) delete row[field]; Object.assign(row, content); } // same objects: tests hold them
+      rowsOf(name).splice(0, Infinity, ...rows.map(([row]) => row));
+    }
+    throw error;
+  }
+}
+function executeOne(kind, input) {
   if (kind !== 'BatchWriteCommand') checkPlaceholders(input);
   if (kind === 'BatchWriteCommand') {
     for (const [name, requests] of Object.entries(input.RequestItems)) {
@@ -171,6 +196,13 @@ function execute(command) {
       LastEvaluatedKey: last,
     };
   }
+  if (kind === 'ConditionCheck' || kind === 'DeleteCommand') {
+    assertKey(input.TableName, input.Key);
+    const index = rows.findIndex(row => sameKey(schema, row, input.Key));
+    if (!matches(input.ConditionExpression, input.ExpressionAttributeValues, input.ExpressionAttributeNames, rows[index] ?? {})) throw dynamoError('ConditionalCheckFailedException', 'The conditional request failed');
+    if (kind === 'DeleteCommand' && index >= 0) rows.splice(index, 1);
+    return {};
+  }
   if (kind === 'UpdateCommand') {
     assertKey(input.TableName, input.Key);
     beforeUpdate?.(input);
@@ -196,6 +228,10 @@ function execute(command) {
     };
     const clauses = [...input.UpdateExpression.matchAll(/\b(SET|REMOVE)\s+([\s\S]*?)(?=\s+(?:SET|REMOVE)\s|$)/gi)];
     if (clauses.length === 0) throw new Error('test fake cannot evaluate update: ' + input.UpdateExpression);
+    const written = clauses.flatMap(([, , body]) => body.split(/,\s*/).map(part => pathOf(part.split('=')[0]).join('.')));
+    for (const [i, one] of written.entries()) for (const other of written.slice(i + 1)) {
+      if (`${one}.`.startsWith(`${other}.`) || `${other}.`.startsWith(`${one}.`)) throw dynamoError('ValidationException', `Two document paths overlap with each other: ${one}, ${other}`);
+    }
     for (const [, keyword, body] of clauses) {
       for (const part of body.split(/,\s*/)) {
         if (keyword.toUpperCase() === 'REMOVE') {
@@ -706,6 +742,21 @@ test('doctor erasure: missing files are skipped, one failing photo does not stop
   assert.ok(row.erasureIncompleteSteps.includes('Biometric photo deletion failed'), 'the denied deletion is recorded for retry');
   assert.equal(row.erasureIncompleteSteps.includes('Credential retention tagging failed'), false, 'a never-uploaded ID card is not a failure');
   assert.equal(row.identitySelfieKey, null, 'T8-60: the selfie key is cleared with the other personal fields');
+
+  // T8-47: an administrator repeats the failed steps; the photo keys the first write cleared are still known.
+  const officer = app([['get', '/doctors/erasures/incomplete', erasureRetry.listIncompleteErasures], ['post', '/doctors/erasures/:id/retry', erasureRetry.retryDoctorErasure]]);
+  assert.equal((await call(officer, 'POST', `/doctors/erasures/${DOCTOR}/retry`, ADMIN, {})).status, 409, 'not while the first run may still be going');
+  row.erasureStartedAt -= 60 * 60_000;
+  const listed = (await call(officer, 'GET', '/doctors/erasures/incomplete', ADMIN)).body.erasures.find(entry => entry.doctorId === DOCTOR);
+  assert.ok(listed.steps.includes('Biometric photo deletion failed'));
+  present.delete(`doctor/${DOCTOR}/profile_picture.png`); present.delete(`doctor/${DOCTOR}/selfie_verified.jpg`); files.length = 0; outbound.length = 0;
+  const retried = await call(officer, 'POST', `/doctors/erasures/${DOCTOR}/retry`, ADMIN, {});
+  assert.equal(retried.status, 200, JSON.stringify(retried.body));
+  assert.equal(retried.body.incompleteSteps.includes('Biometric photo deletion failed'), false);
+  assert.ok(files.some(([kind, key]) => kind === 'DeleteObjectCommand' && key === `doctor/${DOCTOR}/uploaded-photo.webp`), 'the stored upload is tried again');
+  assert.equal(outbound.includes('SendEmailCommand'), false, 'no second closing mail');
+  assert.equal((await call(officer, 'POST', `/doctors/erasures/${TARGET}/retry`, ADMIN, {})).body.error, 'NOTHING_TO_RETRY', 'never erases a doctor who asked for nothing');
+  assert.equal(rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(candidate => candidate.doctorId === TARGET).verificationStatus, 'APPROVED');
 });
 
 // Phase 4 review #1: the photo sweep never deletes a legal record, even when the stored avatar names one, and a doctor
@@ -733,7 +784,7 @@ test('doctor erasure keeps the ID card and diploma even when the avatar names th
 });
 
 // Phase 4 review #6: a suspended doctor stays suspended until an admin reactivates them.
-test('a suspended doctor cannot leave suspension by an identity change, a diploma upload or an officer approval', async () => {
+test('a suspended doctor cannot leave suspension by an identity change or a diploma upload', async () => {
   const doctor = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(row => row.doctorId === DOCTOR);
   Object.assign(doctor, { verificationStatus: 'SUSPENDED', suspendedBy: 'admin-1', specialization: 'General Practice',
     resource: { resourceType: 'Practitioner', id: DOCTOR } });
@@ -742,17 +793,12 @@ test('a suspended doctor cannot leave suspension by an identity change, a diplom
   const server = app([
     ['put', '/doctors/:id', doctorController.updateDoctor],
     ['post', '/doctors/:id/verify-diploma', doctorController.verifyDiploma],
-    ['post', '/doctors/:id/officer-approve', doctorController.approveDoctorByOfficer],
   ]);
   const change = await call(server, 'PUT', `/doctors/${DOCTOR}`, DOCTOR, { specialization: 'Cardiology' });
   assert.equal(change.status, 409, JSON.stringify(change.body));
   const diploma = await call(server, 'POST', `/doctors/${DOCTOR}/verify-diploma`, DOCTOR, { s3Key: `doctor/${DOCTOR}/diploma.pdf`, bucketName: process.env.BUCKET_NAME, expectedName: 'Mehz' });
   assert.equal(diploma.status, 409, JSON.stringify(diploma.body));
   assert.equal(TextractClient.prototype.send.mock.callCount(), 0, 'review 2 #3: no paid document analysis for a suspended doctor');
-  const approval = await call(server, 'POST', `/doctors/${DOCTOR}/officer-approve`, ADMIN, {});
-  assert.equal(approval.status, 409, JSON.stringify(approval.body));
-  const notAdmin = await call(server, 'POST', `/doctors/${DOCTOR}/officer-approve`, STRANGER, {});
-  assert.equal(notAdmin.status, 403, 'review 2 #6: only an administrator may approve credentials');
   assert.equal(doctor.verificationStatus, 'SUSPENDED');
   assert.equal(doctor.specialization, 'General Practice');
   const bio = await call(server, 'PUT', `/doctors/${DOCTOR}`, DOCTOR, { bio: 'Still allowed' });
@@ -790,8 +836,7 @@ test('review 2: own-folder photo only, approved closure kept, own diploma only, 
 
   for (const body of [{ s3Key: `doctor/${TARGET}/diploma.pdf`, bucketName: process.env.BUCKET_NAME },
     { s3Key: `doctor/${DOCTOR}/diploma.pdf`, bucketName: 'some-other-bucket' },
-    { s3Key: `doctor/${DOCTOR}/id_card.jpg`, bucketName: process.env.BUCKET_NAME },
-    { s3Key: `doctor/${DOCTOR}/diploma.pdf`, bucketName: process.env.BUCKET_NAME, expectedName: 42 }]) {
+    { s3Key: `doctor/${DOCTOR}/id_card.jpg`, bucketName: process.env.BUCKET_NAME }]) {
     const refused = await call(server, 'POST', `/doctors/${DOCTOR}/verify-diploma`, DOCTOR, { expectedName: 'Mehz', ...body });
     assert.equal(refused.status, 400, `${JSON.stringify(body)}: ${JSON.stringify(refused.body)}`);
   }
@@ -857,14 +902,16 @@ test('review 3: stored photo of another user is not signed; closure write fenced
   const diploma = (body, region) => call(server, 'POST', `/doctors/${DOCTOR}/verify-diploma`, DOCTOR,
     { s3Key: `doctor/${DOCTOR}/diploma.pdf`, bucketName: process.env.BUCKET_NAME, expectedName: 'Mehz', ...body }, region);
   gets.length = 0;
-  const otherName = await diploma({ expectedName: ' Zed Example' });
+  doctor.name = 'enc: Zed Example';
+  const otherName = await diploma({ expectedName: 'Mehz' });
   assert.equal(otherName.status, 200, JSON.stringify(otherName.body));
-  assert.equal(otherName.body.verified, false, 'a leading space no longer makes the name match any document');
+  assert.equal(otherName.body.verified, false, 'the stored profile name counts, whatever name the client sends');
   assert.equal(doctor.verificationStatus, 'REJECTED_AUTO');
   assert.equal(gets.find(input => input.TableName === LIVE.DYNAMO_TABLE_DOCTORS).ConsistentRead, true,
     'the suspension check before the paid analysis reads current state');
   Object.assign(doctor, { verificationStatus: 'APPROVED' });
-  const named = await diploma({ expectedName: '  mehz Example ' });
+  doctor.name = 'enc:Dr. mehz Example';
+  const named = await diploma({ expectedName: 'Somebody Else' });
   assert.equal(named.body.verified, true, JSON.stringify(named.body));
   assert.equal(doctor.verificationStatus, 'PENDING_OFFICER_APPROVAL');
 
@@ -981,7 +1028,7 @@ test('doctor erasure without its restart-window setting fails before any change'
 test('doctor-service refuses to start without a valid erasure restart window or its crypto and signing settings (startup check, reviews 6-7)', () => {
   const { assertDoctorStartupSettings } = doctorRequire('./dist/doctor-service/src/startup-settings.js');
   const names = ['DOCTOR_ERASURE_STALE_MINUTES', 'PHI_DATA_KEY_PARAMETER', 'PRESCRIPTION_SIGNING_KEY_PARAMETER', 'PRESCRIPTION_VERIFY_KEYS_PARAMETER',
-    'EHR_UPLOAD_MAX_BYTES', 'EHR_UPLOAD_CONTENT_TYPES'];
+    'EHR_UPLOAD_MAX_BYTES', 'EHR_UPLOAD_CONTENT_TYPES', 'DOCTOR_REVIEW_LINK_SECONDS'];
   const saved = Object.fromEntries(names.map(name => [name, process.env[name]]));
   const restore = () => {
     for (const name of names) {
@@ -1049,7 +1096,7 @@ test('doctor profile: others see only the public card of an approved doctor; the
     assert.equal(seen.body.avatar, null, `${path}: no doctor photo is public, clients show initials (T8-60)`);
     assert.doesNotMatch(JSON.stringify(seen.body), secrets, `${path}: no private doctor data for another user`);
     assert.equal(seen.body.name, 'Mehz');
-    assert.equal(seen.body.practitionerRole.specialty[0].coding[0].display, 'Cardiology');
+    assert.deepEqual(seen.body.practitionerRole.specialty, [{ text: 'Cardiology' }], 'no made-up SNOMED code (T8-33)');
     assert.deepEqual(seen.body.practitionerRole.availableTime, [
       { daysOfWeek: ['mon'], availableStartTime: '09:00:00', availableEndTime: '17:00:00' },
       { daysOfWeek: ['thu'], availableStartTime: '10:00:00', availableEndTime: '12:00:00' }],
@@ -1143,7 +1190,6 @@ test('erased doctor: no write lands on the erased row; a missing doctor gets no 
     ['post', '/doctors/:id/verify-identity', doctorController.verifyDoctorIdentity],
     ['post', '/doctors/:id/verify-diploma', doctorController.verifyDiploma],
     ['post', '/doctors/:id/request-closure', doctorController.requestDoctorClosure],
-    ['post', '/doctors/:id/officer-approve', doctorController.approveDoctorByOfficer],
     ['get', '/doctors/auth/google/callback', doctorController.googleCallback],
     ['delete', '/doctors/:id/calendar', doctorController.disconnectGoogleCalendar],
   ]);
@@ -1161,8 +1207,6 @@ test('erased doctor: no write lands on the erased row; a missing doctor gets no 
       const answer = await call(server, method, path, DOCTOR, body);
       assert.equal(answer.status, status, `${label} ${method} ${path}: refused for an erased doctor (${JSON.stringify(answer.body)})`);
     }
-    const approval = await call(server, 'POST', `/doctors/${DOCTOR}/officer-approve`, ADMIN, {});
-    assert.equal(approval.status, 404, `${label}: an erased doctor cannot be approved back into the booking list`);
   };
   await refuseAll('DELETED:');
   // An older erasure may have left status DELETED without the marker: reads still refuse it.
@@ -1338,7 +1382,6 @@ test('a doctor who is not erased: every guarded write still succeeds and lands (
     ['put', '/doctors/:id/schedule', doctorController.updateSchedule],
     ['post', '/doctors/:id/verify-identity', doctorController.verifyDoctorIdentity],
     ['post', '/doctors/:id/verify-diploma', doctorController.verifyDiploma],
-    ['post', '/doctors/:id/officer-approve', doctorController.approveDoctorByOfficer],
     ['get', '/doctors/auth/google/callback', doctorController.googleCallback],
     ['delete', '/doctors/:id/calendar', doctorController.disconnectGoogleCalendar],
     ['post', '/doctors/:id/request-closure', doctorController.requestDoctorClosure],
@@ -1362,10 +1405,8 @@ test('a doctor who is not erased: every guarded write still succeeds and lands (
   assert.equal(doctor.verificationStatus, 'PENDING_OFFICER_APPROVAL');
   assert.equal(doctor.diplomaUrl, `s3://${process.env.BUCKET_NAME}/doctor/test-doctor/diploma.pdf`);
 
-  const approval = await call(server, 'POST', `/doctors/${DOCTOR}/officer-approve`, ADMIN, {});
-  assert.equal(approval.status, 200, JSON.stringify(approval.body));
-  assert.equal(doctor.verificationStatus, 'APPROVED');
-  assert.equal(doctor.resource.active, true);
+  // The approval itself (administrator, credential_review_http_test.mjs).
+  Object.assign(doctor, { verificationStatus: 'APPROVED' }); doctor.resource.active = true;
 
   const state = jwt.sign({ doctorId: DOCTOR, region: 'US' }, process.env.GOOGLE_CLIENT_SECRET);
   const listener = server.listen(0, '127.0.0.1'); await once(listener, 'listening');

@@ -8,6 +8,7 @@
  */
 
 import { Request, Response, NextFunction } from 'express';
+import { hasRole } from '../../../shared/roles';
 import { CognitoJwtVerifier } from "aws-jwt-verify";
 import { COGNITO_CONFIG } from '../../../shared/aws-config';
 import { writeAuditLog } from "../../../shared/audit";
@@ -51,9 +52,9 @@ export const authMiddleware = async (req: Request, res: Response, next: NextFunc
         req.headers['x-user-region'] = region;
 
         const groups = (payload['cognito:groups'] as string[]) || [];
-        const isDoctor = groups.some((g: string) => g.toLowerCase() === 'doctor' || g.toLowerCase() === 'doctors');
-        const isStaff = groups.some((g: string) => g.toLowerCase() === 'staff');
-        const isAdmin = groups.some((g: string) => g.toLowerCase() === 'admin');
+        const isDoctor = hasRole(groups, 'doctor');
+        const isStaff = hasRole(groups, 'staff');
+        const isAdmin = hasRole(groups, 'admin');
 
         (req as any).user = {
             id: payload.sub,

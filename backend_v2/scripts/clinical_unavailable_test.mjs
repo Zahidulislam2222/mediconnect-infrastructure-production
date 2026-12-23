@@ -62,7 +62,8 @@ test('real local HTTP controller returns503 with no report or persistence on una
         method: 'POST', headers: { 'Content-Type': 'application/json', 'x-user-region': 'EU' }, body: JSON.stringify({ text: 'Synthetic symptoms' }),
       });
       assert.equal(response.status, 503);
-      assert.deepEqual(await response.json(), { success: false, status: 'unavailable', code: 'AI_ASSESSMENT_UNAVAILABLE' });
+      assert.deepEqual(await response.json(), { success: false, status: 'unavailable', code: 'AI_ASSESSMENT_UNAVAILABLE',
+        message: 'If this may be an emergency, or you are thinking about harming yourself, call 112 now.' });
     }
   } finally {
     server.closeAllConnections(); // keep-alive sockets would hold server.close() open (review 3 #7)

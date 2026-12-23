@@ -37,7 +37,7 @@ test('an allowlisted type with its size gets a link that signs both', async () =
   assert.match(audits[0][3], /^Object: [0-9a-f-]{36} \(application\/pdf\)$/);
   assert.doesNotMatch(JSON.stringify(audits), /lab|result/);
   assert.deepEqual(signed(body.uploadUrl).sort(), ['content-length', 'content-type', 'host']);
-  assert.match(body.s3Key, /^test-patient\/[0-9a-f-]{36}-lab_result__1_\.pdf$/, 'the file name is reduced to safe characters');
+  assert.match(body.s3Key, /^test-patient\/[0-9a-f-]{36}$/, 'the key holds nothing from the file name');
 });
 
 test('without a size (current hub) the type is still signed', async () => {

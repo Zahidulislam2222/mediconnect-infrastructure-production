@@ -250,6 +250,26 @@ test('refund.failed without any MediConnect marker is acknowledged and changes n
   } finally { mock.restoreAll(); }
 });
 
+// T8-39: the refund of a booking that could not be stored is created without metadata, so only its PaymentIntent says
+// whose it is. The money is still ours to return: the failure must reach a person, not be acknowledged as foreign.
+test('a failed compensation refund without metadata is found through its PaymentIntent and handed to a person', async () => {
+  try {
+    const h = harness({ withoutRefundRow: true });
+    const provider = require('./dist/booking-service/src/providers/stripe.js');
+    provider.createStripeClient.mock.mockImplementation(key => {
+      const client = new Stripe(key);
+      client.paymentIntents.retrieve = async id => ({ id, metadata: { billId: 'test-bill', patientId: 'test-patient', doctorId: 'test-doctor', region: 'EU' }, invoice: null });
+      return client;
+    });
+    const response = await h.deliver('refund.failed', failedRefund({ metadata: {} }));
+    assert.equal(response.status, 200); assert.doesNotMatch(response.body, /ignored/);
+    assert.ok(h.effects.errors.mock.calls.some(call => /re_test_1 failed.*manual refund follow-up required/.test(String(call.arguments[0]))));
+    assert.deepEqual(revenueRows(h).map(({ billId, amount, status }) => ({ billId, amount, status })), [{ billId: 'test-bill', amount: 50, status: 'REFUND_FAILED' }]);
+    assert.equal(h.apt().refundStatus, 'ISSUED', 'no appointment is named, so none is changed'); assert.deepEqual([...new Set(h.regions)], ['EU']);
+    // The other region's endpoint receives the same event on the shared account: covered by webhook_routing_test (OTHER_REGION).
+  } finally { mock.restoreAll(); }
+});
+
 test('refund.failed without a patient email still records the manual refund and logs the missed notice', async () => {
   try {
     const h = harness({ withoutPatientEmail: true });

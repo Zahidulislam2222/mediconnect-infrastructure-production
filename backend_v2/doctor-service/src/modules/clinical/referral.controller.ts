@@ -14,6 +14,7 @@ import { validateUSCore } from '../../../../shared/us-core-profiles';
 import { setting } from '../../../../shared/settings';
 import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
 import { isPatientRecordOpen } from '../../../../shared/patient-access';
+import { isApprovedDoctor } from '../../../../shared/emergency-access';
 import { safeError } from '../../../../shared/logger';
 import { decryptPHI } from '../../../../shared/kms-crypto';
 
@@ -28,15 +29,6 @@ async function doctorDisplayName(db: ReturnType<typeof getRegionalClient>, docto
     if (!doctor?.name) return '';
     const { name } = await decryptPHI({ name: doctor.name }, region);
     return name ? `Dr. ${String(name).replace(/^Dr\.?\s+/i, '')}` : '';
-}
-
-/** True only for a doctor whose registration is currently APPROVED (strongly consistent read). */
-async function isApprovedDoctor(db: ReturnType<typeof getRegionalClient>, doctorId: unknown): Promise<boolean> {
-    if (typeof doctorId !== 'string' || !doctorId) return false;
-    const { Item } = await db.send(new GetCommand({
-        TableName: TABLE_DOCTORS, Key: { doctorId }, ProjectionExpression: 'verificationStatus', ConsistentRead: true,
-    }));
-    return Item?.verificationStatus === 'APPROVED';
 }
 
 const extractRegion = (req: Request): string => requestJurisdiction(req);
@@ -128,7 +120,7 @@ export const createReferral = async (req: Request, res: Response) => {
             });
         }
 
-        if (targetDoctorId && !await isApprovedDoctor(db, targetDoctorId)) {
+        if (targetDoctorId && !await isApprovedDoctor(region, targetDoctorId)) {
             return res.status(400).json({ error: 'The receiving doctor is not an approved doctor' });
         }
 
@@ -226,7 +218,7 @@ export const getIncomingReferrals = async (req: Request, res: Response) => {
         const region = extractRegion(req);
         const db = getRegionalClient(region);
         // Referrals carry patient identifiers and clinical notes: only a currently approved doctor sees theirs.
-        if (!user?.isDoctor || !await isApprovedDoctor(db, user.id)) {
+        if (!user?.isDoctor || !await isApprovedDoctor(region, user.id)) {
             return res.status(403).json({ error: 'Only approved doctors can view incoming referrals' });
         }
 
@@ -274,7 +266,7 @@ export const updateReferral = async (req: Request, res: Response) => {
         if (!user?.isDoctor) return res.status(403).json({ error: 'Only doctors can update referrals' });
         // The referring and the receiving doctor may act on the referral while approved; the receiving doctor has no
         // care link until the patient books, so any other doctor needs one (T8-45 review finding 4).
-        const isParty = [existing.requestingDoctorId, existing.targetDoctorId].includes(user.id) && await isApprovedDoctor(db, user.id);
+        const isParty = [existing.requestingDoctorId, existing.targetDoctorId].includes(user.id) && await isApprovedDoctor(region, user.id);
         if (!isParty && !await requirePatientClinicalAccess(req as any, res, existing.patientId)) return;
         if (isParty) {
             // The party shortcut replaces only the care link: the patient must still be verified and not being erased.
@@ -323,7 +315,7 @@ export const updateReferral = async (req: Request, res: Response) => {
             if (existing.requestingDoctorId !== user.id) {
                 return res.status(403).json({ error: 'Only the referring doctor can change the receiving doctor' });
             }
-            if (!await isApprovedDoctor(db, targetDoctorId)) {
+            if (!await isApprovedDoctor(region, targetDoctorId)) {
                 return res.status(400).json({ error: 'The receiving doctor is not an approved doctor' });
             }
             updates.push('targetDoctorId = :td');

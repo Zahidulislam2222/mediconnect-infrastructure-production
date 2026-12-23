@@ -7,7 +7,8 @@
 
 import { Router } from 'express';
 import { authMiddleware } from '../middleware/auth.middleware';
-import { sendMessage, getHistory, getUsage } from '../controllers/chatbot.controller';
+import { requireAssistantAccess } from '../middleware/verification.middleware';
+import { answerEmergencyFirst, sendMessage, getHistory, getUsage } from '../controllers/chatbot.controller';
 
 const router = Router();
 
@@ -15,9 +16,10 @@ const router = Router();
 router.use(authMiddleware);
 
 // Main chatbot endpoint
-router.post('/message', sendMessage);
+// The emergency check stands before the identity check: someone who has not uploaded a photo ID still gets the guidance.
+router.post('/message', answerEmergencyFirst, requireAssistantAccess, sendMessage);
 
-router.get('/history/:sessionId', getHistory);
-router.get('/usage', getUsage);
+router.get('/history/:sessionId', requireAssistantAccess, getHistory);
+router.get('/usage', requireAssistantAccess, getUsage);
 
 export default router;

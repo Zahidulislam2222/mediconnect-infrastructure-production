@@ -127,11 +127,11 @@ const CreateELRBody = z.object({
 });
 
 const InvokeCDSHookBody = z.object({
-    context: z.record(z.any()).refine(
+    context: z.record(z.string(), z.any()).refine(
         (val) => Object.keys(val).length > 0,
         { message: 'context object is required and must not be empty' }
     ),
-    prefetch: z.record(z.any()).optional(),
+    prefetch: z.record(z.string(), z.any()).optional(),
 });
 
 const CreateLabOrderBody = z.object({

@@ -68,7 +68,7 @@ test('payout review stays admin-only', async () => {
 // ── Review 2026-12-22 #10: hold from the visit, every page read, each appointment paid at most once, test keys only ──
 const DAY = 86_400_000;
 const at = days => new Date(Date.now() + days * DAY).toISOString().replace(/\.\d{3}Z$/, 'Z');
-const visit = (appointmentId, daysAgo, extra = {}) => ({ appointmentId, doctorId: 'doc-1', status: 'COMPLETED', amountPaid: 50, createdAt: at(-60), timeSlot: at(-daysAgo), ...extra });
+const visit = (appointmentId, daysAgo, extra = {}) => ({ appointmentId, doctorId: 'doc-1', status: 'COMPLETED', paymentStatus: 'paid', amountPaid: 50, createdAt: at(-60), timeSlot: at(-daysAgo), ...extra });
 
 /** DynamoDB double with one appointment per StatusIndex page; transactions check the claim condition for real. */
 function payoutHarness({ appointments, key = 'sk_test_double', transfer = () => ({ id: 'tr_test' }), account = 'acct_test', beforeClaim } = {}) {
@@ -82,10 +82,10 @@ function payoutHarness({ appointments, key = 'sk_test_double', transfer = () => 
   mock.method(aws, 'getRegionalClient', () => ({ send: async command => {
     const input = command.input, kind = command.constructor.name, v = input.ExpressionAttributeValues;
     if (input.IndexName === 'StatusIndex') {
-      assert.equal(input.FilterExpression, 'timeSlot <= :cutoff AND (attribute_not_exists(payoutProcessed) OR payoutProcessed = :false)');
+      assert.equal(input.FilterExpression, 'timeSlot <= :cutoff AND paymentStatus IN (:paid, :subscriptionFree) AND (attribute_not_exists(payoutProcessed) OR payoutProcessed = :false)');
       const all = [...rows.values()], index = input.ExclusiveStartKey?.index ?? 0, row = all[index];
       pages.push(index);
-      const match = row && row.createdAt <= v[':cutoff'] && row.timeSlot <= v[':cutoff'] && !row.payoutProcessed;
+      const match = row && row.createdAt <= v[':cutoff'] && row.timeSlot <= v[':cutoff'] && !row.payoutProcessed && [v[':paid'], v[':subscriptionFree']].includes(row.paymentStatus);
       return { Items: match ? [structuredClone(row)] : [], ...(index + 1 < all.length ? { LastEvaluatedKey: { index: index + 1 } } : {}) };
     }
     if (input.TableName === process.env.TABLE_DOCTORS) return { Items: [{ doctorId: v[':did'], tier: 'new', name: 'Dr Test', stripeConnectAccountId: account }] };
@@ -95,6 +95,7 @@ function payoutHarness({ appointments, key = 'sk_test_double', transfer = () => 
       const [{ Put: record }, ...claims] = input.TransactItems;
       const recordId = `${record.Item.doctorId}|${record.Item.periodEndPayoutId}`;
       const free = claims.every(({ Update: u }) => /attribute_not_exists\(payoutProcessed\) OR payoutProcessed = :false/.test(u.ConditionExpression)
+        && u.ConditionExpression.includes('paymentStatus IN (:paid, :subscriptionFree)') && ['paid', 'subscription_free'].includes(rows.get(u.Key.appointmentId).paymentStatus)
         && !rows.get(u.Key.appointmentId).payoutProcessed && rows.get(u.Key.appointmentId).status === 'COMPLETED');
       if (records.has(recordId) || !free) throw Object.assign(new Error('test cancelled'), { name: 'TransactionCanceledException' });
       records.set(recordId, structuredClone(record.Item));
@@ -185,5 +186,16 @@ test('payouts refuse a non-test Stripe key', async () => {
     const result = await h.execute();
     assert.equal(result.status, 503); assert.equal(result.body.error, 'PAYOUTS_UNAVAILABLE');
     assert.equal(h.transfers.length, 0); assert.equal(h.rows.get('apt-1').payoutProcessed, undefined);
+  } finally { mock.restoreAll(); }
+});
+
+test('a refunded visit is never paid out, also when the refund lands between the read and the claim', async () => {
+  try {
+    const h = payoutHarness({ appointments: [visit('apt-ok', 10), visit('apt-free', 10, { paymentStatus: 'subscription_free' }), visit('apt-refunded', 10, { paymentStatus: 'refunded' }), visit('apt-part', 10, { paymentStatus: 'partially_refunded' })] });
+    assert.deepEqual((await h.pending()).body.doctors.map(d => d.appointments), [['apt-ok', 'apt-free']]);
+  } finally { mock.restoreAll(); }
+  try {
+    const h = payoutHarness({ appointments: [visit('apt-1', 10)], beforeClaim: rows => { rows.get('apt-1').paymentStatus = 'refunded'; } });
+    assert.equal((await h.execute()).body.results[0].status, 'skipped'); assert.equal(h.transfers.length, 0);
   } finally { mock.restoreAll(); }
 });

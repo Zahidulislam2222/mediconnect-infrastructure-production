@@ -11,7 +11,7 @@ const hints = z.array(text).nonempty();
 const copySchema = z.object({
     system: z.array(z.string()).nonempty(), greeting: text,
     fixed: z.object({ en: fixed, de: fixed, fr: fixed, es: fixed }).strict(),
-    errors: z.object({ disabled: text, unavailable: text, invalid: text, tooLong: text, messages: text, messagesFree: z.string(), tokens: text }).strict(),
+    errors: z.object({ disabled: text, unavailable: text, identity: text, invalid: text, tooLong: text, messages: text, messagesFree: z.string(), tokens: text }).strict(),
     languageHints: z.object({ en: hints, de: hints, fr: hints, es: hints }).strict(),
 }).strict();
 
@@ -27,7 +27,7 @@ const knowledgeSchema = z.object({
     }).strict()).nonempty(),
 }).strict().superRefine((knowledge, context) => {
     const ids = knowledge.entries.map(entry => entry.id);
-    const issue = (message: string) => context.addIssue({ code: z.ZodIssueCode.custom, message });
+    const issue = (message: string) => context.addIssue({ code: 'custom', message });
     if (new Set([...ids, knowledge.library.id]).size !== ids.length + 1) issue('entry ids must be unique');
     for (const name of knowledge.always) if (!ids.includes(name)) issue(`unknown entry ${name}`);
 });

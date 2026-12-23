@@ -25,8 +25,8 @@ const getBucketName = (region: string) => {
         : (setting("EHR_BUCKET_US"));
 };
 
-/** A file name kept only as a readable suffix of the object key: safe characters, bounded length. */
-const safeKeyName = (fileName: string) => fileName.replace(/[^A-Za-z0-9._-]/g, '_').slice(-120) || 'file';
+/** The random id at the start of an object name; keys of older uploads go on with the file name, which is left out. */
+const viewedObjectId = (s3Key: string) => /\/([0-9a-f-]{36})(?:-|$)/i.exec(s3Key)?.[1] ?? 'unnamed';
 
 export const getUploadUrl = async (req: Request, res: Response) => {
     const { fileName, fileType, fileSize, patientId } = req.body;
@@ -55,7 +55,8 @@ export const getUploadUrl = async (req: Request, res: Response) => {
     if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
 
     const objectId = uuidv4();
-    const s3Key = `${patientId}/${objectId}-${safeKeyName(fileName)}`;
+    // T8-77: nothing from the file name: it can name a diagnosis, and keys show up in logs, links and listings.
+    const s3Key = `${patientId}/${objectId}`;
 
     try {
         const command = new PutObjectCommand({
@@ -100,7 +101,7 @@ export const getViewUrl = async (req: Request, res: Response) => {
         });
         const viewUrl = await getSignedUrl(s3Client, command, { expiresIn: 900 });
 
-        await writeAuditLog(authUser.sub, targetPatientId, "GET_VIEW_URL", `Key: ${s3Key}`, { region: userRegion, ipAddress: req.ip });
+        await writeAuditLog(authUser.sub, targetPatientId, "GET_VIEW_URL", `Object: ${viewedObjectId(s3Key)}`, { region: userRegion, ipAddress: req.ip });
         res.json({ viewUrl });
     } catch (error: any) {
         safeError("EHR signed URL failed", error);

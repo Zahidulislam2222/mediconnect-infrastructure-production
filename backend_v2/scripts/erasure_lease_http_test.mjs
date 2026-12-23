@@ -96,7 +96,8 @@ async function scenario(run, { afterClaim = async () => {}, afterRead = async ()
     if (claims > workers) await afterClaim(++workers, row);
     return kind === 'GetCommand' ? {} : { Items: [] };
   } }));
-  mock.method(aws, 'getSSMParameter', async () => undefined);
+  mock.method(aws, 'getSSMParameter', async () => 'sk_test_key');
+  mock.method(require('./dist/shared/privacy-subscription.js'), 'endErasedPatientSubscriptions', async () => 0);
   mock.method(audit, 'writeAuditLog', async () => {});
   mock.method(aws, 'getRegionalCognitoClient', () => ({ send: async () => { seen.identityDeletes++; return {}; } }));
   mock.method(aws, 'getRegionalS3Client', () => ({ send: async () => ({ Versions: [], DeleteMarkers: [] }) }));

@@ -609,6 +609,23 @@ test('a patient who resubscribes after a renewal that was never paid gets the ne
     assert.equal(late.sub().stripeSubscriptionId, 'sub_old');
   } finally { await late.close(); }
 });
+test('switching plan before paying does not depend on the cancellation event of the unpaid one arriving first', async () => {
+  const unpaid = { stripeSubscriptionId: 'sub_old', status: 'incomplete', benefitsPendingInvoice: true, freeGpVisitsRemaining: 0, discountPercent: 0, cycleStart: iso(FEB), cycleEnd: iso(MAR) };
+  const start = FEB + 60, end = MAR + 60, next = { ...createdObject, created: start, current_period_start: start, current_period_end: end };
+  const h = await harness({ prices: PRICES, subscription: unpaid });
+  try {
+    assert.equal(await h.deliver({ id: 'evt_new', type: 'customer.subscription.created', object: next, created: start }), 200);
+    assert.deepEqual([h.sub().stripeSubscriptionId, h.sub().status], ['sub_test', 'incomplete']);
+  } finally { await h.close(); }
+  for (const [label, row] of [['same start: the order is unknown', { ...unpaid, cycleStart: iso(start) }], ['later start', { ...unpaid, cycleStart: iso(start + 60) }],
+    ['a paid one', { ...unpaid, status: 'active', benefitsPendingInvoice: false }]]) {
+    const other = await harness({ prices: PRICES, subscription: row });
+    try {
+      assert.equal(await other.deliver({ id: 'evt_new', type: 'customer.subscription.created', object: next, created: start }), 503, label);
+      assert.equal(other.sub().stripeSubscriptionId, 'sub_old', label);
+    } finally { await other.close(); }
+  }
+});
 test('a plan switch first seen while its payment is overdue gives the higher discount once Stripe reports it active', async () => {
   const h = await harness({ prices: PRICES, subscription: { planId: 'plus', stripePriceId: PRICES.plus, discountPercent: 20, freeGpVisitsRemaining: 0 } });
   try {

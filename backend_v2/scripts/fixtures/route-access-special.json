@@ -1,0 +1,111 @@
+{
+  "patient GET /.well-known/smart-configuration": {
+    "reason": "SMART App Launch is not implemented: 501 for everyone"
+  },
+  "patient GET /fhir/authorize": {
+    "reason": "SMART App Launch is not implemented: 501 for everyone"
+  },
+  "patient POST /fhir/token": {
+    "reason": "SMART App Launch is not implemented: 501 for everyone"
+  },
+  "patient GET /fhir/launch": {
+    "reason": "SMART App Launch is not implemented: 501 for everyone"
+  },
+  "patient GET /bluebutton/callback": {
+    "reason": "needs the provider's code and state; without them nothing is read"
+  },
+  "doctor GET /doctors/auth/google/callback": {
+    "reason": "needs a signed state; without it nothing is read"
+  },
+  "doctor GET /drugs/ndc/lookup/:ndc": {
+    "reason": "public medical reference at an outside service, unreachable in this test"
+  },
+  "doctor POST /upload-scan": {
+    "reason": "no file in this request; the handler stores a scan under the caller's own id"
+  },
+  "doctor GET /register-doctor": {
+    "query": {
+      "id": "treating-doctor",
+      "doctorId": "treating-doctor"
+    }
+  },
+  "booking GET /analytics/revenue": {
+    "query": {
+      "doctorId": "treating-doctor"
+    }
+  },
+  "doctor PUT /prescription": {
+    "body": {
+      "status": "ISSUED"
+    }
+  },
+  "doctor PUT /prescriptions": {
+    "body": {
+      "status": "ISSUED"
+    }
+  },
+  "doctor POST /emergency-access": {
+    "byDesign": {
+      "an approved doctor who does not treat the patient": "break-glass exists for this caller; scripts/emergency_access_http_test.mjs tests its limits"
+    }
+  },
+  "doctor POST /pharmacy/fulfill": {
+    "byDesign": {
+      "an approved doctor who does not treat the patient": "any approved clinician may hand out a prescription whose pickup code the patient shows; scripts/pharmacy_access_http_test.mjs"
+    }
+  },
+  "doctor GET /doctors/npi/lookup": {
+    "reason": "public medical reference at an outside service, unreachable in this test"
+  },
+  "doctor GET /drugs/ndc/search": {
+    "reason": "public medical reference at an outside service, unreachable in this test"
+  },
+  "doctor GET /drugs/rxnorm/:rxcui/info": {
+    "reason": "public medical reference at an outside service, unreachable in this test"
+  },
+  "doctor GET /drugs/rxnorm/:rxcui/interactions": {
+    "reason": "public medical reference at an outside service, unreachable in this test"
+  },
+  "doctor GET /drugs/rxnorm/search": {
+    "reason": "public medical reference at an outside service, unreachable in this test"
+  },
+  "doctor GET /terminology/snomed/:conceptId": {
+    "reason": "public medical reference at an outside service, unreachable in this test"
+  },
+  "doctor GET /terminology/snomed/:conceptId/children": {
+    "reason": "public medical reference at an outside service, unreachable in this test"
+  },
+  "doctor GET /terminology/snomed/search": {
+    "reason": "public medical reference at an outside service, unreachable in this test"
+  },
+  "patient POST /upload-scan": {
+    "reason": "no file in this request; the handler stores a scan under the caller's own id"
+  },
+  "patient GET /me/export": {
+    "reason": "the caller's own export needs more stand-ins than this test has; scripts/privacy_http_test.mjs tests it"
+  },
+  "booking POST /appointments/:appointmentId/reminders": {
+    "body": {
+      "type": "24h"
+    }
+  },
+  "communication POST /ai/predict": {
+    "body": {
+      "vitals": {
+        "temp": 37,
+        "hr": 80,
+        "heartRate": 80,
+        "bpSys": 120,
+        "wbc": 7,
+        "age": 50,
+        "systolic": 120,
+        "diastolic": 80,
+        "respRate": 16,
+        "spo2": 98
+      }
+    }
+  },
+  "communication POST /ai/symptoms": {
+    "reason": "about the caller's own symptoms; the AI provider is unreachable in this test and the answer is refused safely"
+  }
+}

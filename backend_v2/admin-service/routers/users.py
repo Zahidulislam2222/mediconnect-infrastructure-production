@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from middleware.auth import require_admin
 from utils.dynamo import get_table, TABLE_PATIENTS, TABLE_DOCTORS, TABLE_APPOINTMENTS
 from utils.audit import write_audit_log
+from utils.phi import readable
 from utils.doctor_status import (ERASED_DOCTOR_STATUS, NOT_ERASED_CONDITION, PENDING_CLOSURE_STATUS, SUSPENDED_DOCTOR_STATUS, is_condition_failure,
                                  is_erased)
 
@@ -60,7 +61,7 @@ async def list_patients(
     )
 
     return {
-        "patients": response.get("Items", []),
+        "patients": [readable(item, region) for item in response.get("Items", [])],
         "count": len(response.get("Items", [])),
         "lastEvaluatedKey": response.get("LastEvaluatedKey"),
     }
@@ -84,7 +85,7 @@ async def get_patient(
         "Admin viewed patient record", region
     )
 
-    return response["Item"]
+    return readable(response["Item"], region)
 
 
 @router.post("/patients/{patient_id}/suspend")
@@ -189,7 +190,7 @@ async def list_doctors(
     )
 
     return {
-        "doctors": response.get("Items", []),
+        "doctors": [readable(item, region) for item in response.get("Items", [])],
         "count": len(response.get("Items", [])),
         "lastEvaluatedKey": response.get("LastEvaluatedKey"),
     }
@@ -213,7 +214,7 @@ async def get_doctor(
         "Admin viewed doctor record", region
     )
 
-    return response["Item"]
+    return readable(response["Item"], region)
 
 
 @router.post("/doctors/{doctor_id}/suspend")

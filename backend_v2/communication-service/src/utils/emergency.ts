@@ -23,7 +23,7 @@ export interface EmergencyMatch { kind: EmergencyKind; language: EmergencyLangua
 const phrase = z.string().trim().min(1);
 const phrases = z.array(phrase).nonempty();
 const languageSchema = z.object({
-    sets: z.record(phrases),
+    sets: z.record(z.string(), phrases),
     signals: z.array(z.object({
         kind: z.enum(KINDS), strength: z.enum(['strong', 'weak']),
         words: z.array(phrases).nonempty(),
@@ -36,23 +36,31 @@ const languageSchema = z.object({
     }).strict()).nonempty(),
     people: phrases, experience: phrases, fillers: phrases, presentAfter: phrases, past: phrases, pastBefore: phrases,
     negation: phrases, documents: phrases, context: phrases, about: phrases, splitters: phrases,
+    /** "I think my dad is having one": points back to a condition that another part of the message only mentions. */
+    refersBack: phrases,
     /** Everyday idioms that contain a signal's words ("dying to try"). */
     harmless: phrases,
 }).strict();
 const texts = z.object({ emergency: phrase, self_harm: phrase }).strict();
 const byLanguage = z.object({ en: texts, de: texts, fr: texts, es: texts }).strict();
+const lines = z.object({ en: phrase, de: phrase, fr: phrase, es: phrase }).strict();
 const numbers = z.object({ emergency: phrases, self_harm: phrases }).strict();
 const schema = z.object({
     version: phrase, owner: phrase, reviewedOn: z.string().date(),
     numbers: z.object({ US: numbers, EU: numbers }).strict(),
     guidance: z.object({ US: byLanguage, EU: byLanguage }).strict(),
+    /** One sentence added to every text that is not an answer (limits, faults, withheld answers). */
+    line: z.object({ US: lines, EU: lines }).strict(),
     notSlips: phrases,
     languages: z.object({ en: languageSchema, de: languageSchema, fr: languageSchema, es: languageSchema }).strict(),
 }).strict().superRefine((content, context) => {
-    const issue = (message: string) => context.addIssue({ code: z.ZodIssueCode.custom, message });
+    const issue = (message: string) => context.addIssue({ code: 'custom', message });
     for (const region of ['US', 'EU'] as const) for (const language of LANGUAGES) for (const kind of KINDS) {
         const text = content.guidance[region][language][kind];
-        for (const number of content.numbers[region][kind]) if (!text.includes(number)) issue(`${region}/${language}/${kind} lacks ${number}`);
+        for (const number of content.numbers[region][kind]) {
+            if (!text.includes(number)) issue(`${region}/${language}/${kind} lacks ${number}`);
+            if (!content.line[region][language].includes(number)) issue(`${region}/${language} line lacks ${number}`);
+        }
     }
     for (const language of LANGUAGES) for (const signal of content.languages[language].signals) for (const word of signal.words.flat()) {
         if (word.startsWith('@') && !content.languages[language].sets[word.slice(1)]) issue(`${language}: unknown set ${word}`);
@@ -70,7 +78,7 @@ const words = (text: string): string[] => normalise(text).match(/[\p{L}\p{N}]+/g
 
 type Phrase = string[];
 interface Signal { kind: EmergencyKind; strong: boolean; groups: Phrase[][]; gap: number; before?: Phrase[]; unless?: Phrase[] }
-interface Vocabulary extends Record<'people' | 'experience' | 'fillers' | 'presentAfter' | 'past' | 'pastBefore' | 'negation' | 'documents' | 'context' | 'about' | 'splitters' | 'harmless', Phrase[]> {
+interface Vocabulary extends Record<'people' | 'experience' | 'fillers' | 'presentAfter' | 'past' | 'pastBefore' | 'negation' | 'documents' | 'context' | 'about' | 'splitters' | 'harmless' | 'refersBack', Phrase[]> {
     signals: Signal[];
 }
 
@@ -85,7 +93,7 @@ const vocabulary = Object.fromEntries(LANGUAGES.map(language => {
     return [language, {
         signals: raw.signals.map(signal => ({ kind: signal.kind, strong: signal.strength === 'strong', gap: signal.gap,
             groups: signal.words.map(list), ...(signal.before ? { before: list(signal.before) } : {}), ...(signal.unless ? { unless: list(signal.unless) } : {}) })),
-        ...Object.fromEntries((['people', 'experience', 'fillers', 'presentAfter', 'past', 'pastBefore', 'negation', 'documents', 'context', 'about', 'splitters', 'harmless'] as const)
+        ...Object.fromEntries((['people', 'experience', 'fillers', 'presentAfter', 'past', 'pastBefore', 'negation', 'documents', 'context', 'about', 'splitters', 'harmless', 'refersBack'] as const)
             // English document words also count in the other languages: people mix them ("overdose report").
             .map(name => [name, list(name === 'documents' || name === 'context' ? [...raw[name], ...content.languages.en[name]] : raw[name])])),
     } as Vocabulary];
@@ -206,22 +214,25 @@ const MAX_EXAMINED = 6000;
 function find(text: string, language: EmergencyLanguage): EmergencyKind | undefined {
     const v = vocabulary[language];
     let found: EmergencyKind | undefined;
+    let mentioned = false, refersBack = false;
     // A signal may run across a comma ("chest, pain"): the whole sentence is searched too, for strong signals.
     for (const { whole, clauses } of parts(text, v)) for (const tokens of [...clauses, ...(clauses.length > 1 ? [whole] : [])]) {
+        refersBack ||= includesAny(tokens, v.refersBack);
         for (const signal of v.signals) {
             if (tokens === whole && clauses.length > 1 && !signal.strong) continue;
             if (signal.before && !includesAny(tokens, signal.before)) continue;
             if (signal.unless && includesAny(tokens, signal.unless)) continue;
             for (let start = 0; start < tokens.length; start++) {
                 const end = matchSignal(tokens, start, signal);
-                if (end === undefined || isOnlyMentioned(tokens, start, end, signal, v)) continue;
+                if (end === undefined) continue;
+                if (isOnlyMentioned(tokens, start, end, signal, v)) { mentioned = true; continue; }
                 if (signal.kind === 'self_harm') return 'self_harm';
                 found = 'emergency';
                 break;
             }
         }
     }
-    return found;
+    return found ?? (mentioned && refersBack ? 'emergency' : undefined);
 }
 
 /** How many everyday words of a language the text has; decides the answer's language when several match. */
@@ -240,6 +251,9 @@ export function detectEmergency(message: unknown): EmergencyMatch | undefined {
     const [best] = matches.map(match => ({ match, score: familiarity(tokens, vocabulary[match.language]) })).sort((a, b) => b.score - a.score);
     return { kind: matches.some(match => match.kind === 'self_harm') ? 'self_harm' : 'emergency', language: best.match.language };
 }
+
+/** Where to turn in an emergency, in one sentence. */
+export const emergencyLine = (region: 'US' | 'EU', language: EmergencyLanguage): string => content.line[region][language];
 
 /** The fixed guidance for a match. Any region other than the EU gets the US numbers (the two service regions). */
 export function emergencyGuidance(region: 'US' | 'EU', match: EmergencyMatch): string {

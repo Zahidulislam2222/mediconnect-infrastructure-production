@@ -1,4 +1,5 @@
 import { safeError } from '../../../shared/logger';
+import { requiredPositiveInteger } from '../../../shared/settings';
 import { scrubPII } from "./fhir-mapper";
 import { AIUnavailableError } from './clinical-assessment';
 import { AIProvider, AIResponse, ModelConfig, ModelTask, UnsupportedImageError, imageMediaType, loadModelConfig } from './ai-provider';
@@ -32,7 +33,9 @@ export class AICircuitBreaker {
 
     /** Text generation with per-task model settings (used by the model router). `system` is the service's own fixed text. */
     public async generateWithConfig(prompt: string, logs: string[], region: string, config: ModelConfig, system?: string): Promise<AIResponse> {
-        const response = await this.provider.generate(scrubPII(prompt), region, config, logs, system);
+        // Refused rather than cut: a shortened prompt would silently lose the person's question or the answer to check.
+        if (prompt.length > requiredPositiveInteger('AI_PROMPT_MAX_LENGTH')) throw new AIUnavailableError();
+        const response = await this.provider.generate(scrubPII(prompt, null), region, config, logs, system);
         return { ...response, text: scrubPII(response.text) };
     }
 }

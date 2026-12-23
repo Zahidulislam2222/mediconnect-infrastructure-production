@@ -9,13 +9,14 @@ import { GetParametersCommand } from "@aws-sdk/client-ssm";
 
 import { communicationRoutes } from "./routes/communication.routes";
 import { aiRoutes } from "./routes/ai.routes";
+import { answerSymptomEmergencyFirst } from './controllers/symptom.controller';
 import chatbotRoutes from "./routes/chatbot.routes";
 import { authMiddleware } from './middleware/auth.middleware';
 import { getRegionalSSMClient } from '../../shared/aws-config';
 import { createRateLimitStore } from '../../shared/rate-limit-store'; // 🟢 FIX #9: Redis distributed rate limiting
 import { safeLog, safeError } from '../../shared/logger';
 
-import { setting, getCryptoStartupSettings } from '../../shared/settings';
+import { setting, getCancellationSettings, getCryptoStartupSettings } from '../../shared/settings';
 import { assertDataKeysReadable } from '../../shared/kms-crypto';
 
 dotenv.config();
@@ -97,14 +98,17 @@ const aiLimiter = rateLimit({
     store: createRateLimitStore('comm:ai'),
 });
 
-// Apply auth middleware to all clinical routes
-app.use("/", communicationRoutes);
+// Before communicationRoutes, whose identity check covers every path that reaches it: an emergency must be answered for
+// someone without a verified photo ID too, and before any request limit. The routes below keep their own checks.
+app.post("/ai/symptoms", authMiddleware, answerSymptomEmergencyFirst);
 // Auth runs first so aiLimiter can key by req.user.id (not just IP)
-app.use("/ai", authMiddleware, aiLimiter);
-app.use("/ai", aiRoutes);
+app.use("/ai", authMiddleware, aiLimiter, aiRoutes);
 
 // Chatbot: signed-in users only (401 otherwise), limited per user and tier
 app.use("/chatbot", chatbotRoutes);
+
+// Chat and video: signed in and identity verified
+app.use("/", communicationRoutes);
 
 // --- 4. 100% COMPLIANT VAULT SYNC ---
 async function loadSecrets() {
@@ -159,6 +163,7 @@ const startServer = async () => {
     try {
         await loadSecrets();
         getCryptoStartupSettings();
+        getCancellationSettings();
         await assertDataKeysReadable(); // reads the key: a missing parameter or IAM Deny fails here, not per request
         app.listen(Number(PORT), '0.0.0.0', () => {
             isAppReady = true;

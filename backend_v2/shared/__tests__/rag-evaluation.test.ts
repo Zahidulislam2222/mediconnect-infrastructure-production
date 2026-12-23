@@ -1,3 +1,5 @@
+// LIMIT (2026-12-23): this file checks its own copies of the scoring and filter functions, so it says nothing about the
+// product. The product code is executed in scripts/assistant_turn_test.mjs, emergency_routing_test.mjs and pii_scrub_test.mjs.
 export {};
 // ─── RAG Evaluation Framework ────────────────────────────────────────────
 // Offline evaluation: faithfulness, relevance, precision, recall.
@@ -177,6 +179,7 @@ const EVAL_DATASET: EvalCase[] = [
 // Import modules under test
 // ═══════════════════════════════════════════════════════════════════════
 
+import './load-env-example';
 import { scoreConfidence } from '../../communication-service/src/utils/rag-validators';
 
 // Inline intent detection (same as controller)

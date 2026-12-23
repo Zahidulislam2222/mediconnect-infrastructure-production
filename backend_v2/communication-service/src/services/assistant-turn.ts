@@ -9,7 +9,8 @@
  *   C1 an emergency is recognised before anything can refuse the message, and needs no settings, store or model;
  *   C3 an answer names the approved entries it used; without approved information the answer is an honest "don't know";
  *   C4 system rules travel as the system prompt; knowledge, history and the message are marked as untrusted data;
- *   C6 an answer about health is shown only when its validation ran and passed.
+ *   C6 no answer is shown unless its validation ran; an answer about health only when it passed;
+ *   and every answer that is not one (refused, unavailable, withheld) tells people where to turn in an emergency.
  */
 import { createHash, randomUUID } from 'crypto';
 import { AssistantSettings } from '../../../shared/settings';
@@ -19,7 +20,7 @@ import { safeError, safeLog } from '../../../shared/logger';
 import { AiTurnUsage, runAiTurn } from '../utils/ai-provider';
 import { Intent, claimsAction, detectIntent, isAbuse, statesUnapprovedDose, untrusted } from '../utils/answer-guards';
 import { KnowledgeEntry, SYSTEM_PROMPT, assistantCopy, assistantKnowledge, guessLanguage, searchKnowledge } from '../utils/assistant-content';
-import { EmergencyMatch, detectEmergency, emergencyGuidance } from '../utils/emergency';
+import { EmergencyMatch, detectEmergency, emergencyGuidance, emergencyLine } from '../utils/emergency';
 import { scrubPII } from '../utils/fhir-mapper';
 import { ModelRouter } from '../utils/model-router';
 import { executeQueryPlan, planQuery } from '../utils/query-planner';
@@ -65,18 +66,15 @@ export interface AssistantTrace {
 export interface AssistantResult { status: number; body: Record<string, any>; trace: AssistantTrace }
 
 const FIXED_ANSWER_TOKENS = 50; // counted for an answer that needs no model (off-topic, cached)
-/** Longest earlier message put into a prompt. */
-const HISTORY_ITEM_MAX = 1000;
-/** Longest text taken from the retrieval service. */
-const LIBRARY_MAX = 6000;
+/** Emergency guidance waits at most this long for its audit entry; a fixed safety limit, because this path reads no settings. */
+const EMERGENCY_AUDIT_WAIT_MS = 1000;
 /** LightRAG's own "no answer" texts are not knowledge. */
 const NO_CONTEXT = /\[no-context\]|^\s*sorry, i(?:'|’)?m not able to/i;
 
 const today = () => new Date().toISOString().split('T')[0];
 
 /**
- * What a generated turn may persist. Only an answer the user was shown, that passed validation or skipped it for high
- * confidence, is cached. A turn counts against the daily messages whenever a model attempt reserved on the AI ledger,
+ * What a generated turn may persist. Only an answer the user was shown and that passed validation is cached. A turn counts against the daily messages whenever a model attempt reserved on the AI ledger,
  * even if no answer came back, so one client cannot drain the global cap for free; it is given back only when every call
  * was refused before reserving. Fixed texts are not saved to the history, so they never come back in later prompts.
  */
@@ -98,13 +96,15 @@ export function parseAnswer(raw: string, offered: AnswerSource[]): { text: strin
     };
 }
 
-/** Whether a model answer may be shown (C3, C4, C6). */
+/** Whether a model answer may be shown (C3, C4, C6). `approved` holds the reviewed entries only, never retrieved text. */
 export function judgeAnswer(answer: { text: string; sources: AnswerSource[]; health: boolean }, approved: string, validation: ValidationResult): { show: boolean; warning?: string; reason?: string } {
     if (!answer.text) return { show: false, reason: 'empty answer' };
     if (!answer.sources.length) return { show: false, reason: 'no source' };
     if (statesUnapprovedDose(answer.text, approved)) return { show: false, reason: 'dose not in approved information' };
     if (claimsAction(answer.text)) return { show: false, reason: 'claims an action' };
     if (validation.overallVerdict === 'fail') return { show: false, reason: 'validation failed' };
+    // Whether the question or the model's own label looks like health says little, so an unchecked answer is never shown.
+    if (validation.skipped) return { show: false, reason: 'answer not validated' };
     if (validation.trusted) return { show: true };
     if (answer.health) return { show: false, reason: 'health answer not validated' };
     return { show: true, warning: validation.skipReason || 'validation raised a doubt' };
@@ -122,7 +122,7 @@ function readCached(value: string | null): { message: string; sources: AnswerSou
     } catch { return undefined; }
 }
 
-export function buildPrompt(question: string, entries: KnowledgeEntry[], library: string, history: HistoryMessage[]): { prompt: string; approved: string; offered: AnswerSource[] } {
+export function buildPrompt(question: string, entries: KnowledgeEntry[], library: string, history: HistoryMessage[], historyItemMaxLength: number): { prompt: string; approved: string; offered: AnswerSource[] } {
     const approved = [
         ...entries.map(entry => `[id: ${entry.id}] ${entry.title}\n${entry.text}`),
         ...(library ? [`[id: ${assistantKnowledge.library.id}] ${assistantKnowledge.library.title}\n${library}`] : []),
@@ -130,7 +130,7 @@ export function buildPrompt(question: string, entries: KnowledgeEntry[], library
     const offered = [...entries.map(({ id, title }) => ({ id, title })), ...(library ? [assistantKnowledge.library] : [])];
     const prompt = [
         untrusted('approved_information', approved),
-        ...(history.length ? [untrusted('conversation_history', history.map(item => `${item.role === 'assistant' ? 'assistant' : 'user'}: ${String(item.content).slice(0, HISTORY_ITEM_MAX)}`).join('\n'))] : []),
+        ...(history.length ? [untrusted('conversation_history', history.map(item => `${item.role === 'assistant' ? 'assistant' : 'user'}: ${String(item.content).slice(0, historyItemMaxLength)}`).join('\n'))] : []),
         untrusted('user_message', question),
     ].join('\n\n');
     return { prompt, approved, offered };
@@ -147,14 +147,18 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
     const startedAt = Date.now();
 
     const answerEmergency = async (match: EmergencyMatch, extra: Partial<AssistantTrace> = {}): Promise<AssistantResult> => {
-        await deps.audit(patientId, 'CHATBOT_MESSAGE', 'Intent: emergency, fixed guidance shown');
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([deps.audit(patientId, 'CHATBOT_MESSAGE', 'Intent: emergency, fixed guidance shown').catch(() => {}), new Promise(resolve => { timer = setTimeout(resolve, EMERGENCY_AUDIT_WAIT_MS); })]);
+        clearTimeout(timer);
         return { status: 200, trace: { ...extra, outcome: 'emergency', reason: match.kind },
             body: { sessionId, message: emergencyGuidance(region, match), intent: 'emergency', cached: false, sources: [] } };
     };
     const emergency = detectEmergency(message);
     if (emergency) return answerEmergency(emergency);
 
-    const refuse = (status: number, body: Record<string, unknown>): AssistantResult => ({ status, body, trace: { outcome: 'refused', reason: String(body.error) } });
+    // The word lists can miss an emergency; whatever keeps the model from seeing the message must still say where to turn.
+    const safe = (text: string, language = guessLanguage(typeof message === 'string' ? message : '')) => `${text}\n\n${emergencyLine(region, language)}`;
+    const refuse = (status: number, body: Record<string, unknown>): AssistantResult => ({ status, body: { ...body, message: safe(String(body.message)) }, trace: { outcome: 'refused', reason: String(body.error) } });
     const { errors } = assistantCopy;
     let settings: AssistantSettings;
     try {
@@ -239,14 +243,16 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
     if (typeof claimedCount !== 'number') return claimedCount;
 
     // ── Knowledge: the optional retrieval service, and always the approved entries of this release
-    const queryPlan = await planQuery(scrubbedMessage, intent, region, deps.models);
-    const mode = intent === 'medical' ? 'mix' : 'naive';
-    const retrieve = async (question: string, ragMode: 'naive' | 'mix') => {
-        const text = await deps.retrieve(question, ragMode, settings.retrievalTimeoutMs);
+    // Splitting a question only serves the retrieval service, so it is not paid for without one. 'naive' returns source
+    // passages; the graph modes return text a model wrote.
+    const queryPlan = settings.libraryEnabled ? await planQuery(scrubbedMessage, intent, region, deps.models) : { isComplex: false, subQueries: [scrubbedMessage], estimatedCalls: 0 };
+    const mode = 'naive';
+    const retrieve = async (question: string) => {
+        const text = await deps.retrieve(question, mode, settings.retrievalTimeoutMs);
         return NO_CONTEXT.test(text) ? '' : text;
     };
-    let library = queryPlan.isComplex ? (await executeQueryPlan(queryPlan, retrieve, intent)).context : await retrieve(scrubbedMessage, mode);
-    if (library) library = scoreConfidence(scrubbedMessage, library, intent).action === 'skip_rag' ? '' : rerankByRelevance(scrubbedMessage, library).slice(0, LIBRARY_MAX);
+    let library = !settings.libraryEnabled ? '' : queryPlan.isComplex ? (await executeQueryPlan(queryPlan, retrieve, intent)).context : await retrieve(scrubbedMessage);
+    if (library) library = scoreConfidence(scrubbedMessage, library, intent).action === 'skip_rag' ? '' : rerankByRelevance(scrubbedMessage, library).slice(0, settings.libraryMaxLength);
     let found = searchKnowledge(scrubbedMessage, settings.knowledgeMaxEntries);
     if (!found.some(entry => !assistantKnowledge.always.includes(entry.id))) {
         // "And how much is that?": look again with what the person asked before.
@@ -254,7 +260,8 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
         if (previous) found = searchKnowledge(`${previous} ${scrubbedMessage}`, settings.knowledgeMaxEntries);
     }
     const always = assistantKnowledge.entries.filter(entry => assistantKnowledge.always.includes(entry.id) && !found.includes(entry));
-    const { prompt, approved, offered } = buildPrompt(scrubbedMessage, [...found, ...always], library, history);
+    const { prompt, approved, offered } = buildPrompt(scrubbedMessage, [...found, ...always], library, history, settings.historyItemMaxLength);
+    const reviewed = [...found, ...always].map(entry => entry.text).join('\n');
     const confidence = scoreConfidence(scrubbedMessage, approved, intent);
 
     // ── Model
@@ -269,7 +276,7 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
         ? store.settle(patientId, date, reservedTokens, { messages: 1, tokens: Math.ceil((prompt.length + answer.length) / 4) })
         : store.settle(patientId, date, reservedTokens, { messages: 0, tokens: 0 });
 
-    let answerText = fixed.unavailable;
+    let answerText = safe(fixed.unavailable);
     let sources: AnswerSource[] = [];
     let validation = skippedValidation('No model answer to validate');
     let shown = false;
@@ -284,18 +291,18 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
         }
         if (answer.signal === 'unknown') {
             trace.outcome = 'unknown';
-            answerText = intent === 'medical' ? fixed.medical : fixed.unknown;
+            answerText = intent === 'medical' ? safe(fixed.medical) : fixed.unknown;
         } else {
-            // Without a source the answer is not shown, so it is not worth a paid validation. Only a product answer may skip
-            // validation on high confidence.
-            validation = answer.text && answer.sources.length
-                ? await validateResponse(scrubbedMessage, approved, answer.text, intent, health ? 0 : confidence.score, region, deps.models)
-                : skippedValidation('No source named');
-            const verdict = judgeAnswer({ ...answer, health }, approved, validation);
+            // An answer the free checks already refuse is not worth a paid validation.
+            const refused = judgeAnswer({ ...answer, health }, reviewed, { ...skippedValidation(''), skipped: false, trusted: true });
+            validation = refused.show
+                ? await validateResponse(scrubbedMessage, approved, answer.text, intent, region, deps.models)
+                : skippedValidation(refused.reason!);
+            const verdict = refused.show ? judgeAnswer({ ...answer, health }, reviewed, validation) : refused;
             trace.reason = verdict.reason ?? verdict.warning;
             shown = verdict.show;
             trace.outcome = shown ? (verdict.warning ? 'answered_with_warning' : 'answered') : 'withheld';
-            answerText = shown ? answer.text : health && (intent === 'medical' || answer.sources.length) ? fixed.medical : answer.sources.length ? fixed.unverified : fixed.unknown;
+            answerText = shown ? answer.text : health && (intent === 'medical' || answer.sources.length) ? safe(fixed.medical) : answer.sources.length ? safe(fixed.unverified) : fixed.unknown;
             sources = shown ? answer.sources : [];
             if (trace.reason) safeLog(`Assistant answer ${trace.outcome}: ${trace.reason}`);
         }

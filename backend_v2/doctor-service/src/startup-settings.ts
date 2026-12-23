@@ -9,6 +9,7 @@ import { getCryptoStartupSettings, getEhrUploadSettings, requiredPositiveInteger
 export function assertDoctorStartupSettings(): void {
     getCryptoStartupSettings({ signing: true });
     requiredPositiveInteger('DOCTOR_ERASURE_STALE_MINUTES');
+    requiredPositiveInteger('DOCTOR_REVIEW_LINK_SECONDS');
     getEhrUploadSettings();
     requiredResourceName('TABLE_TRANSACTIONS');
     requiredResourceName('TABLE_PATIENTS');

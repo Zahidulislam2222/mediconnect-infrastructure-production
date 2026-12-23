@@ -16,6 +16,8 @@ import { resolveAuthRegion } from '../../../shared/region-context';
 import { getAssistantSettings, setting } from '../../../shared/settings';
 import { createAssistantStore } from '../services/assistant-store';
 import { AssistantDependencies, runAssistantTurn } from '../services/assistant-turn';
+import { assistantCopy } from '../utils/assistant-content';
+import { detectEmergency, emergencyLine } from '../utils/emergency';
 import { modelRouter } from '../utils/model-router';
 
 const LIGHTRAG_URL = setting("LIGHTRAG_URL");
@@ -68,7 +70,8 @@ async function queryLightRAG(question: string, mode: 'naive' | 'mix', timeoutMs:
         const response = await fetch(`${LIGHTRAG_URL}/query`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ query: question, mode }),
+            // Source passages only: without this the service returns an answer written by its own model.
+            body: JSON.stringify({ query: question, mode, only_need_context: true }),
             signal: AbortSignal.timeout(timeoutMs),
         });
         if (!response.ok) {
@@ -97,15 +100,24 @@ const dependencies = (region: 'US' | 'EU'): AssistantDependencies => ({
     metric: (name, value, unit, dimensions) => { publishMetric(name, value, unit, dimensions, region).catch(() => {}); },
 });
 
+/** An emergency is answered here, before the identity check and the database can refuse or fail (C1). */
+export const answerEmergencyFirst = (req: Request, res: Response, next: NextFunction) =>
+    detectEmergency(req.body?.message) ? sendMessage(req, res, next) : next();
+
 /** POST /chatbot/message: { message: string | null, sessionId? } */
 export const sendMessage = catchAsync(async (req: Request, res: Response) => {
     const patientId = signedInUser(req, res);
     if (!patientId) return;
     const region = getRegion(req);
     const { message, sessionId } = req.body ?? {};
-    const { status, body } = await runAssistantTurn(
-        { patientId, region, message, sessionId: typeof sessionId === 'string' && sessionId ? sessionId : undefined }, dependencies(region));
-    return res.status(status).json(body);
+    try {
+        const { status, body } = await runAssistantTurn(
+            { patientId, region, message, sessionId: typeof sessionId === 'string' && sessionId ? sessionId : undefined }, dependencies(region));
+        return res.status(status).json(body);
+    } catch (err: any) {
+        safeError(`Assistant turn failed: ${err?.message}`);
+        return res.status(503).json({ error: 'ASSISTANT_UNAVAILABLE', message: `${assistantCopy.errors.unavailable}\n\n${emergencyLine(region, 'en')}` });
+    }
 });
 
 /** GET /chatbot/history/:sessionId: the caller's own messages of a session. */

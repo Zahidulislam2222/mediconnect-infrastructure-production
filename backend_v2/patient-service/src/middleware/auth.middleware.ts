@@ -1,5 +1,6 @@
 import { resolveAuthRegion } from '../../../shared/region-context';
 import { Request, Response, NextFunction } from 'express';
+import { hasRole } from '../../../shared/roles';
 import { CognitoJwtVerifier } from "aws-jwt-verify";
 import { COGNITO_CONFIG } from '../../../shared/aws-config';
 import { safeLog, safeError } from '../../../shared/logger';
@@ -63,7 +64,7 @@ export const authMiddleware = async (req: Request, res: Response, next: NextFunc
 
         // 5. Context Injection
         const groups = (payload['cognito:groups'] as string[]) || [];
-        const isDoctor = groups.some((g: string) => g.toLowerCase() === 'doctor');
+        const isDoctor = hasRole(groups, 'doctor');
 
         (req as any).user = {
             id: payload.sub,
@@ -72,7 +73,7 @@ export const authMiddleware = async (req: Request, res: Response, next: NextFunc
             fhirId: payload["custom:fhir_id"] || payload.sub,
             region: userRegion,
             isDoctor,
-            isAdmin: groups.some((group: string) => group.toLowerCase() === 'admin'),
+            isAdmin: hasRole(groups, 'admin'),
             isPatient: !isDoctor,
             // Profile attributes and MFA enrollment are not session authentication evidence.
             // The verified issuer must actually assert the standard OIDC authentication methods.

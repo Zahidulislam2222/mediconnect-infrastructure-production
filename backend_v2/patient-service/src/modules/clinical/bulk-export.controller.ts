@@ -138,11 +138,6 @@ export const startBulkExport = async (req: Request, res: Response) => {
 
         await writeAuditLog(user.id, 'BULK_EXPORT', 'START_BULK_EXPORT', 'Started bulk FHIR export', { region });
 
-        // Only doctors/admins can run population exports
-        if (!user.isDoctor && !user.isAdmin) {
-            return res.status(403).json({ error: 'Only doctors or admins can initiate bulk exports' });
-        }
-
         const { _type, _since } = req.query;
         const requestedTypes: ExportableType[] = _type
             ? ((_type as string).split(',').filter(t => EXPORTABLE_TYPES.includes(t as any)) as ExportableType[])
@@ -260,7 +255,7 @@ export const startBulkExport = async (req: Request, res: Response) => {
             });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to initiate bulk export', details: error.message });
+        res.status(500).json({ error: 'Failed to initiate bulk export' });
     }
 };
 
@@ -277,7 +272,7 @@ export const pollBulkExport = async (req: Request, res: Response) => {
             Key: { exportId },
         }));
 
-        if (!Item) {
+        if (!Item || Item.requestedBy !== (req as any).user.id) {
             return res.status(404).json({ error: 'Export job not found' });
         }
 
@@ -306,7 +301,7 @@ export const pollBulkExport = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to poll export status', details: error.message });
+        res.status(500).json({ error: 'Failed to poll export status' });
     }
 };
 
@@ -323,7 +318,7 @@ export const downloadExportFile = async (req: Request, res: Response) => {
             Key: { exportId },
         }));
 
-        if (!Item || Item.status !== 'completed') {
+        if (!Item || Item.requestedBy !== (req as any).user.id || Item.status !== 'completed') {
             return res.status(404).json({ error: 'Export not found or not yet completed' });
         }
 
@@ -351,7 +346,7 @@ export const downloadExportFile = async (req: Request, res: Response) => {
         res.send(ndjsonContent);
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to download export file', details: error.message });
+        res.status(500).json({ error: 'Failed to download export file' });
     }
 };
 
@@ -383,6 +378,6 @@ export const listExportJobs = async (req: Request, res: Response) => {
         res.json({ resourceType: 'Bundle', type: 'searchset', total: jobs.length, entry: jobs });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to list export jobs', details: error.message });
+        res.status(500).json({ error: 'Failed to list export jobs' });
     }
 };

@@ -179,12 +179,15 @@ test('a new prescription is signed with the stored names, never the names the br
   reapplyAuditMocks();
   const PATIENTS = process.env.TABLE_PATIENTS, DOCTORS = process.env.DYNAMO_TABLE;
   const { PDFGenerator } = doctorRequire('./dist/doctor-service/src/utils/pdf-generator.js');
-  const run = async ({ patient, doctor = { doctorId: 'test-doctor', name: enc('Dr Stored') }, decrypt = fakeDecrypt }) => {
+  const GRAPH = process.env.TABLE_GRAPH, treated = { PK: 'PATIENT#test-patient', SK: 'DOCTOR#test-doctor', relationship: 'isTreatedBy' };
+  const run = async ({ patient = { patientId: 'test-patient', name: enc('Jane Stored') }, doctor = {}, care = [treated], isDoctor = true, failing, tables = {}, body = {}, decrypt = fakeDecrypt }) => {
     mock.restoreAll(); reapplyAuditMocks();
     const written = [], signed = [];
-    const reads = fakeDb({ [PATIENTS]: patient ? [patient] : [], [DOCTORS]: [doctor] });
+    const reads = fakeDb({ [PATIENTS]: patient ? [patient] : [],
+      [DOCTORS]: [{ doctorId: 'test-doctor', name: enc('Dr Stored'), verificationStatus: 'APPROVED', isIdentityVerified: true, ...doctor }], [GRAPH]: care, ...tables });
     mock.method(doctorShared.aws, 'getRegionalClient', () => ({ send: async command => {
       if (command.constructor.name === 'TransactWriteCommand') { written.push(...command.input.TransactItems); return {}; }
+      if (failing && command.input.TableName === failing) throw new Error('test: table down');
       return reads.send(command);
     } }));
     mock.method(doctorShared.kms, 'decryptPHI', decrypt);
@@ -192,13 +195,13 @@ test('a new prescription is signed with the stored names, never the names the br
     mock.method(doctorShared.notifications, 'sendNotification', async () => undefined);
     mock.method(PDFGenerator.prototype, 'generatePrescriptionPDF', async data => { signed.push(data); return { pdfUrl: 'https://files.example.test/rx.pdf?x=1', signature: 'test-signature' }; });
     const app = express(); app.use(express.json());
-    app.use((req, _res, next) => { req.user = { sub: 'test-doctor', id: 'test-doctor', region: 'US', isDoctor: true }; next(); });
+    app.use((req, _res, next) => { req.user = { sub: 'test-doctor', id: 'test-doctor', region: 'US', isDoctor }; next(); });
     app.post('/', createPrescription);
     const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
     try {
       const response = await fetch(`http://127.0.0.1:${server.address().port}/`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-user-region': 'US' },
         body: JSON.stringify({ doctorId: 'test-doctor', patientId: 'test-patient', medication: 'test-med', dosage: '1',
-          patientName: 'Patient (name unavailable)', doctorName: 'Someone Else' }) });
+          patientName: 'Patient (name unavailable)', doctorName: 'Someone Else', ...body }) });
       return { status: response.status, text: await response.text(), written, signed };
     } finally { server.close(); }
   };
@@ -221,4 +224,68 @@ test('a new prescription is signed with the stored names, never the names the br
     assert.equal(refused.signed.length, 0, `${label}: nothing signed`); assert.equal(refused.written.length, 0, `${label}: nothing stored`);
     assert.doesNotMatch(refused.text, /phi:|Jane/);
   }
+
+  // Found 2026-12-23: the doctor role comes with the sign-up, so a pending or refused doctor could sign for any patient.
+  for (const [label, options] of Object.entries({ 'pending doctor': { doctor: { verificationStatus: 'PENDING_OFFICER_APPROVAL' } }, 'refused doctor': { doctor: { verificationStatus: 'REJECTED' } },
+    'suspended doctor': { doctor: { verificationStatus: 'SUSPENDED' } }, 'identity not verified': { doctor: { isIdentityVerified: false } }, 'not their patient': { care: [] },
+    'another relationship': { care: [{ ...treated, relationship: 'takesMedication' }] }, 'a patient': { isDoctor: false } })) {
+    const refused = await run(options);
+    assert.equal(refused.status, 403, `${label}: ${refused.text}`); assert.equal(refused.signed.length + refused.written.length, 0, label);
+  }
+  // A safety check that could not run is not "no problem found".
+  for (const failing of [DOCTORS, process.env.TABLE_ALLERGIES, process.env.TABLE_DRUG_INTERACTIONS, process.env.TABLE_PRESCRIPTIONS]) {
+    assert.ok(failing); const refused = await run({ failing });
+    assert.equal(refused.status, 503, `${failing}: ${refused.text}`); assert.equal(refused.signed.length + refused.written.length, 0, failing);
+  }
+  const allergic = await run({ tables: { [process.env.TABLE_ALLERGIES]: [{ patientId: 'test-patient', substance: 'test-med' }] } });
+  assert.equal(allergic.status, 409); assert.equal(allergic.signed.length, 0);
+
+  for (const [refills, stored] of [[0, 0], ['0', 0], [3, 3], ['12', 12], [undefined, 0], ['', 0]]) {
+    const issued = await run({ body: { refills } }); assert.equal(issued.status, 200, issued.text);
+    const item = issued.written.map(entry => entry.Put?.Item).find(entry => entry?.prescriptionId);
+    assert.deepEqual([item.refillsRemaining, item.resource.dispenseRequest.numberOfRepeatsAllowed, issued.signed[0].refillsRemaining], [stored, stored, stored], `refills ${refills}`);
+  }
+  for (const refills of [-1, 13, 1.5, 'many']) assert.equal((await run({ body: { refills } })).status, 400, `refills ${refills}`);
+});
+
+test('a lab report is filed only by an approved doctor who treats the patient (found 2026-12-23)', async () => {
+  const { createELR } = doctorRequire('./dist/doctor-service/src/modules/clinical/elr.controller.js');
+  const care = { PK: 'PATIENT#test-patient', SK: 'DOCTOR#test-doctor', relationship: 'isTreatedBy' };
+  for (const [label, { isDoctor = true, status = 'APPROVED', graph = [care] }, expected] of [['treating doctor', {}, 201], ['pending doctor', { status: 'PENDING_OFFICER_APPROVAL' }, 403],
+    ['not their patient', { graph: [] }, 403], ['a patient', { isDoctor: false }, 403]]) {
+    mock.restoreAll(); reapplyAuditMocks();
+    const doctor = { doctorId: 'test-doctor', verificationStatus: status, isIdentityVerified: true };
+    const reads = fakeDb({ [process.env.TABLE_PATIENTS]: [{ patientId: 'test-patient', isIdentityVerified: true }], [process.env.DYNAMO_TABLE]: [doctor], [process.env.DYNAMO_TABLE_DOCTORS]: [doctor], [process.env.TABLE_GRAPH]: graph });
+    const written = [];
+    mock.method(doctorShared.aws, 'getRegionalClient', () => ({ send: async command => {
+      if (command.constructor.name === 'PutCommand') { written.push(command.input); return {}; }
+      return reads.send(command);
+    } }));
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => { req.user = { sub: 'test-doctor', id: 'test-doctor', region: 'US', isDoctor }; next(); });
+    app.post('/', createELR);
+    const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
+    try {
+      const response = await fetch(`http://127.0.0.1:${server.address().port}/`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-user-region': 'US' },
+        body: JSON.stringify({ patientId: 'test-patient', testLoinc: '94500-6', resultValue: 'Detected' }) });
+      assert.equal(response.status, expected, `${label}: ${await response.text()}`);
+      assert.equal(written.length, expected === 201 ? 1 : 0, label);
+    } finally { server.close(); mock.restoreAll(); }
+  }
+});
+
+test('announcements: the newest 50 active ones, read over every page (found 2026-12-23)', async () => {
+  mock.restoreAll();
+  const { getAnnouncements } = staffRequire('./dist/staff-service/src/controllers/staff.controller.js');
+  const at = n => new Date(Date.UTC(2026, 0, 1) + n * 86400000).toISOString();
+  const pages = [[], Array.from({ length: 40 }, (_, n) => ({ announcementId: `old-${n}`, createdAt: at(n) })), Array.from({ length: 20 }, (_, n) => ({ announcementId: `new-${n}`, createdAt: at(100 + n) }))];
+  mock.method(staffShared.aws, 'getRegionalClient', () => ({ send: async ({ input }) => {
+    assert.equal(input.Limit, undefined); const page = input.ExclusiveStartKey?.page ?? 0;
+    return { Items: pages[page], LastEvaluatedKey: page < 2 ? { page: page + 1 } : undefined };
+  } }));
+  try {
+    let answer; await getAnnouncements({ headers: { 'x-user-region': 'US' }, user: { region: 'US' }, query: {} }, { json: body => { answer = body; }, status() { return this; } }, error => { throw error; });
+    for (let i = 0; i < 20 && !answer; i++) await new Promise(done => setImmediate(done));
+    assert.equal(answer.announcements.length, 50); assert.equal(answer.announcements[0].announcementId, 'new-19');
+  } finally { mock.restoreAll(); }
 });

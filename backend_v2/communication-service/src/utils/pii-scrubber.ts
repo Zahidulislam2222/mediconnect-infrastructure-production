@@ -12,10 +12,10 @@ const EMAIL = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const URL = /\b(?:https?|ftp|file):\/\/[-A-Z0-9+&@#/%?=~_|!:,.;]*[-A-Z0-9+&@#/%=~_|]/ig;
 const IBAN = /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b/gi;
 const LABELLED_ID = /(?<![\p{L}\d])(mrn|nhs number|(?:medical |health |patient )?record (?:number|no\.?|id)|patient (?:id|number|no\.?)|(?:kranken)?akten(?:nummer|zeichen)|patienten(?:nummer|-?id)|versicherten(?:nummer|-?nr\.?)|num[eé]ro de (?:dossier|patient|s[eé]curit[eé] sociale)|n[uú]mero de (?:historia(?: cl[ií]nica)?|paciente|expediente))((?:\s*(?::|#|=|\bis\b|\bist\b|\best\b|\bes\b))*\s*)((?=[A-Z-]{0,8}\d)[A-Z0-9][A-Z0-9-]{2,24}(?: \d{2,4}){0,3})/giu;
-const SSN = /\b\d{3}-\d{2}-\d{4}\b/g;
+const SSN = /\b\d{3}[- ]\d{2}[- ]\d{4}\b/g;
 const ISO_DATE = /\b(?:19|20)\d{2}([-/.])\d{1,2}\1\d{1,2}(?!\d)(?:T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?)?/g;
 const NUMERIC_DATE = /(?<![\d.,/-])(\d{1,2})([-/.])(\d{1,2})\2(?:\d{4}|\d{2})(?![\d/-]|\.\d)/g;
-const WRITTEN_DATE = new RegExp(`(?<![\\p{L}\\d])(?:\\d{1,2}(?:st|nd|rd|th|er|\\.)? (?:of |de )?(?:${MONTHS})\\.?,? (?:de |del )?(?:19|20)\\d{2}|(?:${MONTHS})\\.? \\d{1,2}(?:st|nd|rd|th)?,? (?:19|20)\\d{2})(?!\\d)`, 'giu');
+const WRITTEN_DATE = new RegExp(`(?<![\\p{L}\\d])(?:\\d{1,2}(?:st|nd|rd|th|er|\\.)? (?:of |de )?(?:${MONTHS})\\.?,? (?:de |del )?(?:(?:19|20)\\d{2}|['’]?\\d{2}(?= *(?:$|[^\\s\\p{L}\\d:%/])))|(?:${MONTHS})\\.? \\d{1,2}(?:st|nd|rd|th)?,? (?:19|20)\\d{2})(?!\\d)`, 'giu');
 const IP_ADDR = /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/g;
 const CREDIT_CARD = /\b(?:\d[ -]*?){13,16}\b/g;
 /** +49 30 1234..., 0044 ..., and national numbers that start with 0; never a later group of a card number. */
@@ -25,6 +25,10 @@ const PHONE = /(?<![\d.,/])(?:\(?\d{2,5}\)?[ .-]{0,2})?\d{3,4}[ .-]?\d{3,4}(?![\
 
 const PARTICLES = 'van|von|der|den|de|del|della|la|le|da|dos|di|bin|ibn|al|el|zu|zur';
 const NAME_LABEL = /(?<![\p{L}\d])((?:my|his|her|their|(?:my )?\p{L}{2,12}['’]s) (?:full |first |last )?name(?: is|['’]s)|my name['’]s|(?:patient|full|last|first)? ?name ?:|ich hei(?:ß|ss)e|mein name ist|je m['’]appelle|mon nom est|me llamo|mi nombre es)(\s+)([\p{L}'’-]+(?:\s+[\p{L}'’-]+){0,5})/giu;
+/** "I'm Jane Roe", "this is Jane Roe", "my daughter Emma Roe", "Dr. Emma Roe": two capitalised words after a sign of a person. */
+const NAME_AFTER_SIGN = /(?<![\p{L}\d])((?:[Ii]['’]?m|[Ii] am|[Tt]his is|[Ii]ch bin|[Jj]e suis|[Ss]oy|(?:[Mm]y|[Mm]ein|[Mm]eine|[Mm]on|[Mm]a|[Mm]i) (?:daughter|son|wife|husband|mother|father|mom|mum|dad|brother|sister|partner|friend|child|baby|Tochter|Sohn|Frau|Mann|Mutter|Vater|Bruder|Schwester|fille|fils|femme|mari|m[eè]re|p[eè]re|fr[eè]re|s[oœ]eur|hija|hijo|esposa|esposo|madre|padre|hermano|hermana)|(?:Mr|Mrs|Ms|Miss|Dr|Prof|Herr|Frau|Madame|Monsieur|Mme|Se[nñ]ora?)\.?),? )(\p{Lu}[\p{Ll}'’-]+(?: (?:van|von|der|den|de|del|della|la|le|di|al|el))*(?: \p{Lu}[\p{L}'’-]+){1,3})/gu;
+/** Capitalised pairs after such a sign that are not a person. */
+const NOT_A_PERSON = /\b(?:MediConnect|Premium|Plus|English|German|French|Spanish|American|Health|Records|Appointments|Billing|Settings|Type|Covid)\b/;
 /** Words that follow "my name is" without being a name, or that end a name written in lower case. */
 const NOT_A_NAME = new Set(('wrong incorrect incorrectly misspelled misspelt spelled spelt written missing not no shown showing displayed on in at the a an and i im but my please is was has have had changed different same correct also so because with from for to of or '
     + 'here there now not, falsch nicht richtig und ich aber geschrieben fehlt im auf mal pas incorrect et je mais écrit est sur y yo pero mal está no incorrecto escrito en con tengo quiero ich habe brauche').split(/\s+/));
@@ -53,7 +57,7 @@ const FR_ADDRESS = /(?<![\p{L}\d.,/-])\d{1,4}(?: ?(?:bis|ter))?,? (?:[Rr]ue|[Aa]
 const ES_ADDRESS = /(?<![\p{L}\d])(?:calle|avenida|avda\.?|plaza|paseo|carretera|camino) (?:[\p{L}'’-]{1,30} ?){1,5}, ?(?:n[º°.]{1,2} ?)?\d{1,4}\b|(?<![\p{L}\d])(?:calle|avenida|avda\.?|plaza|paseo|carretera|camino) (?:[\p{L}'’-]{1,30} ){1,5}(?:n[º°.]{1,2} ?)?\d{1,4}\b/giu;
 
 const MAX_LENGTH = 10000;
-const shorten = (text: string): string => !text ? "" : text.length > MAX_LENGTH ? text.substring(0, MAX_LENGTH) + "...[TRUNCATED]" : text;
+const shorten = (text: string, maxLength = MAX_LENGTH): string => !text ? "" : text.length > maxLength ? text.substring(0, maxLength) + "...[TRUNCATED]" : text;
 
 const validDay = (a: string, b: string) => [a, b].every(value => Number(value) >= 1 && Number(value) <= 31) && Math.min(Number(a), Number(b)) <= 12;
 /** ISO 13616 check digits, so an ordinary lower-case phrase is never taken for an account number. */
@@ -78,8 +82,9 @@ export const scrubChatText = (text: string): string => CHAT_PATTERNS.reduce((val
 
 const digitsIn = (value: string) => value.replace(/\D/g, '').length;
 
-export function scrubPII(text: string): string {
-    return shorten(text)
+/** `maxLength` null: the caller bounds the text itself (a cut model prompt would lose the question or the answer at its end). */
+export function scrubPII(text: string, maxLength: number | null = MAX_LENGTH): string {
+    return (maxLength === null ? text ?? '' : shorten(text, maxLength))
         .replace(EMAIL, "[REDACTED_EMAIL]")
         .replace(URL, "[REDACTED_URL]")
         .replace(IBAN, match => isIban(match) || (match === match.toUpperCase() && digitsIn(match) >= 10) ? "[REDACTED_PAYMENT]" : match)
@@ -89,6 +94,7 @@ export function scrubPII(text: string): string {
         .replace(NUMERIC_DATE, (match, first, _separator, second) => validDay(first, second) ? "[REDACTED_DATE]" : match)
         .replace(WRITTEN_DATE, "[REDACTED_DATE]")
         .replace(NAME_LABEL, scrubName)
+        .replace(NAME_AFTER_SIGN, (match, sign, name) => NOT_A_PERSON.test(name) ? match : `${sign}[REDACTED_NAME]`)
         .replace(DE_ADDRESS, "[REDACTED_ADDRESS]").replace(DE_ADDRESS_OTHER, "[REDACTED_ADDRESS]")
         .replace(FR_ADDRESS, "[REDACTED_ADDRESS]").replace(ES_ADDRESS, "[REDACTED_ADDRESS]")
         .replace(EN_CAPITALISED, "[REDACTED_ADDRESS]").replace(EN_LOWER, "[REDACTED_ADDRESS]")

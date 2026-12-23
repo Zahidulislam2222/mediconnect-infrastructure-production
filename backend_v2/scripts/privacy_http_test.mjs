@@ -15,13 +15,14 @@ const express = require('express');
 const aws = require('./dist/shared/aws-config.js');
 const audit = require('./dist/shared/audit.js');
 const { GoogleAuth } = require('google-auth-library');
+const privacySubscription = require('./dist/shared/privacy-subscription.js');
 const { deleteProfile, reviewErasure, exportPatientData } = require('./dist/patient-service/src/controllers/patient.controller.js');
 
-async function scenario(run, { approved = false, analyticsAvailable = false, identity = { id: 'test-patient', region: 'EU' }, subscription = null, subscriptionFails = false, auditFails = false, tableRows = {}, deleteFails = null, stripeKey = undefined } = {}) {
+async function scenario(run, { approved = false, analyticsAvailable = false, identity = { id: 'test-patient', region: 'EU' }, subscription = null, subscriptionFails = false, auditFails = false, tableRows = {}, deleteFails = null, stripeKey = 'sk_test_key', completed = [] } = {}) {
   process.env.PRIVACY_EXECUTION_ENABLED = approved ? 'true' : 'false';
   const requestId = '00000000-0000-4000-8000-000000000001';
   let row = { patientId: 'test-patient', name: 'Synthetic Person', isIdentityVerified: true,
-    ...(approved ? { erasure: { requestId, requestedAt: new Date().toISOString(), completed: [], state: 'REVIEW_REQUIRED' },
+    ...(approved ? { erasure: { requestId, requestedAt: new Date().toISOString(), completed: [...completed], state: 'REVIEW_REQUIRED' },
       erasureApproval: { requestId, decision: 'APPROVED', policyVersion: process.env.PRIVACY_POLICY_VERSION, retainedCategories: ['medical', 'financial', 'audit', 'consent'] } } : {}) };
   const commands = [];
   const s3Commands = [];
@@ -42,11 +43,13 @@ async function scenario(run, { approved = false, analyticsAvailable = false, ide
         return { Items: structuredClone(tableRows[command.input.TableName]) };
       }
       if (command.input.ExpressionAttributeValues?.[':progress']) row.erasure = structuredClone(command.input.ExpressionAttributeValues[':progress']);
+      if (/erasure\.#completed = :empty/.test(command.input.UpdateExpression ?? '')) row.erasure[command.input.ExpressionAttributeNames['#completed']] = [];
       if (command.input.ExpressionAttributeValues?.[':approval']) row.erasureApproval = structuredClone(command.input.ExpressionAttributeValues[':approval']);
       return { Items: [] };
     } };
   });
   mock.method(aws, 'getSSMParameter', async () => stripeKey);
+  mock.method(privacySubscription, 'endErasedPatientSubscriptions', async () => 0);
   mock.method(GoogleAuth.prototype, 'getClient', async () => {
     if (!analyticsAvailable) throw new Error('test analytics unavailable');
     return { getAccessToken: async () => ({ token: 'test-key' }) };
@@ -355,7 +358,6 @@ test('HTTP erasure fails the dead-letter stage when the regional setting is miss
 });
 
 // Found 2026-12-23 before the subscription routes were released: erasure left the Stripe subscription charging.
-const privacySubscription = require('./dist/shared/privacy-subscription.js');
 const retained = { patientId: 'test-patient', status: 'active', stripeSubscriptionId: 'sub_test', stripeCustomerId: 'cus_test' };
 test('HTTP erasure ends the subscription before anything is erased and records it', async () => {
   const seen = [];
@@ -364,9 +366,11 @@ test('HTTP erasure ends the subscription before anything is erased and records i
     assert.equal((await fetch(`${h.base}/me`, { method: 'DELETE' })).status, 200);
     assert.deepEqual(seen, [['test-patient', 'cus_test', Number(process.env.PRIVACY_MAX_PAGES)], []]);
     assert.ok(h.auditLog.mock.calls.some(call => call.arguments[2] === 'ERASURE_SUBSCRIPTION_ENDED'));
-  }, { approved: true, analyticsAvailable: true, stripeKey: 'test-key', subscription: retained });
+  }, { approved: true, analyticsAvailable: true, stripeKey: 'sk_test_key', subscription: retained });
 });
-for (const [label, stripeKey] of [['the provider fails', 'test-key'], ['the provider key is missing', undefined]]) {
+// A missing key can also be a throttled or refused lookup, and a subscription can exist without a stored row.
+for (const [label, stripeKey, subscription] of [['the provider fails', 'sk_test_key', retained], ['the provider key is missing', null, retained],
+  ['the provider key is missing and no subscription is stored', null, null], ['the provider key is a live one', 'sk_live_key', null]]) {
   test(`HTTP erasure stops with nothing erased when ${label}`, async () => {
     await scenario(async h => {
       mock.method(privacySubscription, 'endErasedPatientSubscriptions', async () => { throw new Error('test provider down'); });
@@ -374,6 +378,25 @@ for (const [label, stripeKey] of [['the provider fails', 'test-key'], ['the prov
       assert.equal(response.status, 503); assert.equal((await response.json()).status, 'RETRY_REQUIRED');
       assert.equal(h.row().erasure.failedStage, 'subscription'); assert.deepEqual(h.row().erasure.completed, []);
       assert.equal(h.row().name, 'Synthetic Person'); assert.equal(h.cognito.mock.callCount(), 0);
-    }, { approved: true, analyticsAvailable: true, stripeKey, subscription: retained });
+    }, { approved: true, analyticsAvailable: true, stripeKey, subscription });
   });
 }
+test('HTTP erasure refused after some steps and approved again repeats every step; an approval alone keeps them', async () => {
+  for (const [decision, kept] of [['REFUSED', []], ['APPROVED', ['subscription', 'appointments']]]) {
+    let asked = 0;
+    await scenario(async h => {
+      mock.method(privacySubscription, 'endErasedPatientSubscriptions', async () => { asked++; return 0; });
+      const decide = body => fetch(`${h.base}/privacy/erasure/test-patient/review`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const body = { ...review(), requestId: h.row().erasure.requestId };
+      const answer = await decide({ ...body, decision });
+      assert.equal(answer.status, 200, await answer.text());
+      assert.deepEqual(h.row().erasure.completed, kept, decision);
+      assert.equal((await decide(body)).status, 200);
+    }, { approved: true, analyticsAvailable: true, identity: { id: 'test-admin', region: 'EU', isAdmin: true }, completed: ['subscription', 'appointments'] });
+    await scenario(async h => {
+      mock.method(privacySubscription, 'endErasedPatientSubscriptions', async () => { asked++; return 0; });
+      assert.equal((await fetch(`${h.base}/me`, { method: 'DELETE' })).status, 200);
+      assert.equal(asked, kept.length ? 0 : 1, decision);
+    }, { approved: true, analyticsAvailable: true, completed: kept });
+  }
+});

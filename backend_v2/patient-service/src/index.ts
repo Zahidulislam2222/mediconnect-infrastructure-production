@@ -26,7 +26,7 @@ import { recordVitalAnalytics } from './modules/iot/vitals';
 import { mountApiRoutes } from './api-routes';
 import { projectVitalData } from '../../shared/vital-data';
 
-import { setting, getMonitoringSettings, getCryptoStartupSettings } from '../../shared/settings';
+import { setting, getMonitoringSettings, getCryptoStartupSettings, getErasureStartupSettings } from '../../shared/settings';
 import { assertDataKeysReadable } from '../../shared/kms-crypto';
 
 dotenv.config();
@@ -265,6 +265,7 @@ const startServer = async () => {
         });
         
         getCryptoStartupSettings();
+        getErasureStartupSettings();
         await assertDataKeysReadable(); // reads the key: a missing parameter or IAM Deny fails here, not per request
         startIoTBridge();
 

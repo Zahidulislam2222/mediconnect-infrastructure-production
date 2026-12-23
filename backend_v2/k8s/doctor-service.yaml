@@ -40,6 +40,13 @@ spec:
           ports:
             - containerPort: 8082
           
+          # T8-49: every other setting of .env.example this service reads. Created per region from the reviewed release
+          # env file (kubectl create configmap mediconnect-doctor-settings --from-env-file=...; no secrets in it). Not
+          # optional: without it the pod does not start, instead of failing later on a missing table name. A name listed
+          # under env below wins.
+          envFrom:
+            - configMapRef:
+                name: mediconnect-doctor-settings
           env:
             - name: NODE_ENV
               value: "production"

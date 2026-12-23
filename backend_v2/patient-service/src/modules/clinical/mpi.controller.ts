@@ -248,7 +248,7 @@ export const searchMPI = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'MPI search failed', details: error.message });
+        res.status(500).json({ error: 'MPI search failed' });
     }
 };
 
@@ -265,8 +265,8 @@ export const linkPatients = async (req: Request, res: Response) => {
         }
 
         const { sourcePatientId, targetPatientId, linkType } = req.body;
-        if (!sourcePatientId || !targetPatientId) {
-            return res.status(400).json({ error: 'sourcePatientId and targetPatientId required' });
+        if (typeof sourcePatientId !== 'string' || typeof targetPatientId !== 'string' || !sourcePatientId || !targetPatientId || sourcePatientId === targetPatientId) {
+            return res.status(400).json({ error: 'sourcePatientId and targetPatientId required, and they must differ' });
         }
 
         const linkId = uuidv4();
@@ -275,6 +275,7 @@ export const linkPatients = async (req: Request, res: Response) => {
         await db.send(new PutCommand({
             TableName: TABLE_MPI,
             Item: {
+                mpiId: linkId, // the table's key (T7-25: rows without it were refused)
                 linkId,
                 sourcePatientId,
                 targetPatientId,
@@ -298,7 +299,7 @@ export const linkPatients = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to link patients', details: error.message });
+        res.status(500).json({ error: 'Failed to link patients' });
     }
 };
 
@@ -330,7 +331,7 @@ export const getPatientLinks = async (req: Request, res: Response) => {
         res.json({ resourceType: 'Bundle', type: 'searchset', total: links.length, entry: links });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to get patient links', details: error.message });
+        res.status(500).json({ error: 'Failed to get patient links' });
     }
 };
 
@@ -411,6 +412,6 @@ export const scanDuplicates = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Duplicate scan failed', details: error.message });
+        res.status(500).json({ error: 'Duplicate scan failed' });
     }
 };

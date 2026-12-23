@@ -76,7 +76,7 @@ const CreatePriorAuthBody = z.object({
 });
 
 const ReviewPriorAuthBody = z.object({
-    decision: z.enum(['approved', 'denied'], { required_error: 'decision must be "approved" or "denied"' }),
+    decision: z.enum(['approved', 'denied'], { error: 'decision must be "approved" or "denied"' }),
     denialReasonCode: z.string().optional(),
     approvedUnits: z.number().int().positive().optional(),
     expirationDate: z.string().optional(),

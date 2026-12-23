@@ -1,5 +1,5 @@
 import { requestJurisdiction } from '../../../shared/region-context';
-import { Request, Response } from "express";
+import { NextFunction, Request, Response } from "express";
 import { ComprehendMedicalClient, DetectEntitiesV2Command } from "@aws-sdk/client-comprehendmedical";
 import { AICircuitBreaker } from "../utils/ai-circuit-breaker";
 import { getSSMParameter } from '../../../shared/aws-config';
@@ -11,14 +11,34 @@ import { v4 as uuidv4 } from "uuid";
 import { loadAnalyticsRow } from '../../../shared/analytics-sink';
 import { createHash, randomUUID } from "crypto";
 import { requiredEnv } from '../../../shared/settings';
+import { guessLanguage } from '../utils/assistant-content';
 import { AIUnavailableError, parseClinicalAssessment } from '../utils/clinical-assessment';
-import { detectEmergency, emergencyGuidance } from '../utils/emergency';
+import { EmergencyMatch, detectEmergency, emergencyGuidance, emergencyLine } from '../utils/emergency';
 
 const aiService = new AICircuitBreaker();
 
 // 🟢 GDPR FIX: Extract Region Helper
 const extractRegion = (req: Request): string => requestJurisdiction(req);
 
+
+const jurisdiction = (region: string): 'US' | 'EU' => region.toUpperCase() === 'EU' ? 'EU' : 'US';
+
+/**
+ * C1: an emergency gets the fixed guidance at once, before any language service or model. The answer has the normal
+ * shape, so every client shows it; no report is produced.
+ */
+function showEmergency(req: Request, res: Response, emergency: EmergencyMatch) {
+    const region = extractRegion(req);
+    writeAuditLog((req as any).user.sub, "AI_SYSTEM", "SYMPTOM_CHECK", "Emergency guidance shown", { region, ipAddress: req.ip })
+        .catch((e: any) => safeError("[SYMPTOM] Audit write failed", { error: e?.message }));
+    return res.json({ success: true, status: 'available', intent: 'emergency', analysis: { risk: 'Critical', reason: emergencyGuidance(jurisdiction(region), emergency) } });
+}
+
+/** Runs before the request limit and the identity check, which must not stand between a person and the guidance. */
+export function answerSymptomEmergencyFirst(req: Request, res: Response, next: NextFunction) {
+    const emergency = detectEmergency(req.body?.text);
+    return emergency ? showEmergency(req, res, emergency) : next();
+}
 
 export const checkSymptoms = async (req: Request, res: Response) => {
     const user = (req as any).user;
@@ -27,17 +47,8 @@ export const checkSymptoms = async (req: Request, res: Response) => {
     const userRegion = extractRegion(req);
 
     try {
-        // C1: an emergency gets the fixed guidance at once, before any language service or model. The answer has the
-        // normal shape, so every client shows it; no report is produced.
         const emergency = detectEmergency(text);
-        if (emergency) {
-            writeAuditLog(user.sub, "AI_SYSTEM", "SYMPTOM_CHECK", "Emergency guidance shown", { region: userRegion, ipAddress: req.ip })
-                .catch((e: any) => safeError("[SYMPTOM] Audit write failed", { error: e?.message }));
-            return res.json({
-                success: true, status: 'available', intent: 'emergency',
-                analysis: { risk: 'Critical', reason: emergencyGuidance(userRegion.toUpperCase() === 'EU' ? 'EU' : 'US', emergency) },
-            });
-        }
+        if (emergency) return showEmergency(req, res, emergency);
 
         // 1. HIPAA: Scrub PII before any processing
         const cleanText = scrubPII(text);
@@ -54,7 +65,8 @@ export const checkSymptoms = async (req: Request, res: Response) => {
         ).map(e => e.Text) || [];
 
         if (symptoms.length === 0) {
-            return res.status(400).json({ error: "No medical symptoms detected." });
+            // The word lists can miss an emergency, and no model sees this message any more.
+            return res.status(400).json({ error: `No medical symptoms detected. ${emergencyLine(jurisdiction(userRegion), guessLanguage(cleanText))}` });
         }
 
         // 3. AI (Anthropic -> OpenRouter, daily call cap; ai-provider.ts)
@@ -131,7 +143,7 @@ export const checkSymptoms = async (req: Request, res: Response) => {
 
     } catch (error: any) {
         if (error instanceof AIUnavailableError) {
-            return res.status(503).json({ success: false, status: 'unavailable', code: 'AI_ASSESSMENT_UNAVAILABLE' });
+            return res.status(503).json({ success: false, status: 'unavailable', code: 'AI_ASSESSMENT_UNAVAILABLE', message: emergencyLine(jurisdiction(userRegion), 'en') });
         }
         safeError("[SYMPTOM] Symptom check failed", { error: error.message });
         res.status(500).json({ error: "Internal Server Error" });

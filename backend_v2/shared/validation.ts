@@ -52,7 +52,7 @@ export function validate(schemas: ValidationSchemas) {
             if (!result.success) {
                 errors.push(...formatZodErrors(result.error, 'params'));
             } else {
-                req.params = result.data;
+                req.params = result.data as Request['params'];
             }
         }
 
@@ -68,7 +68,7 @@ export function validate(schemas: ValidationSchemas) {
 }
 
 function formatZodErrors(error: ZodError, location: string) {
-    return error.errors.map(e => ({
+    return error.issues.map(e => ({
         location,
         field: e.path.join('.'),
         message: e.message
@@ -150,7 +150,7 @@ export const CreatePatientBody = z.object({
     phone: z.string().optional(),
     consentDetails: z.object({
         agreedToTerms: z.literal(true, {
-            errorMap: () => ({ message: 'You must agree to the Terms and Privacy Policy' })
+            error: 'You must agree to the Terms and Privacy Policy'
         }),
         policyVersion: z.string().optional(),
     }),
@@ -196,7 +196,7 @@ export const CreateDoctorBody = z.object({
     consultationFee: z.number().min(0, 'Consultation fee must be non-negative').optional(),
     consentDetails: z.object({
         agreedToTerms: z.literal(true, {
-            errorMap: () => ({ message: 'You must agree to the Terms and Privacy Policy' })
+            error: 'You must agree to the Terms and Privacy Policy'
         }),
         policyVersion: z.string().optional(),
     }),

@@ -181,6 +181,25 @@ test('record links: the linking staff id is not returned', async () => {
   } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
 });
 
+// T7-25: the live table's key is mpiId; a row without it is refused by DynamoDB, so no link could ever be stored.
+test('record links: a new link carries the key of the live table; the same or a missing record is refused', async () => {
+  const { linkPatients } = require('./dist/patient-service/src/modules/clinical/mpi.controller.js');
+  const audit = require('./dist/shared/audit.js'); const keys = JSON.parse(await readFile(new URL('./fixtures/live-dynamodb-keys.json', import.meta.url), 'utf8'));
+  const table = Object.values(keys).flatMap(value => [value, ...Object.values(value ?? {})]).find(value => JSON.stringify(value)?.includes('mpiId'));
+  assert.ok(table, 'the fixture still names mpiId');
+  const written = []; mock.method(audit, 'writeAuditLog', async () => {});
+  mock.method(aws, 'getRegionalClient', () => ({ send: async command => { written.push(command.input.Item); return {}; } }));
+  const app = express(); app.use(express.json(), (req, _res, next) => { req.user = { id: 'test-doctor', region: 'US', isDoctor: true }; next(); }); app.post('/mpi/link', linkPatients);
+  const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const link = async body => fetch(`http://127.0.0.1:${server.address().port}/mpi/link`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-user-region': 'US' }, body: JSON.stringify(body) });
+  try {
+    const response = await link({ sourcePatientId: 'p1', targetPatientId: 'p2' }); assert.equal(response.status, 201);
+    assert.ok(written[0].mpiId); assert.equal(written[0].mpiId, (await response.json()).meta.linkId);
+    for (const body of [{ sourcePatientId: 'p1', targetPatientId: 'p1' }, { sourcePatientId: 'p1' }, { sourcePatientId: { a: 1 }, targetPatientId: 'p2' }]) assert.equal((await link(body)).status, 400);
+    assert.equal(written.length, 1);
+  } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
+});
+
 // Phase 4 review 2 #1 and #4: a patient's profile photo must be an object directly in their own folder (the old
 // "contains my id" test let another user's key through, which the profile read then signed for download), and
 // admin ids recorded on the row never come back.
@@ -228,5 +247,40 @@ test('patient profile photo: own folder only; admin ids are not returned', async
     assert.equal(external.status, 200, JSON.stringify(external.body));
     assert.equal(Object.values(writes.at(-1).ExpressionAttributeValues ?? {}).includes('test-patient-initials'), false,
       'a value that is no stored object is not saved as the photo');
+  } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
+});
+
+test('the HL7 interface is for administrators: nobody else can file or list messages (found 2026-12-23)', async () => {
+  const auth = require('./dist/patient-service/src/middleware/auth.middleware.js');
+  let user, calls = 0;
+  mock.method(auth, 'authMiddleware', (req, _res, next) => { req.user = user; next(); });
+  mock.method(audit, 'writeAuditLog', async () => undefined);
+  mock.method(aws, 'getRegionalClient', () => ({ send: async () => { calls++; return { Items: [] }; } }));
+  const router = require('./dist/patient-service/src/routes/patient.routes.js').default;
+  const app = express(); app.use(express.json()); app.use(router);
+  const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const url = `http://127.0.0.1:${server.address().port}`, headers = { 'content-type': 'application/json', 'x-user-region': 'EU' };
+  const send = () => fetch(`${url}/hl7/receive`, { method: 'POST', headers, body: JSON.stringify({ message: 'MSH|^~\\&|LAB|LAB1|MC|MC|20260101||ZZZ^Z01|1|P|2.5.1' }) });
+  try {
+    for (user of [{ id: 'test-patient', sub: 'test-patient', region: 'EU' }, { id: 'test-doctor', sub: 'test-doctor', region: 'EU', isDoctor: true }]) {
+      assert.equal((await send()).status, 403); assert.equal((await fetch(`${url}/hl7/messages`, { headers })).status, 403);
+    }
+    assert.equal(calls, 0, 'nothing read or stored');
+    user = { id: 'test-admin', sub: 'test-admin', region: 'EU', isAdmin: true };
+    assert.equal((await send()).status, 422, 'an unknown message type is refused by the handler itself');
+    assert.equal((await fetch(`${url}/hl7/messages`, { headers })).status, 200);
+  } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
+});
+
+test('a case report is found on a later page: DynamoDB cuts the page before it filters (found 2026-12-23)', async () => {
+  const pages = [{ Items: [], LastEvaluatedKey: { at: 1 } }, { Items: [{ reportId: 'ecr-1', authorId: 'test-doctor', patientId: 'test-patient' }] }]; const starts = [];
+  mock.method(audit, 'writeAuditLog', async () => undefined);
+  mock.method(aws, 'getRegionalClient', () => ({ send: async ({ input }) => { assert.equal(input.Limit, undefined); starts.push(input.ExclusiveStartKey); return input.ExclusiveStartKey ? pages[1] : pages[0]; } }));
+  const { getECR } = require('./dist/patient-service/src/modules/clinical/ecr.controller.js');
+  const app = express(); app.use((req, _res, next) => { req.user = { id: 'test-doctor', region: 'EU', isDoctor: true }; next(); }); app.get('/ecr/:reportId', getECR);
+  const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/ecr/ecr-1`, { headers: { 'x-user-region': 'EU' } });
+    assert.equal(response.status, 200, await response.text()); assert.deepEqual(starts, [undefined, { at: 1 }]);
   } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
 });

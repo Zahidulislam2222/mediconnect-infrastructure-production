@@ -55,6 +55,10 @@ const holdCutoff = (): string => new Date(Date.now() - PAYOUT_HOLD_DAYS * DAY_MS
 /** Appointments of one payout: their claims and the payout record fit one DynamoDB transaction (100 items). */
 const PAYOUT_MAX_APPOINTMENTS = 99;
 
+/** Only visits that are still paid: the refund webhook changes paymentStatus and leaves the visit COMPLETED. */
+const PAID_VISIT = 'paymentStatus IN (:paid, :subscriptionFree)';
+const PAID_VISIT_VALUES = { ':paid': 'paid', ':subscriptionFree': 'subscription_free' };
+
 /** The same doctor and appointments always give the same payout id, so a repeated run reuses one Stripe idempotency key. */
 const payoutIdFor = (doctorId: string, appointmentIds: string[]): string =>
     createHash('sha256').update(JSON.stringify([doctorId, [...appointmentIds].sort()])).digest('hex').slice(0, 32);
@@ -70,9 +74,9 @@ const payoutEligibleAppointments = (db: ReturnType<typeof getRegionalClient>, cu
         TableName: TABLE_APPOINTMENTS,
         IndexName: 'StatusIndex',
         KeyConditionExpression: '#s = :completed AND createdAt <= :cutoff',
-        FilterExpression: 'timeSlot <= :cutoff AND (attribute_not_exists(payoutProcessed) OR payoutProcessed = :false)',
+        FilterExpression: `timeSlot <= :cutoff AND ${PAID_VISIT} AND (attribute_not_exists(payoutProcessed) OR payoutProcessed = :false)`,
         ExpressionAttributeNames: { '#s': 'status' },
-        ExpressionAttributeValues: { ':completed': 'COMPLETED', ':cutoff': cutoff, ':false': false },
+        ExpressionAttributeValues: { ':completed': 'COMPLETED', ':cutoff': cutoff, ':false': false, ...PAID_VISIT_VALUES },
         ExclusiveStartKey,
     }));
 
@@ -269,9 +273,9 @@ export const executePayouts = catchAsync(async (req: Request, res: Response) => 
                     TableName: TABLE_APPOINTMENTS,
                     Key: { appointmentId: apt.appointmentId },
                     UpdateExpression: 'SET payoutProcessed = :true, payoutId = :pid',
-                    ConditionExpression: '#s = :completed AND (attribute_not_exists(payoutProcessed) OR payoutProcessed = :false)',
+                    ConditionExpression: `#s = :completed AND ${PAID_VISIT} AND (attribute_not_exists(payoutProcessed) OR payoutProcessed = :false)`,
                     ExpressionAttributeNames: { '#s': 'status' },
-                    ExpressionAttributeValues: { ':true': true, ':false': false, ':completed': 'COMPLETED', ':pid': payoutId },
+                    ExpressionAttributeValues: { ':true': true, ':false': false, ':completed': 'COMPLETED', ':pid': payoutId, ...PAID_VISIT_VALUES },
                 } })),
             ] }));
         } catch (err: any) {

@@ -22,6 +22,7 @@ const eventBus = require('./dist/shared/event-bus.js');
 const billing = require('./dist/booking-service/src/controllers/billing.controller.js');
 const pdf = require('./dist/booking-service/src/utils/pdf-generator.js');
 
+process.env.DYNAMO_TABLE_DOCTORS = process.env.TABLE_DOCTORS; // one table, two setting names
 const APPOINTMENTS = process.env.TABLE_APPOINTMENTS, BILLS = process.env.TABLE_TRANSACTIONS, LOCKS = process.env.TABLE_LOCKS;
 const PATIENTS = process.env.TABLE_PATIENTS, DOCTORS = process.env.TABLE_DOCTORS;
 const KEYS = { [APPOINTMENTS]: ['appointmentId'], [BILLS]: ['billId'], [LOCKS]: ['lockId'],
@@ -95,6 +96,9 @@ const cancelled = codes => Object.assign(new Error('Transaction cancelled'), {
 /** Assigning undefined to process.env stores the string "undefined", so an absent value is deleted instead. */
 const restoreSetting = (name, value) => { if (value === undefined) delete process.env[name]; else process.env[name] = value; };
 const HOUR = 3600_000;
+/** Noon UTC in four days: inside WORKING_HOURS and on the half-hour grid. */
+const bookable = (clock = '12:00', days = 4) => `${slot(days * 24 * HOUR).slice(0, 10)}T${clock}:00Z`;
+const WORKING_HOURS = Object.fromEntries(['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].map(day => [day, '09:00-17:00']));
 const slot = offsetMs => new Date(Date.now() + offsetMs).toISOString().split('.')[0] + 'Z';
 const appointment = (overrides = {}) => ({
   appointmentId: 'test-apt', patientId: 'test-patient', doctorId: 'test-doctor', timeSlot: slot(72 * HOUR),
@@ -108,7 +112,7 @@ const appointment = (overrides = {}) => ({
 
 function harness({ region = 'US', appointments = [appointment()], refund = 'succeeded', stripeKey = true, failFinalize = 0,
   bills = [], beforeFinalize = null, providerRefunds = [], commitThenFail = 0, afterStatusQuery = null, failDecrypt = false,
-  subscription = null, doctorSpecialty = undefined, failDobDecrypt = false, failNameDecrypt = false, beforeClaim = null, visitConflicts = 0 } = {}) {
+  subscription = null, doctorSpecialty = undefined, failDobDecrypt = false, failNameDecrypt = false, beforeClaim = null, visitConflicts = 0, payment = {} } = {}) {
   const rows = new Map();
   const key = (table, item) => `${table}|${KEYS[table].map(k => item[k]).join('|')}`;
   const put = (table, item) => rows.set(key(table, item), structuredClone(item));
@@ -121,7 +125,7 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
   for (const row of bills) put(BILLS, row);
   // The patient service stores the profile email KMS-encrypted (R5).
   put(PATIENTS, { patientId: 'test-patient', name: 'Test Patient', isIdentityVerified: true, email: 'phi:kms:patient@example.test' });
-  put(DOCTORS, { doctorId: 'test-doctor', name: 'Test Doctor', verificationStatus: 'APPROVED', consultationFee: 50,
+  put(DOCTORS, { doctorId: 'test-doctor', name: 'Test Doctor', verificationStatus: 'APPROVED', consultationFee: 50, schedule: WORKING_HOURS, timezone: 'UTC',
     // Doctor profiles store the specialty display name as `specialization` (B4).
     ...(doctorSpecialty ? { specialization: doctorSpecialty } : {}) });
   const SUBS = process.env.TABLE_SUBSCRIPTIONS;
@@ -132,7 +136,7 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
   const stripe = { refundCalls: [], refunds: new Map(), created: structuredClone(providerRefunds), captured: [], listCalls: 0 };
   stripe.expireKeys = () => stripe.refunds.clear();
   let finalizeFailures = failFinalize, committedFailures = commitThenFail;
-  mock.method(aws, 'getSSMParameter', async name => /cleanup/.test(name) ? CLEANUP_SECRET : (stripeKey ? 'sk_test_key' : undefined));
+  mock.method(aws, 'getSSMParameter', async name => /cleanup/.test(name) ? CLEANUP_SECRET : (stripeKey === true ? 'sk_test_key' : stripeKey || undefined));
   const audits = [];
   mock.method(audit, 'writeAuditLog', async (...args) => { audits.push(args); });
   const decryptRegions = [];
@@ -168,9 +172,10 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
       return { object: 'list', data: all.slice(start, start + 1).map(r => structuredClone(r)), has_more: start + 1 < all.length };
     } };
     this.paymentIntents = {
-      create: async () => ({ id: 'pi_new', status: 'requires_capture' }),
-      capture: async id => { stripe.captured.push(id); return { id, status: 'succeeded' }; },
-      cancel: async id => ({ id, status: 'canceled' }),
+      create: async () => { if (payment.create) throw payment.create; return { id: 'pi_new', status: 'requires_capture' }; },
+      capture: async id => { if (!payment.captureLost) stripe.captured.push(id); if (payment.capture) throw payment.capture; return { id, status: 'succeeded' }; },
+      cancel: async id => { if (payment.cancel) throw payment.cancel; return { id, status: 'canceled' }; },
+      retrieve: async id => { if (payment.retrieve) throw payment.retrieve; return { id, status: payment.status }; },
     };
   });
   const regions = new Set();
@@ -185,7 +190,17 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
         if (afterStatusQuery) { const hook = afterStatusQuery; afterStatusQuery = null; hook({ apt: id => get(APPOINTMENTS, { appointmentId: id }) }); }
         return { Items: items };
       }
-      if (input.IndexName === 'PatientIndex') return { Items: [] };
+      if (input.IndexName === 'PatientIndex') {
+        // One row per page, and the filter after the page is cut, as DynamoDB does with Limit: a reader of one page misses rows.
+        const v = input.ExpressionAttributeValues, all = table(input.TableName).filter(row => row.patientId === v[':pid']);
+        const at = input.ExclusiveStartKey?.at ?? 0;
+        return { Items: all.slice(at, at + 1).filter(row => holds(row, input.FilterExpression, input.ExpressionAttributeNames, v)).map(row => structuredClone(row)),
+          LastEvaluatedKey: at + 1 < all.length ? { at: at + 1 } : undefined };
+      }
+      if (input.IndexName === 'DoctorIndex') {
+        assert.equal(input.FilterExpression, 'timeSlot > :from AND timeSlot < :to'); const v = input.ExpressionAttributeValues;
+        return { Items: table(APPOINTMENTS).filter(a => a.doctorId === v[':did'] && a.timeSlot > v[':from'] && a.timeSlot < v[':to']).map(a => ({ timeSlot: a.timeSlot, status: a.status })) };
+      }
       throw new Error(`Unexpected query ${input.TableName}/${input.IndexName}`);
     }
     if (kind === 'PutCommand') {
@@ -254,8 +269,10 @@ function harness({ region = 'US', appointments = [appointment()], refund = 'succ
     markNoShow: (as = user('test-doctor', { isDoctor: true }), appointmentId = 'test-apt') => invoke(controller.updateAppointment,
       { body: { appointmentId, status: 'CANCELLED_NO_SHOW' }, user: as }),
     user,
+    assignCodes: (as = user('test-doctor', { id: 'test-doctor', isDoctor: true }), cptCodes = ['99213']) => invoke(
+      require('./dist/booking-service/src/controllers/cpt.controller.js').assignCPTToAppointment, { body: { appointmentId: 'test-apt', cptCodes }, user: as }),
     patientCheckIn: (body = { patientArrived: true }) => invoke(controller.updateAppointment, { body: { appointmentId: 'test-apt', ...body }, user: user('test-patient') }),
-    book: (extra = {}) => invoke(controller.createBooking, { body: { doctorId: 'test-doctor', timeSlot: slot(96 * HOUR), paymentToken: 'pm_test', ...extra }, user: user('test-patient') }),
+    book: (extra = {}) => invoke(controller.createBooking, { body: { doctorId: 'test-doctor', timeSlot: bookable(), paymentToken: 'pm_test', ...extra }, user: user('test-patient') }),
   };
 }
 const claimsRefund = text => /\brefunded\b|refund has been (issued|initiated)/i.test(text ?? '');
@@ -312,6 +329,42 @@ for (const region of ['US', 'EU']) {
     } finally { mock.restoreAll(); }
   });
 }
+
+test("billing codes: only the visit's approved doctor, only after the visit, and one bill however often it is sent (found 2026-12-23)", async () => {
+  try {
+    const h = harness({ appointments: [appointment({ status: 'COMPLETED' })] });
+    h.put(DOCTORS, { doctorId: 'other-doctor', verificationStatus: 'APPROVED' });
+    for (const as of [h.user('test-patient', { id: 'test-patient' }), h.user('other-doctor', { id: 'other-doctor', isDoctor: true }), h.user('test-doctor', { id: 'test-doctor' })]) {
+      assert.equal((await h.assignCodes(as)).status, 404, as.sub);
+    }
+    assert.equal(h.apt().cptCodes, undefined); assert.equal(h.billRows().length, 0);
+    const statuses = (await Promise.all([h.assignCodes(), h.assignCodes()])).map(({ status }) => status).sort();
+    assert.deepEqual(statuses, [200, 409]); assert.equal((await h.assignCodes()).status, 409);
+    assert.deepEqual(h.billRows().map(({ billId, status, patientId }) => [billId, status, patientId]), [['cpt-test-apt', 'PENDING', 'test-patient']]);
+    assert.equal(h.apt().cptFee, h.billRows()[0].amount);
+    mock.restoreAll();
+    const early = harness(); assert.equal((await early.assignCodes()).status, 409, 'a visit that has not taken place'); assert.equal(early.billRows().length, 0);
+    mock.restoreAll();
+    const suspended = harness({ appointments: [appointment({ status: 'COMPLETED' })] }); suspended.put(DOCTORS, { doctorId: 'test-doctor', verificationStatus: 'SUSPENDED' });
+    assert.equal((await suspended.assignCodes()).status, 404); assert.equal(suspended.billRows().length, 0);
+  } finally { mock.restoreAll(); }
+});
+
+test('the care link survives a cancellation while another visit with the doctor exists, and ends with the last one (D-17)', async () => {
+  const link = [{ PK: 'PATIENT#test-patient', SK: 'DOCTOR#test-doctor' }, { PK: 'DOCTOR#test-doctor', SK: 'PATIENT#test-patient' }];
+  // Cancelled visits come first, so a reader that looks at one row finds none that counts.
+  const old = ['old-1', 'old-2'].map(appointmentId => appointment({ appointmentId, status: 'CANCELLED' }));
+  for (const by of ['patient', 'doctor']) for (const [label, others, kept] of [
+    ['a completed visit', [...old, appointment({ appointmentId: 'z-done', status: 'COMPLETED' })], 2], ['a confirmed visit', [...old, appointment({ appointmentId: 'z-next' })], 2],
+    ['only cancelled visits', old, 0], ['a visit with another doctor', [...old, appointment({ appointmentId: 'z-other', doctorId: 'other-doctor' })], 0]]) {
+    const h = harness({ appointments: [...others, appointment()] });
+    for (const row of link) h.put(process.env.TABLE_GRAPH, { ...row, relationship: 'isTreatedBy' });
+    const result = await (by === 'patient' ? h.patientCancel() : h.doctorCancel());
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal(h.graphRows().length, kept, `${by} cancels, ${label}`);
+    mock.restoreAll();
+  }
+});
 
 test('a cancellation notice that cannot be addressed is logged, not swallowed', async () => {
   try {
@@ -511,7 +564,7 @@ test('a booking reads the encrypted profile name and date of birth once and stor
   try {
     const h = harness({ appointments: [] });
     h.put(PATIENTS, { patientId: 'test-patient', name: 'phi:kms:Test Patient', dob: 'phi:kms:1990-06-15', isIdentityVerified: true, email: 'phi:kms:patient@example.test' });
-    h.put(DOCTORS, { doctorId: 'test-doctor', name: 'phi:kms:Test Doctor', verificationStatus: 'APPROVED', consultationFee: 50 });
+    h.put(DOCTORS, { doctorId: 'test-doctor', name: 'phi:kms:Test Doctor', verificationStatus: 'APPROVED', consultationFee: 50, schedule: WORKING_HOURS, timezone: 'UTC' });
     const result = await h.book();
     assert.equal(result.status, 200);
     const [booked] = h.bookedAppointments();
@@ -550,7 +603,7 @@ test('a date of birth that is unreadable or not a date never blocks a booking an
 test('the doctor calendar event carries a neutral title, never the patient name (review 2026-12-11)', async () => {
   try {
     const h = harness({ appointments: [] });
-    h.put(DOCTORS, { doctorId: 'test-doctor', name: 'phi:kms:Test Doctor', verificationStatus: 'APPROVED', consultationFee: 50, googleRefreshToken: 'aes1:test' });
+    h.put(DOCTORS, { doctorId: 'test-doctor', name: 'phi:kms:Test Doctor', verificationStatus: 'APPROVED', consultationFee: 50, schedule: WORKING_HOURS, timezone: 'UTC', googleRefreshToken: 'aes1:test' });
     mock.method(kms, 'decryptToken', async () => 'test-refresh-token');
     const events = [];
     mock.method(require('googleapis').google, 'calendar', () => ({ events: { insert: async request => { events.push(request); return { data: { id: 'test-event' } }; } } }));
@@ -567,7 +620,7 @@ test('the doctor calendar event carries a neutral title, never the patient name 
 test('the confirmation names a doctor whose stored name already carries the title only once', async () => {
   try {
     const h = harness({ appointments: [] });
-    h.put(DOCTORS, { doctorId: 'test-doctor', name: 'Dr. Mehz', verificationStatus: 'APPROVED', consultationFee: 50 }); // a legacy plain name
+    h.put(DOCTORS, { doctorId: 'test-doctor', name: 'Dr. Mehz', verificationStatus: 'APPROVED', consultationFee: 50, schedule: WORKING_HOURS, timezone: 'UTC' }); // a legacy plain name
     assert.equal((await h.book()).status, 200);
     const { appointmentId } = h.bookedAppointments()[0];
     await new Promise(done => setTimeout(done, 25));
@@ -603,7 +656,7 @@ test('a name sent by the client is never stored or shown; a profile without a na
   try {
     const h = harness({ appointments: [] });
     h.put(PATIENTS, { patientId: 'test-patient', isIdentityVerified: true, email: 'phi:kms:patient@example.test' });
-    h.put(DOCTORS, { doctorId: 'test-doctor', verificationStatus: 'APPROVED', consultationFee: 50 });
+    h.put(DOCTORS, { doctorId: 'test-doctor', verificationStatus: 'APPROVED', consultationFee: 50, schedule: WORKING_HOURS, timezone: 'UTC' });
     const result = await h.book({ patientName: 'Injected Patient', doctorName: 'Injected Doctor' });
     assert.equal(result.status, 200);
     const [booked] = h.bookedAppointments();
@@ -649,14 +702,14 @@ test('a free GP visit spent by a concurrent booking is never granted twice', asy
     assert.equal(result.body.code, 'FREE_GP_VISIT_UNAVAILABLE');
     assert.equal(h.sub().freeGpVisitsRemaining, 0, 'never negative');
     assert.equal(h.bookedAppointments().length, 0, 'no unpaid appointment');
-    assert.equal(h.lockFor(slot(96 * HOUR)).length, 0, 'slot released');
+    assert.equal(h.lockFor(bookable()).length, 0, 'slot released');
   } finally { mock.restoreAll(); }
 });
 
 test('a booking that loses the slot keeps the free GP visit', async () => {
   try {
     const h = harness({ appointments: [], subscription: premium(1), doctorSpecialty: 'General Practice' });
-    h.put(LOCKS, { lockId: `test-doctor#${slot(96 * HOUR)}`, status: 'BOOKED', appointmentId: 'test-other' });
+    h.put(LOCKS, { lockId: `test-doctor#${bookable()}`, status: 'BOOKED', appointmentId: 'test-other' });
     const result = await h.book();
     assert.equal(result.status, 409);
     assert.equal(h.sub().freeGpVisitsRemaining, 1);
@@ -1106,7 +1159,7 @@ test('the free GP visit follows the doctor specialization display name, never a 
   ]) {
     try {
       const h = harness({ appointments: [], subscription: premium(1) });
-      h.put(DOCTORS, { doctorId: 'test-doctor', name: 'Test Doctor', verificationStatus: 'APPROVED', consultationFee: 50, ...doctor });
+      h.put(DOCTORS, { doctorId: 'test-doctor', name: 'Test Doctor', verificationStatus: 'APPROVED', consultationFee: 50, schedule: WORKING_HOURS, timezone: 'UTC', ...doctor });
       assert.equal((await h.book()).status, 200, label);
       assert.equal(h.bookedAppointments()[0].isFreeGpVisit, free, label);
       assert.equal(h.sub().freeGpVisitsRemaining, free ? 0 : 1, label);
@@ -1250,4 +1303,89 @@ test('a visit that did not happen is the doctor\'s fault only when the patient a
     const h = harness({ appointments: [appointment({ timeSlot: new Date(start).toISOString(), patientArrived: true, patientArrivedAt: new Date(start + 15 * MINUTE).toISOString() })] });
     assert.equal((await h.cleanup()).body.processed, 0); assert.equal(h.apt().status, 'CONFIRMED');
   } finally { mock.restoreAll(); }
+});
+
+// ── Payment outcomes: the answer matches what happened to the money (found 2026-12-23) ───────────────────────────
+const providerError = (type, code) => Object.assign(new Error('test: sk_test_secret in a provider message'), { type, code });
+const lost = providerError('StripeConnectionError');
+for (const [label, payment, status, code, booked, refunds] of [
+  ['a declined card can be replaced at once', { create: providerError('StripeCardError', 'card_declined') }, 402, 'CARD_DECLINED', false, 0],
+  ['a provider fault is not called a decline', { create: providerError('StripeAuthenticationError') }, 503, 'PAYMENT_UNAVAILABLE', false, 0],
+  ['taken, answer lost: the booking is made', { capture: lost, cancel: providerError('StripeInvalidRequestError'), status: 'succeeded' }, 200, undefined, true, 0],
+  ['not taken and released: not charged', { capture: lost, captureLost: true }, 402, 'PAYMENT_NOT_TAKEN', false, 0],
+  ['nothing can be read: never "not charged"', { capture: lost, cancel: lost, retrieve: lost }, 502, 'PAYMENT_OUTCOME_UNKNOWN', false, 0],
+  ['still open after every step: unknown too', { capture: lost, cancel: lost, status: 'requires_capture' }, 502, 'PAYMENT_OUTCOME_UNKNOWN', false, 0],
+]) {
+  test(`booking payment: ${label}`, async () => {
+    try {
+      const h = harness({ appointments: [], payment });
+      const result = await h.book();
+      assert.deepEqual([result.status, result.body.code], [status, code]);
+      assert.equal(h.bookedAppointments().length, booked ? 1 : 0);
+      assert.equal(h.stripe.refundCalls.length, refunds);
+      assert.equal(JSON.stringify(result.body).includes('sk_test'), false, 'provider messages stay out of the answer');
+      if (code === 'PAYMENT_OUTCOME_UNKNOWN') assert.doesNotMatch(result.body.message, /not been charged/);
+      if (!booked) assert.equal((await h.book()).status, status, 'the slot is free again');
+    } finally { mock.restoreAll(); }
+  });
+}
+test('booking payment: a step failing after the booking is stored neither refunds nor reports an error', async () => {
+  try {
+    const h = harness({ appointments: [] });
+    audit.writeAuditLog.mock.mockImplementation(async () => { throw new Error('test: audit store down'); });
+    assert.equal((await h.book()).status, 200);
+    assert.deepEqual([h.bookedAppointments().length, h.stripe.refundCalls.length], [1, 0]);
+  } finally { mock.restoreAll(); }
+});
+test('booking payment: a live key is refused, nothing is requested and the slot is free again', async () => {
+  try {
+    const h = harness({ appointments: [], stripeKey: 'sk_live_key' });
+    for (const attempt of [1, 2]) assert.deepEqual([(await h.book()).body.code, attempt], ['PAYMENT_UNAVAILABLE', attempt]);
+    assert.deepEqual([h.stripe.captured.length, h.bookedAppointments().length], [0, 0]);
+  } finally { mock.restoreAll(); }
+});
+test('a patient whose erasure is approved or done cannot book; a requested or refused one can', async () => {
+  for (const [extra, status] of [[{ erasureApproval: { decision: 'APPROVED' } }, 403], [{ status: 'ERASED_WITH_RETENTION' }, 403], [{ erasureApproval: { decision: 'REFUSED' } }, 200], [{ erasure: { state: 'REVIEW_REQUIRED' } }, 200]]) {
+    try {
+      const h = harness({ appointments: [] });
+      h.put(PATIENTS, { patientId: 'test-patient', name: 'Test Patient', isIdentityVerified: true, email: 'phi:kms:patient@example.test', ...extra });
+      const result = await h.book();
+      assert.equal(result.status, status, JSON.stringify(extra));
+      if (status === 403) assert.deepEqual([result.body.code, h.stripe.captured.length], ['ACCOUNT_CLOSING', 0]);
+    } finally { mock.restoreAll(); }
+  }
+});
+
+// ── D-12, found by the local journeys of 2026-12-23: a visit at 23:30 was booked and charged for a 09:00-17:00 doctor ──
+test('a visit is booked only inside the working hours, on the slot grid and on a real date; a refusal takes no money and no slot', async () => {
+  for (const [label, timeSlot, status] of [['before work', bookable('08:30'), 409], ['ends after work', bookable('17:00'), 409], ['last slot', bookable('16:30'), 200], ['first slot', bookable('09:00'), 200],
+    ['off the grid', bookable('12:10'), 409], ['seconds', bookable().replace(':00Z', ':30Z'), 409], ['night', bookable('23:30'), 409], ['too far ahead', bookable('12:00', 400), 409],
+    ['not a date', 'next tuesday', 400], ['another offset, same instant', bookable().replace('T12:00:00Z', 'T18:00:00+06:00'), 200], ['the past', bookable('12:00', -2), 400]]) {
+    try {
+      const h = harness({ appointments: [] }); const result = await h.book({ timeSlot });
+      assert.equal(result.status, status, `${label}: ${JSON.stringify(result.body)}`);
+      if (status === 409) assert.equal(result.body.code, 'SLOT_NOT_AVAILABLE');
+      if (status !== 200) assert.equal(h.bookedAppointments().length + h.billRows().length + h.lockFor(timeSlot).length, 0, label);
+      else assert.match(h.bookedAppointments()[0].timeSlot, /^\d{4}-\d\d-\d\dT\d\d:\d\d:00Z$/, label);
+    } finally { mock.restoreAll(); }
+  }
+});
+
+test('working hours count in the time zone of the doctor; a day off, no schedule or an unknown time zone offers nothing', async () => {
+  const at = async doctor => { try {
+    const h = harness({ appointments: [] }); h.put(DOCTORS, { doctorId: 'test-doctor', name: 'Test Doctor', verificationStatus: 'APPROVED', consultationFee: 50, ...doctor });
+    return (await h.book()).status; } finally { mock.restoreAll(); } };
+  const off = Object.fromEntries(Object.keys(WORKING_HOURS).map(day => [day, 'OFF'])), older = Object.fromEntries(Object.keys(WORKING_HOURS).map(day => [day.toLowerCase(), { startTime: '09:00', endTime: '17:00' }]));
+  for (const [doctor, status] of [[{ schedule: WORKING_HOURS, timezone: 'Asia/Tokyo' }, 409], [{ schedule: WORKING_HOURS, timezone: 'Europe/Berlin' }, 200], [{ schedule: WORKING_HOURS }, 200], [{ schedule: older }, 200],
+    [{ schedule: off }, 409], [{}, 409], [{ schedule: 'always' }, 409], [{ schedule: WORKING_HOURS, timezone: 'Mars/Base' }, 409]]) assert.equal(await at(doctor), status, JSON.stringify(doctor));
+});
+
+test('a visit that would overlap another one of the doctor is refused, also when the working hours have moved since', async () => {
+  for (const [status, expected] of [['CONFIRMED', 409], ['IN_PROGRESS', 409], ['CANCELLED', 200], ['REFUNDED', 200]]) {
+    try {
+      const h = harness({ appointments: [appointment({ timeSlot: bookable('11:45'), status })] });
+      assert.equal((await h.book()).status, expected, status);
+      assert.equal((await h.book({ timeSlot: bookable('12:30') })).status, 200, 'the next free slot stays bookable');
+    } finally { mock.restoreAll(); }
+  }
 });

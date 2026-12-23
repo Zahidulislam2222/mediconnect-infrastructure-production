@@ -1,6 +1,6 @@
 import { readFhirPatient } from '../../../shared/fhir-patient';
 import { resolveAuthRegion } from '../../../shared/region-context';
-import { Router, Request, Response } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
 import { getRegionalClient } from '../../../shared/aws-config';
 import { ScanCommand, GetCommand } from "@aws-sdk/lib-dynamodb";
 import {
@@ -189,8 +189,12 @@ router.put(['/patients/:id', '/:id'], requireIdentityVerification, validate({ bo
 // ==========================================
 // 🔗 5. HL7 v2.x INTEGRATION LAYER
 // ==========================================
-router.post('/hl7/receive', validate({ body: ReceiveHL7Body }), receiveHL7Message);
-router.get('/hl7/messages', getHL7Messages);
+// For routes about every patient at once (HL7 interface, population export, patient search): no care relationship can
+// limit them, and the doctor role is given at sign-up, before approval. No page or partner uses them yet.
+const requireAdministrator = (req: Request, res: Response, next: NextFunction) =>
+    (req as any).user?.isAdmin === true ? next() : res.status(403).json({ error: 'Administrative access required' });
+router.post('/hl7/receive', requireAdministrator, validate({ body: ReceiveHL7Body }), receiveHL7Message);
+router.get('/hl7/messages', requireAdministrator, getHL7Messages);
 router.get('/hl7/supported', getSupportedTypes);
 
 // ==========================================
@@ -227,10 +231,10 @@ router.put('/immunizations/:patientId/:immunizationId', patientFromPath, validat
 // ==========================================
 // 📦 10. BULK FHIR $export
 // ==========================================
-router.post('/fhir/\\$export', validate({ query: StartExportQuery }), startBulkExport);
-router.get('/fhir/\\$export-poll/:exportId', pollBulkExport);
-router.get('/fhir/\\$export-download/:exportId/:resourceType', downloadExportFile);
-router.get('/fhir/export-jobs', listExportJobs);
+router.post('/fhir/\\$export', requireAdministrator, validate({ query: StartExportQuery }), startBulkExport);
+router.get('/fhir/\\$export-poll/:exportId', requireAdministrator, pollBulkExport);
+router.get('/fhir/\\$export-download/:exportId/:resourceType', requireAdministrator, downloadExportFile);
+router.get('/fhir/export-jobs', requireAdministrator, listExportJobs);
 
 // ==========================================
 // 🏘️ 11. SDOH (Social Determinants of Health)
@@ -244,10 +248,10 @@ router.get('/sdoh/observations/:patientId', patientFromPath, getSDOHObservations
 // ==========================================
 // 🔗 12. MASTER PATIENT INDEX (MPI)
 // ==========================================
-router.post('/mpi/search', validate({ body: SearchMPIBody }), searchMPI);
-router.post('/mpi/link', validate({ body: LinkPatientsBody }), linkPatients);
+router.post('/mpi/search', requireAdministrator, validate({ body: SearchMPIBody }), searchMPI);
+router.post('/mpi/link', requireAdministrator, validate({ body: LinkPatientsBody }), linkPatients);
 router.get('/mpi/links/:patientId', patientFromPath, getPatientLinks);
-router.get('/mpi/duplicates', scanDuplicates);
+router.get('/mpi/duplicates', requireAdministrator, scanDuplicates);
 
 // ==========================================
 // 📋 13. CARE PLANS (FHIR CarePlan)

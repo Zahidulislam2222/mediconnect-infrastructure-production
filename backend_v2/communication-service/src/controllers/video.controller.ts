@@ -10,7 +10,7 @@ import { safeError } from "../../../shared/logger";
 import { publishEvent, EventType } from '../../../shared/event-bus';
 import { loadAnalyticsRow } from '../../../shared/analytics-sink';
 import { createHash, randomUUID } from "crypto";
-import { requiredEnv, setting } from '../../../shared/settings';
+import { getCancellationSettings, requiredEnv, setting } from '../../../shared/settings';
 import { checkInRefusal, isAppointmentPatient } from '../../../shared/check-in';
 
 const catchAsync = (fn: any) => (req: Request, res: Response, next: NextFunction) => {
@@ -33,9 +33,10 @@ async function recordArrival(db: ReturnType<typeof getRegionalClient>, apt: Reco
             TableName: "mediconnect-appointments",
             Key: { appointmentId: apt.appointmentId },
             UpdateExpression: `SET patientArrived = :arrived, patientArrivedAt = if_not_exists(patientArrivedAt, :arrivedAt)${apt.resource ? ", #res.#s = :fhirArrived" : ""}`,
-            ConditionExpression: "#s = :status AND attribute_not_exists(cancellationClaim)",
+            // As in booking: a claim whose request died does not block the visit for ever.
+            ConditionExpression: "#s = :status AND (attribute_not_exists(cancellationClaim) OR cancellationClaimedAt < :staleClaim)",
             ExpressionAttributeNames: { "#s": "status", ...(apt.resource ? { "#res": "resource" } : {}) },
-            ExpressionAttributeValues: { ":arrived": true, ":arrivedAt": new Date().toISOString(), ":status": apt.status, ...(apt.resource ? { ":fhirArrived": "arrived" } : {}) }
+            ExpressionAttributeValues: { ":arrived": true, ":arrivedAt": new Date().toISOString(), ":status": apt.status, ":staleClaim": new Date(Date.now() - getCancellationSettings().claimTtlSeconds * 1000).toISOString(), ...(apt.resource ? { ":fhirArrived": "arrived" } : {}) }
         }));
         return true;
     } catch (error: any) {

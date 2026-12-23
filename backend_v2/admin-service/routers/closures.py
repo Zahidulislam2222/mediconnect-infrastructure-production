@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from middleware.auth import require_admin
 from utils.dynamo import get_table, TABLE_DOCTORS, TABLE_APPOINTMENTS
 from utils.audit import write_audit_log
+from utils.phi import readable
 from utils.doctor_status import (ERASED_DOCTOR_STATUS, NOT_ERASED_CONDITION, PENDING_CLOSURE_STATUS, SUSPENDED_DOCTOR_STATUS,
                                  is_condition_failure, is_erased)
 
@@ -50,7 +51,7 @@ async def list_pending_closures(
     )
 
     return {
-        "pendingClosures": response.get("Items", []),
+        "pendingClosures": [readable(item, region) for item in response.get("Items", [])],
         "count": len(response.get("Items", [])),
     }
 
@@ -88,8 +89,8 @@ async def get_closure_details(
     )
 
     return {
-        "doctor": doctor,
-        "pendingAppointments": appt_resp.get("Items", []),
+        "doctor": readable(doctor, region),
+        "pendingAppointments": [readable(item, region) for item in appt_resp.get("Items", [])],
         "appointmentCount": len(appt_resp.get("Items", [])),
     }
 

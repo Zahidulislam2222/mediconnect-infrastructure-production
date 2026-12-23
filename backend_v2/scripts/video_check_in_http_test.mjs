@@ -135,3 +135,10 @@ test('a legacy appointment without a FHIR copy is still checked in; a stranger i
   assert.equal((await join(PATIENT)).status, 200); assert.equal(apt.patientArrived, true);
   apt = visit(0); assert.equal((await join(STRANGER)).status, 403); assert.equal(apt.patientArrived, undefined);
 });
+
+test('an abandoned cancellation claim stops blocking the visit once it has expired, as in booking', async () => {
+  const claimed = seconds => visit(0, { cancellationClaim: 'claim-1', cancellationClaimedAt: new Date(Date.now() - seconds * 1000).toISOString() });
+  const ttl = Number(process.env.CANCELLATION_CLAIM_TTL_SECONDS);
+  apt = claimed(ttl - 60); assert.equal((await join(PATIENT)).status, 409, 'still running');
+  apt = claimed(ttl + 60); assert.equal((await join(PATIENT)).status, 200, 'its request died'); assert.equal(apt.patientArrived, true);
+});

@@ -1,5 +1,6 @@
 import { resolveAuthRegion } from '../../../shared/region-context';
 import { Request, Response, NextFunction } from 'express';
+import { hasRole } from '../../../shared/roles';
 import { CognitoJwtVerifier } from "aws-jwt-verify";
 import { COGNITO_CONFIG } from '../../../shared/aws-config';
 import { writeAuditLog } from '../../../shared/audit';
@@ -71,7 +72,7 @@ const createAuthMiddleware = ({ allowPatientWrites = false }: AuthPolicy = {}) =
 
         // --- 2026 PERMISSION ENFORCEMENT (RBAC) ---
         const groups = (payload['cognito:groups'] as string[]) || [];
-        const isDoctor = groups.some(g => g.toLowerCase() === 'doctor' || g.toLowerCase() === 'doctors');
+        const isDoctor = hasRole(groups, 'doctor');
         const isPatient = !isDoctor;
 
         const isReadRequest = req.method === 'GET';

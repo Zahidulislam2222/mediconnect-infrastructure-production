@@ -13,16 +13,19 @@
 // ────────────────────────────────────────────────────────────────────────────
 
 import { Request, Response, NextFunction } from 'express';
+import { createHash } from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
-import { PutCommand, GetCommand } from '@aws-sdk/lib-dynamodb';
+import { GetCommand, ScanCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
 import { getRegionalClient } from './aws-config';
 import { writeAuditLog } from './audit';
 import { checkForBreach } from './breach-detection';
 import { safeError } from './logger';
+import { requestJurisdiction } from './region-context';
 import { setting } from './settings';
 
 const TABLE_EMERGENCY = setting("TABLE_EMERGENCY_ACCESS");
 const DEFAULT_DURATION_MINUTES = 60;
+const MAX_DURATION_MINUTES = 120;
 
 // ─── Emergency Access Reasons (HIPAA-aligned) ────────────────────────────────
 
@@ -37,20 +40,51 @@ export const EMERGENCY_REASONS = [
 
 export type EmergencyReasonCode = typeof EMERGENCY_REASONS[number]['code'];
 
-// ─── In-memory active overrides (per-instance; production: use DynamoDB TTL) ─
+// ─── Active overrides ───────────────────────────────────────────────────────
+// Two rows in TABLE_EMERGENCY_ACCESS, written and ended together:
+//   - the record of the grant (key: the override id), kept for the legal retention period;
+//   - the active override (key: a digest of holder and patient), which every instance can look up without an index. It is
+//     deleted on revocation; after its end time it no longer counts and the table's TTL removes it.
+// Nothing is kept in memory: an override must survive a restart, and a revocation must hold on every instance (T8-48).
 
 interface ActiveOverride {
-    overrideId: string;
+    grantId: string;
     actorId: string;
     patientId: string;
     reasonCode: EmergencyReasonCode;
     reasonText: string;
-    grantedAt: number;
-    expiresAt: number;
-    region: string;
+    grantedAtMs: number;
+    expiresAtMs: number;
 }
 
-const activeOverrides = new Map<string, ActiveOverride>();
+const ACTIVE_PREFIX = 'ACTIVE#';
+const activeKey = (actorId: string, patientId: string) =>
+    ({ overrideId: ACTIVE_PREFIX + createHash('sha256').update(JSON.stringify([actorId, patientId])).digest('hex') });
+
+/** The holder's override for this patient while it lasts. Throws when the table cannot be read. */
+async function findActiveOverride(region: string, actorId: string, patientId: string): Promise<ActiveOverride | undefined> {
+    const { Item } = await getRegionalClient(region).send(new GetCommand({
+        TableName: TABLE_EMERGENCY, Key: activeKey(actorId, patientId), ConsistentRead: true,
+    }));
+    const override = Item as ActiveOverride | undefined;
+    return override && override.actorId === actorId && override.patientId === patientId && override.expiresAtMs > Date.now() ? override : undefined;
+}
+
+/** Every active override, or only one holder's. Overrides are rare, so the table stays small enough to scan. */
+async function listActiveOverrides(region: string, actorId?: string): Promise<ActiveOverride[]> {
+    const found: ActiveOverride[] = [];
+    let ExclusiveStartKey: Record<string, any> | undefined;
+    do {
+        const page: any = await getRegionalClient(region).send(new ScanCommand({
+            TableName: TABLE_EMERGENCY, ConsistentRead: true, ExclusiveStartKey,
+            FilterExpression: `begins_with(overrideId, :active) AND expiresAtMs > :now${actorId ? ' AND actorId = :actor' : ''}`,
+            ExpressionAttributeValues: { ':active': ACTIVE_PREFIX, ':now': Date.now(), ...(actorId ? { ':actor': actorId } : {}) },
+        }));
+        found.push(...(page.Items ?? []));
+        ExclusiveStartKey = page.LastEvaluatedKey;
+    } while (ExclusiveStartKey);
+    return found;
+}
 
 /** Doctor-group membership is set at sign-up, before verification: break-glass needs a currently APPROVED doctor. */
 export async function isApprovedDoctor(region: string, doctorId: unknown): Promise<boolean> {
@@ -67,8 +101,7 @@ export async function isApprovedDoctor(region: string, doctorId: unknown): Promi
 export const requestEmergencyAccess = async (req: Request, res: Response) => {
     try {
         const user = (req as any).user;
-        const rawRegion = req.headers['x-user-region'];
-        const region = Array.isArray(rawRegion) ? rawRegion[0] : (rawRegion || 'us-east-1');
+        const region = requestJurisdiction(req);
 
         // Only doctors and admins can request emergency access
         if (!user.isDoctor && !user.isAdmin) {
@@ -100,30 +133,28 @@ export const requestEmergencyAccess = async (req: Request, res: Response) => {
             return res.status(400).json({ error: 'Detailed reasonText required (min 10 chars) when reasonCode is "other"' });
         }
 
+        if (durationMinutes !== undefined && !(Number.isInteger(durationMinutes) && durationMinutes > 0)) {
+            return res.status(400).json({ error: 'durationMinutes must be a whole number of minutes' });
+        }
+
         const overrideId = uuidv4();
         const now = Date.now();
-        const duration = Math.min(durationMinutes || DEFAULT_DURATION_MINUTES, 120); // Max 2 hours
+        const duration = Math.min(durationMinutes || DEFAULT_DURATION_MINUTES, MAX_DURATION_MINUTES);
         const expiresAt = now + duration * 60 * 1000;
 
         const override: ActiveOverride = {
-            overrideId,
+            grantId: overrideId,
             actorId: user.id,
             patientId,
             reasonCode,
             reasonText: reasonText || EMERGENCY_REASONS.find(r => r.code === reasonCode)!.display,
-            grantedAt: now,
-            expiresAt,
-            region,
+            grantedAtMs: now,
+            expiresAtMs: expiresAt,
         };
 
-        // Store in memory (hot path) and DynamoDB (durable audit)
-        const overrideKey = `${user.id}:${patientId}`;
-        activeOverrides.set(overrideKey, override);
-
-        const db = getRegionalClient(region);
-        await db.send(new PutCommand({
-            TableName: TABLE_EMERGENCY,
-            Item: {
+        // Both rows or none: no override without its record. A new grant for the same patient replaces the running one.
+        await getRegionalClient(region).send(new TransactWriteCommand({ TransactItems: [
+            { Put: { TableName: TABLE_EMERGENCY, Item: {
                 overrideId,
                 actorId: user.id,
                 patientId,
@@ -136,8 +167,11 @@ export const requestEmergencyAccess = async (req: Request, res: Response) => {
                 region,
                 ipAddress: req.ip,
                 ttl: Math.floor(expiresAt / 1000) + 7 * 365 * 24 * 60 * 60, // 7-year retention
-            },
-        }));
+            } } },
+            { Put: { TableName: TABLE_EMERGENCY, Item: {
+                ...activeKey(user.id, patientId), ...override, ttl: Math.ceil(expiresAt / 1000),
+            } } },
+        ] }));
 
         // Enhanced audit: EMERGENCY_ACCESS_GRANTED (separate from normal access)
         await writeAuditLog(user.id, patientId, 'EMERGENCY_ACCESS_GRANTED',
@@ -186,29 +220,26 @@ export const requestEmergencyAccess = async (req: Request, res: Response) => {
 
 // ─── Middleware: Check if request is under emergency override ────────────────
 
-export const emergencyAccessMiddleware = (req: Request, _res: Response, next: NextFunction) => {
+export const emergencyAccessMiddleware = async (req: Request, _res: Response, next: NextFunction) => {
     const user = (req as any).user;
-    if (!user) return next();
-
     const patientId = req.params.patientId || req.body?.patientId;
-    if (!patientId) return next();
+    if (!user?.id || typeof patientId !== 'string' || !patientId) return next();
 
-    const overrideKey = `${user.id}:${patientId}`;
-    const override = activeOverrides.get(overrideKey);
-
-    if (override && override.expiresAt > Date.now()) {
-        // Tag the request as emergency-override for downstream audit
-        (req as any).emergencyOverride = {
-            overrideId: override.overrideId,
-            reasonCode: override.reasonCode,
-            grantedAt: override.grantedAt,
-            expiresAt: override.expiresAt,
-        };
-    } else if (override) {
-        // Expired — clean up
-        activeOverrides.delete(overrideKey);
+    try {
+        const override = await findActiveOverride(requestJurisdiction(req), user.id, patientId);
+        if (override) {
+            // Tag the request as emergency-override for downstream audit
+            (req as any).emergencyOverride = {
+                overrideId: override.grantId,
+                reasonCode: override.reasonCode,
+                grantedAt: override.grantedAtMs,
+                expiresAt: override.expiresAtMs,
+            };
+        }
+    } catch (error) {
+        // Without the table there is no proof of an override: the normal access rule decides.
+        safeError('Emergency override lookup failed', error);
     }
-
     next();
 };
 
@@ -220,8 +251,7 @@ export const getActiveOverrides = async (req: Request, res: Response) => {
         return res.status(403).json({ error: 'Access denied' });
     }
     // A doctor sees only their own overrides, and only while approved; the full list is for administrators.
-    const rawRegion = req.headers['x-user-region'];
-    const region = Array.isArray(rawRegion) ? rawRegion[0] : (rawRegion || 'us-east-1');
+    const region = requestJurisdiction(req);
     if (!user.isAdmin) {
         try {
             if (!await isApprovedDoctor(region, user.id)) return res.status(403).json({ error: 'Access denied' });
@@ -231,28 +261,23 @@ export const getActiveOverrides = async (req: Request, res: Response) => {
         }
     }
 
-    const now = Date.now();
-    const active: any[] = [];
-
-    for (const [key, override] of activeOverrides) {
-        if (override.expiresAt > now && !user.isAdmin && override.actorId !== user.id) continue;
-        if (override.expiresAt > now) {
-            active.push({
-                overrideId: override.overrideId,
-                actorId: override.actorId,
-                patientId: override.patientId,
-                reasonCode: override.reasonCode,
-                reasonText: override.reasonText,
-                grantedAt: new Date(override.grantedAt).toISOString(),
-                expiresAt: new Date(override.expiresAt).toISOString(),
-                remainingMinutes: Math.round((override.expiresAt - now) / 60000),
-            });
-        } else {
-            activeOverrides.delete(key);
-        }
+    try {
+        const overrides = await listActiveOverrides(region, user.isAdmin ? undefined : user.id);
+        const active = overrides.map(override => ({
+            overrideId: override.grantId,
+            actorId: override.actorId,
+            patientId: override.patientId,
+            reasonCode: override.reasonCode,
+            reasonText: override.reasonText,
+            grantedAt: new Date(override.grantedAtMs).toISOString(),
+            expiresAt: new Date(override.expiresAtMs).toISOString(),
+            remainingMinutes: Math.round((override.expiresAtMs - Date.now()) / 60000),
+        }));
+        res.json({ total: active.length, overrides: active });
+    } catch (error) {
+        safeError('Emergency override list failed', error);
+        res.status(503).json({ error: 'Active overrides are temporarily unavailable' });
     }
-
-    res.json({ total: active.length, overrides: active });
 };
 
 // ─── POST /emergency-access/:overrideId/revoke — Revoke an override ─────────
@@ -261,8 +286,7 @@ export const revokeEmergencyAccess = async (req: Request, res: Response) => {
     try {
         const user = (req as any).user;
         const { overrideId } = req.params;
-        const rawRegion = req.headers['x-user-region'];
-        const region = Array.isArray(rawRegion) ? rawRegion[0] : (rawRegion || 'us-east-1');
+        const region = requestJurisdiction(req);
 
         if (!user.isAdmin && !user.isDoctor) {
             return res.status(403).json({ error: 'Access denied' });
@@ -271,36 +295,29 @@ export const revokeEmergencyAccess = async (req: Request, res: Response) => {
             return res.status(403).json({ error: 'Access denied' });
         }
 
-        // Find and remove from memory: a doctor may revoke only their own override.
-        let found = false;
-        let revokedPatientId = '';
-        for (const [key, override] of activeOverrides) {
-            if (override.overrideId === overrideId && (user.isAdmin || override.actorId === user.id)) {
-                revokedPatientId = override.patientId;
-                activeOverrides.delete(key);
-                found = true;
-                break;
-            }
-        }
-
-        if (!found) {
+        // A doctor may revoke only their own override.
+        const db = getRegionalClient(region);
+        const { Item: grant } = await db.send(new GetCommand({ TableName: TABLE_EMERGENCY, Key: { overrideId }, ConsistentRead: true }));
+        const own = grant?.actorId && grant.patientId && (user.isAdmin || grant.actorId === user.id);
+        const active = own ? await findActiveOverride(region, grant.actorId, grant.patientId) : undefined;
+        if (!active || active.grantId !== overrideId) {
             return res.status(404).json({ error: 'Override not found or already expired' });
         }
-
-        // Update DynamoDB record
-        const db = getRegionalClient(region);
-        const { PutCommand: _, UpdateCommand } = await import('@aws-sdk/lib-dynamodb');
-        await db.send(new (UpdateCommand)({
-            TableName: TABLE_EMERGENCY,
-            Key: { overrideId },
-            UpdateExpression: 'SET #s = :s, revokedBy = :rb, revokedAt = :ra',
-            ExpressionAttributeNames: { '#s': 'status' },
-            ExpressionAttributeValues: {
-                ':s': 'revoked',
-                ':rb': user.id,
-                ':ra': new Date().toISOString(),
-            },
-        }));
+        const revokedPatientId = active.patientId;
+        try {
+            // The condition keeps a newer grant for the same patient from being ended by the id of an older one.
+            await db.send(new TransactWriteCommand({ TransactItems: [
+                { Delete: { TableName: TABLE_EMERGENCY, Key: activeKey(active.actorId, active.patientId),
+                    ConditionExpression: 'grantId = :grant', ExpressionAttributeValues: { ':grant': overrideId } } },
+                { Update: { TableName: TABLE_EMERGENCY, Key: { overrideId },
+                    UpdateExpression: 'SET #s = :s, revokedBy = :rb, revokedAt = :ra', ConditionExpression: 'attribute_exists(overrideId)',
+                    ExpressionAttributeNames: { '#s': 'status' },
+                    ExpressionAttributeValues: { ':s': 'revoked', ':rb': user.id, ':ra': new Date().toISOString() } } },
+            ] }));
+        } catch (error: any) {
+            if (error?.name !== 'TransactionCanceledException') throw error;
+            return res.status(409).json({ error: 'The override changed meanwhile. Reload the list and try again.' });
+        }
 
         await writeAuditLog(user.id, revokedPatientId, 'EMERGENCY_ACCESS_REVOKED',
             `Emergency access override ${overrideId} revoked`,

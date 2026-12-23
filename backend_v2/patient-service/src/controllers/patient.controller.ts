@@ -2,6 +2,7 @@ import { requestJurisdiction } from '../../../shared/region-context';
 import { createPortabilityBundle } from '../../../shared/fhir-portability';
 import { obtainErasureRefund } from '../../../shared/privacy-refund';
 import { endErasedPatientSubscriptions } from '../../../shared/privacy-subscription';
+import { assertStripeKeyAllowed } from '../../../shared/stripe-key';
 import { completeErasureQuery, completeAnalyticsExport } from '../../../shared/privacy-analytics';
 import { z } from 'zod';
 import { completePrivacyClient, eraseS3Versions, eraseSubjectDlqVersions, ErasureWorkflow, ErasureProgress } from '../../../shared/privacy-operations';
@@ -27,7 +28,7 @@ import { writeAuditLog } from '../../../shared/audit';
 import { encryptPHI, decryptPHI, decryptToken, isPhiCiphertext } from '../../../shared/kms-crypto';
 import axios from 'axios';
 import { publishEvent, EventType } from '../../../shared/event-bus';
-import { TABLE_NAMES, requiredEnv, requiredResourceName, setting, getPrivacySettings, getPrivacyAnalyticsSettings } from '../../../shared/settings';
+import { TABLE_NAMES, regionalBucket, requiredEnv, requiredResourceName, setting, getPrivacySettings, getPrivacyAnalyticsSettings } from '../../../shared/settings';
 import { PATIENT_ROWS_TABLES, allItems, patientRowsCommand, patientRowsTableName, rowPrimaryKey } from '../../../shared/patient-data-tables';
 import { ERASED_MARKER } from '../../../shared/erasure';
 import { ageInYears } from '../../../shared/patient-age';
@@ -120,11 +121,7 @@ async function signAvatarUrl(avatarKey: string | null, region: string, ownerId: 
 
     try {
         const regionalS3 = getRegionalS3Client(region);
-        const baseBucket = CONFIG.BUCKET_NAME;
-        const isEU = region.toUpperCase() === 'EU';
-        const bucketName = (isEU && !baseBucket.endsWith('-eu')) 
-    ? `${baseBucket}-eu` 
-    : baseBucket;
+    const bucketName = regionalBucket(CONFIG.BUCKET_NAME, region);
         const command = new GetObjectCommand({ Bucket: bucketName, Key: finalKey });
         
         return await getSignedUrl(regionalS3, command, { expiresIn: 900 });
@@ -502,11 +499,7 @@ export const verifyIdentity = catchAsync(async (req: Request, res: Response) => 
 
     const regionalS3 = getRegionalS3Client(region);
     const regionalRek = getRegionalRekognitionClient(region);
-    const baseBucket = CONFIG.BUCKET_NAME;
-    const isEU = region.toUpperCase() === 'EU';
-    const bucketName = (isEU && !baseBucket.endsWith('-eu')) 
-    ? `${baseBucket}-eu` 
-    : baseBucket;
+    const bucketName = regionalBucket(CONFIG.BUCKET_NAME, region);
 
     if (idImage) {
         await regionalS3.send(new PutObjectCommand({
@@ -639,21 +632,23 @@ const eraseConnectionRows = async () => {
     try {
 // First, so that a provider failure stops the erasure before anything is removed. Bookings and subscriptions use one
 // provider account (one webhook serves both).
+const erasureStripe = async (parameterPath: string) => {
+    const key = await getSSMParameter(parameterPath, region, true);
+    // The lookup also answers "nothing" when the store is throttled or refuses, so a missing key proves nothing.
+    if (!key) throw new Error('PRIVACY_PAYMENT_PROVIDER_REQUIRED');
+    assertStripeKeyAllowed(key);
+    return new Stripe(key);
+};
 await workflow.stage('subscription', async () => {
     const stored = (await rawDb.send(new GetCommand({ TableName: setting('TABLE_SUBSCRIPTIONS'), Key: { patientId: userId }, ConsistentRead: true }))).Item;
-    const stripeKey = await getSSMParameter("/mediconnect/stripe/keys", region, true);
-    if (!stripeKey) {
-        // Without a provider key no subscription could have been started; a stored one must not be skipped.
-        if (stored?.stripeSubscriptionId || stored?.stripeCustomerId) throw new Error('PRIVACY_SUBSCRIPTION_PROVIDER_REQUIRED');
-        return;
-    }
-    const ended = await endErasedPatientSubscriptions(new Stripe(stripeKey), userId, stored?.stripeCustomerId, config.maxPages);
+    // Asked even without a stored row: a subscription on an unknown price is acknowledged without one.
+    const stripe = await erasureStripe(setting('SUBSCRIPTION_STRIPE_PARAMETER_PATH'));
+    const ended = await endErasedPatientSubscriptions(stripe, userId, stored?.stripeCustomerId, config.maxPages);
     if (ended > 0) await writeAuditLog(userId, userId, 'ERASURE_SUBSCRIPTION_ENDED', `Subscriptions ended at the provider: ${ended}`, { region });
 });
 await workflow.stage('appointments', async () => {
 
-    const stripeKey = await getSSMParameter("/mediconnect/stripe/keys", region, true);
-    const stripe = stripeKey ? new Stripe(stripeKey) : null;
+    let stripe: Stripe | undefined;
     const apptQuery = await dynamicDb.send(new QueryCommand({
         TableName: setting("TABLE_APPOINTMENTS"),
         IndexName: "PatientIndex",
@@ -709,7 +704,7 @@ await workflow.stage('appointments', async () => {
             // 1. Refund the future appointment
             let refundId = "NOT_APPLICABLE";
             if (apt.paymentId && apt.paymentId !== "TEST_MODE" && apt.paymentStatus === 'paid') {
-                if (!stripe) throw new Error('PRIVACY_REFUND_PROVIDER_REQUIRED');
+                stripe ??= await erasureStripe(setting('BILLING_STRIPE_PARAMETER_PATH'));
                 {
                     const refund = await obtainErasureRefund(stripe, apt.paymentId, apt.appointmentId, requestId, config.maxPages);
                     refundId = refund.id;
@@ -797,7 +792,7 @@ await workflow.stage('chat', async () => {
 
 });
 // T4-3: the health assistant keeps raw messages (90-day TTL) and daily usage per patient: deleted on erasure.
-await workflow.stage('chatbot', async () => {
+const eraseAssistantRows = async () => {
     for (const table of [PATIENT_ROWS_TABLES.chatbotSessions, PATIENT_ROWS_TABLES.chatbotUsage]) {
         const rows = await allItems(dynamicDb, startKey => patientRowsCommand(table, userId, { startKey }));
         for (const row of rows) {
@@ -805,7 +800,8 @@ await workflow.stage('chatbot', async () => {
             await dynamicDb.send(new DeleteCommand({ TableName: patientRowsTableName(table), Key: rowPrimaryKey(table, row) }));
         }
     }
-});
+};
+await workflow.stage('chatbot', eraseAssistantRows);
 await workflow.stage('graph', async () => {
 
     const graphQuery = await dynamicDb.send(new QueryCommand({
@@ -1116,15 +1112,13 @@ await workflow.stage('hl7', async () => {
 });
 await workflow.stage('recordings', async () => {
     const storage = getRegionalS3Client(region);
-    const base = setting('RECORDING_BUCKET');
-    const bucket = region === 'EU' && !base.endsWith('-eu') ? `${base}-eu` : base;
+    const bucket = regionalBucket(setting('RECORDING_BUCKET'), region);
     const appointments = await dynamicDb.send(new QueryCommand({ TableName: setting('TABLE_APPOINTMENTS'), IndexName: 'PatientIndex', KeyConditionExpression: 'patientId = :id', ExpressionAttributeValues: { ':id': userId } }));
     for (const appointment of appointments.Items || []) await eraseS3Versions(storage, bucket, `recordings/${appointment.appointmentId}/`, config);
 });
 await workflow.stage('dicom-images', async () => {
     const storage = getRegionalS3Client(region);
-    const base = setting('BUCKET_NAME_DICOM');
-    const bucket = region === 'EU' && !base.endsWith('-eu') ? `${base}-eu` : base;
+    const bucket = regionalBucket(setting('BUCKET_NAME_DICOM'), region);
     await eraseS3Versions(storage, bucket, `dicom/${userId}/`, config);
     await eraseS3Versions(storage, bucket, `dicom-de-identified/${userId}/`, config);
 });
@@ -1245,9 +1239,7 @@ await workflow.stage('analytics-dlq', async () => {
 await workflow.stage('biometrics', async () => {
 
     const regionalS3 = getRegionalS3Client(region);
-    const baseBucket = CONFIG.BUCKET_NAME;
-    const isEU = region.toUpperCase() === 'EU';
-    const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : baseBucket;
+    const bucketName = regionalBucket(CONFIG.BUCKET_NAME, region);
     await eraseS3Versions(regionalS3, bucketName, `patient/${userId}/`, config);
 
 });
@@ -1267,7 +1259,8 @@ await workflow.stage('ehr-objects', async () => {
                 if (error.name !== 'UserNotFoundException') throw error;
             }
         });
-        await workflow.stage('connections-after-identity', eraseConnectionRows);
+        // T8-76: an assistant answer that was being written when the erasure began can be saved after its first sweep.
+        await workflow.stage('connections-after-identity', async () => { await eraseConnectionRows(); await eraseAssistantRows(); });
         await workflow.stage('profile', async () => {
             await rawDb.send(new UpdateCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { patientId: userId },
                 UpdateExpression: 'SET #s = :status, #n = :name, email = :null, avatar = :null, phone = :null, address = :null, dob = :null, #resource = :empty, preferences = :empty, fcmToken = :null, isIdentityVerified = :false',
@@ -1309,6 +1302,7 @@ export const reviewErasure = catchAsync(async (req: Request, res: Response) => {
     if (body.data.decision === 'APPROVED' && ['medical', 'financial', 'audit', 'consent'].some(category => !body.data.retainedCategories.includes(category as any))) {
         return res.status(400).json({ error: 'This workflow retains medical, financial, audit and consent records; review must account for every category' });
     }
+    const refused = body.data.decision === 'REFUSED';
     const approval = { ...body.data, reviewedBy: identity.id, reviewedAt: new Date().toISOString() };
     const db = getRegionalClient(identity.region);
     const decision = { decision: body.data.decision, requestId: body.data.requestId, reasonCode: body.data.reasonCode, policyVersion: body.data.policyVersion };
@@ -1319,7 +1313,10 @@ export const reviewErasure = catchAsync(async (req: Request, res: Response) => {
     });
     try {
     await db.send(new UpdateCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { patientId: req.params.patientId },
-        UpdateExpression: 'SET erasureApproval = :approval, erasureReviews = list_append(if_not_exists(erasureReviews, :empty), :review)',
+        // A refusal gives the account back: whatever is booked or subscribed until a later approval must be erased too, so
+        // the next run repeats every step. Each step is safe to repeat, as a crash before its record was stored requires.
+        UpdateExpression: `SET erasureApproval = :approval, erasureReviews = list_append(if_not_exists(erasureReviews, :empty), :review)${refused ? ', erasure.#completed = :empty' : ''}`,
+        ...(refused ? { ExpressionAttributeNames: { '#completed': 'completed' } } : {}),
         ConditionExpression: 'erasure.requestId = :request AND attribute_not_exists(erasureOwner) AND (attribute_not_exists(legalHold) OR legalHold = :false)',
         ExpressionAttributeValues: { ':approval': approval, ':empty': [], ':review': [approval], ':request': body.data.requestId, ':false': false },
     }));
