@@ -110,63 +110,86 @@ export const createOrJoinSession = catchAsync(async (req: Request, res: Response
             }
         }
 
-        const dbRes = await regionalDb.send(new GetCommand({
-            TableName: TABLE_SESSIONS, Key: { appointmentId }
-        }));
+        const storedMeeting = async () => (await regionalDb.send(new GetCommand({
+            TableName: TABLE_SESSIONS, Key: { appointmentId }, ConsistentRead: true
+        }))).Item?.meeting;
+        const addAttendee = async (meeting: any) => (await chimeClient.send(new CreateAttendeeCommand({
+            MeetingId: meeting.MeetingId, ExternalUserId: userId
+        }))).Attendee;
 
-        let meeting = dbRes.Item?.meeting;
-
-        if (!meeting) {
-            // 1. Create Meeting in correct Region
-            const chimeRes = await chimeClient.send(new CreateMeetingCommand({
+        /** Opens a meeting in place of the ended one, if any. When somebody else opened one meanwhile, theirs is used, so both people meet. */
+        const openMeeting = async (ended?: string): Promise<any> => {
+            const { Meeting: meeting } = await chimeClient.send(new CreateMeetingCommand({
                 ClientRequestToken: uuidv4(),
                 MediaRegion: targetAwsRegion, // 🟢 Forces data to stay local
                 ExternalMeetingId: appointmentId,
                 MeetingFeatures: { Audio: { EchoReduction: "AVAILABLE" } }
             } as any));
-            meeting = chimeRes.Meeting;
+            const save = (expected: string | undefined, pipelineId: string | null) => regionalDb.send(new PutCommand({
+                TableName: TABLE_SESSIONS,
+                Item: { appointmentId, meeting, pipelineId, createdAt: new Date().toISOString(), ttl: Math.floor(Date.now() / 1000) + 86400 },
+                ...(expected === undefined ? { ConditionExpression: "attribute_not_exists(meeting.MeetingId)" }
+                    : { ConditionExpression: "meeting.MeetingId = :expected", ExpressionAttributeValues: { ":expected": expected } })
+            }));
+            try {
+                await save(ended, null);
+            } catch (error: any) {
+                if (error?.name !== "ConditionalCheckFailedException") throw error;
+                await chimeClient.send(new DeleteMeetingCommand({ MeetingId: meeting!.MeetingId })).catch((unused: any) => safeError("[VIDEO] An unused meeting was not closed", { error: unused?.message }));
+                const theirs = await storedMeeting();
+                if (!theirs) throw new Error("VIDEO_SESSION_CHANGED", { cause: error });
+                return theirs;
+            }
 
-            let pipelineId = null;
-
-    if (meeting?.MeetingArn && consentToRecord === true) {
-        try {
-            const pipelineRes = await pipelineClient.send(new CreateMediaCapturePipelineCommand({
+            if (meeting?.MeetingArn && consentToRecord === true) {
+                let pipelineId: string | undefined;
+                try {
+                    const pipelineRes = await pipelineClient.send(new CreateMediaCapturePipelineCommand({
                         SourceType: "ChimeSdkMeeting",
                         SourceArn: meeting.MeetingArn,
                         SinkType: "S3Bucket",
                         SinkArn: `arn:aws:s3:::${targetBucket}/recordings/${appointmentId}`, // 🟢 Save to local EU/US bucket
                         ChimeSdkMeetingConfiguration: {
                             ArtifactsConfiguration: {
-                                Audio: { MuxType: "AudioOnly" }, 
+                                Audio: { MuxType: "AudioOnly" },
                                 Video: { State: "Enabled", MuxType: "VideoOnly" },
                                 Content: { State: "Enabled", MuxType: "ContentOnly" }
                             }
                         }
                     }));
                     pipelineId = pipelineRes.MediaCapturePipeline?.MediaPipelineId;
-            await writeAuditLog(userId, apt.patientId, "RECORDING_STARTED", "Patient consented to video recording", { region });
-        } catch (recErr: any) {
-            safeError("[VIDEO] Failed to start recording", { error: recErr.message });
+                    await writeAuditLog(userId, apt.patientId, "RECORDING_STARTED", "Patient consented to video recording", { region });
+                } catch (recErr: any) {
+                    safeError("[VIDEO] Failed to start recording", { error: recErr.message });
+                }
+                if (pipelineId) {
+                    try {
+                        await save(meeting.MeetingId, pipelineId);
+                    } catch (error) {
+                        // Without its number nobody could stop the recording.
+                        await pipelineClient.send(new DeleteMediaCapturePipelineCommand({ MediaPipelineId: pipelineId }));
+                        throw error;
+                    }
                 }
             }
+            return meeting;
+        };
 
-            await regionalDb.send(new PutCommand({
-                TableName: TABLE_SESSIONS,
-                Item: {
-                    appointmentId, meeting, pipelineId, 
-                    createdAt: new Date().toISOString(),
-                    ttl: Math.floor(Date.now() / 1000) + 86400
-                }
-            }));
+        const existing = await storedMeeting();
+        let meeting = existing ?? await openMeeting();
+        let attendee;
+        try {
+            attendee = await addAttendee(meeting);
+        } catch (error: any) {
+            // The video service closes a meeting by itself once nobody has been in it for a while; the stored one is then of no use.
+            if (error?.name !== "NotFoundException" || !existing) throw error;
+            meeting = await openMeeting(existing.MeetingId);
+            attendee = await addAttendee(meeting);
         }
-
-        const attendeeRes = await chimeClient.send(new CreateAttendeeCommand({
-            MeetingId: meeting.MeetingId, ExternalUserId: userId
-        }));
 
         await writeAuditLog(userId, userId, "VIDEO_SESSION_JOINED", `Joined appointment ${appointmentId}`, { region, ipAddress: req.ip });
 
-        res.json({ Meeting: meeting, Attendee: attendeeRes.Attendee });
+        res.json({ Meeting: meeting, Attendee: attendee });
     } catch (error: any) {
         safeError("[VIDEO] Video session error", { error: error.message });
         res.status(500).json({ error: "Video session failed" });
@@ -243,7 +266,10 @@ export const endSession = catchAsync(async (req: Request, res: Response) => {
                 }, region).catch(e => safeError('[VIDEO] BigQuery appointment sync failed', { error: (e as Error).message }));
                 publishEvent(EventType.APPOINTMENT_COMPLETED, { appointmentId, userId, status: "COMPLETED" }, region).catch(() => {});
             }
-            await regionalDb.send(new DeleteCommand({ TableName: TABLE_SESSIONS, Key: { appointmentId } }));
+            // The patient may have rejoined meanwhile: the row then names a newer meeting and has to stay.
+            await regionalDb.send(new DeleteCommand({ TableName: TABLE_SESSIONS, Key: { appointmentId },
+                ConditionExpression: "attribute_not_exists(appointmentId) OR meeting.MeetingId = :ended", ExpressionAttributeValues: { ":ended": session.meeting.MeetingId }
+            })).catch((error: any) => { if (error?.name !== "ConditionalCheckFailedException") throw error; });
             await writeAuditLog(userId, userId, "VIDEO_SESSION_ENDED", `Meeting ${appointmentId} ended${completed ? "" : "; visit status left unchanged"}`, { region, ipAddress: req.ip });
         }
 

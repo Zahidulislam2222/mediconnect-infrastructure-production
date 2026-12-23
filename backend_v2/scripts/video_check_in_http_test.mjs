@@ -31,19 +31,30 @@ const fromNow = minutes => new Date(Date.now() + minutes * MINUTE).toISOString()
 const visit = (minutes, extra = {}) => ({ appointmentId: 'apt-1', patientId: PATIENT, doctorId: DOCTOR, status: 'CONFIRMED',
   timeSlot: fromNow(minutes), resource: { status: 'booked' }, ...extra });
 
+let opened, closed, onOpen, beforeDelete;
 beforeEach(async () => {
-  sessions = new Map(); updates = []; chime = []; reported = []; beforeUpdate = undefined;
+  opened = 0; closed = new Set(); onOpen = undefined; beforeDelete = undefined; sessions = new Map(); updates = []; chime = []; reported = []; beforeUpdate = undefined;
   mock.method(bus, 'publishEvent', async (type, detail) => { reported.push([type, detail.status]); });
   mock.method(sink, 'loadAnalyticsRow', async (table, row) => { reported.push([table, row.status]); });
   mock.method(audit, 'writeAuditLog', async () => {});
   mock.method(ChimeSDKMeetingsClient.prototype, 'send', async command => {
     chime.push(command.constructor.name);
-    return command.constructor.name === 'CreateMeetingCommand' ? { Meeting: { MeetingId: 'meeting-1' } } : { Attendee: { AttendeeId: 'attendee-1' } };
+    if (command.constructor.name === 'CreateMeetingCommand') { const MeetingId = `meeting-${++opened}`; onOpen?.(MeetingId); return { Meeting: { MeetingId, MeetingArn: `arn:${MeetingId}` } }; }
+    if (command.constructor.name === 'DeleteMeetingCommand') closed.add(command.input.MeetingId);
+    if (command.constructor.name === 'CreateAttendeeCommand' && closed.has(command.input.MeetingId)) throw Object.assign(new Error('Resource not found'), { name: 'NotFoundException' });
+    return { Attendee: { AttendeeId: 'attendee-1' } };
   });
   mock.method(aws, 'getRegionalClient', () => ({ send: async ({ constructor: { name }, input }) => {
     if (input.TableName === process.env.TABLE_SESSIONS) {
       if (name === 'GetCommand') return { Item: sessions.get(input.Key.appointmentId) };
-      if (name === 'DeleteCommand') { sessions.delete(input.Key.appointmentId); return {}; }
+      if (name === 'DeleteCommand') {
+        beforeDelete?.();
+        if (!holds(sessions.get(input.Key.appointmentId) ?? {}, input.ConditionExpression, {}, input.ExpressionAttributeValues)) throw Object.assign(new Error('The conditional request failed'), { name: 'ConditionalCheckFailedException' });
+        sessions.delete(input.Key.appointmentId); return {};
+      }
+      const row = sessions.get(input.Item.appointmentId), expected = input.ExpressionAttributeValues?.[':expected'];
+      assert.equal(input.ConditionExpression, expected ? 'meeting.MeetingId = :expected' : 'attribute_not_exists(meeting.MeetingId)', 'a meeting is never replaced blindly');
+      if (expected ? row?.meeting?.MeetingId !== expected : row) throw Object.assign(new Error('The conditional request failed'), { name: 'ConditionalCheckFailedException' });
       sessions.set(input.Item.appointmentId, input.Item); return {};
     }
     assert.equal(input.TableName, process.env.TABLE_APPOINTMENTS);
@@ -152,6 +163,32 @@ test('an abandoned cancellation claim stops blocking the visit once it has expir
   apt = claimed(ttl + 60); assert.equal((await join(PATIENT)).status, 200, 'its request died'); assert.equal(apt.patientArrived, true);
 });
 
+test('both people join one meeting, and a meeting the video service has closed is replaced for both', async () => {
+  apt = visit(-5);
+  const meetingOf = async user => { const { status, body } = await join(user); assert.equal(status, 200, JSON.stringify(body)); return body.Meeting.MeetingId; };
+  assert.deepEqual([await meetingOf(PATIENT), await meetingOf(DOCTOR)], ['meeting-1', 'meeting-1']);
+  closed.add('meeting-1');
+  assert.deepEqual([await meetingOf(DOCTOR), await meetingOf(PATIENT)], ['meeting-2', 'meeting-2']);
+  assert.equal(sessions.get('apt-1').meeting.MeetingId, 'meeting-2');
+});
+
+test('when the other person opened a meeting at the same moment, that one is used and the spare one is closed', async () => {
+  for (const before of [undefined, 'meeting-0']) {
+    apt = visit(-5); opened = 0; closed = new Set(before ? [before] : []);
+    sessions = new Map(before ? [['apt-1', { appointmentId: 'apt-1', meeting: { MeetingId: before } }]] : []);
+    onOpen = () => { sessions.set('apt-1', { appointmentId: 'apt-1', meeting: { MeetingId: 'theirs' } }); };
+    const { status, body } = await join(PATIENT);
+    assert.deepEqual([status, body.Meeting?.MeetingId, sessions.get('apt-1').meeting.MeetingId], [200, 'theirs', 'theirs']);
+    assert.ok(closed.has('meeting-1'), 'nobody is left in a room of their own');
+  }
+});
+
+test('another failure of the video service opens no second meeting', async () => {
+  apt = visit(-5); assert.equal((await join(DOCTOR)).status, 200); chime = [];
+  mock.method(ChimeSDKMeetingsClient.prototype, 'send', async command => { chime.push(command.constructor.name); throw Object.assign(new Error('down'), { name: 'ServiceUnavailableException' }); });
+  assert.equal((await join(PATIENT)).status, 500); assert.deepEqual(chime, ['CreateAttendeeCommand']);
+});
+
 const end = async (user = DOCTOR, headers = {}) => {
   sessions.set('apt-1', { appointmentId: 'apt-1', meeting: { MeetingId: 'meeting-1' } }); chime = []; updates = []; reported = [];
   return endAgain(user, headers);
@@ -170,6 +207,14 @@ test('the doctor ending the call completes a confirmed visit or one in progress 
     if (apt.resource) assert.equal(apt.resource.status, 'fulfilled');
     assert.deepEqual([chime, sessions.size, reported.sort()], [['DeleteMeetingCommand'], 0, [...REPORTED].sort()]);
   }
+});
+
+test('hanging up keeps the meeting the patient has opened meanwhile, and a second hang-up is harmless', async () => {
+  apt = visit(10);
+  beforeDelete = () => { sessions.set('apt-1', { appointmentId: 'apt-1', meeting: { MeetingId: 'newer' } }); };
+  assert.equal(await end(), 200); assert.equal(sessions.get('apt-1')?.meeting.MeetingId, 'newer');
+  beforeDelete = () => { sessions.clear(); };
+  assert.equal(await end(), 200); assert.equal(sessions.size, 0);
 });
 
 test('ending the call of a cancelled, missed, refunded or completed visit changes and reports nothing', async () => {
