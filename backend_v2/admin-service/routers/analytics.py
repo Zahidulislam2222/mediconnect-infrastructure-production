@@ -6,7 +6,7 @@ All data is anonymized — no PII is exposed.
 """
 
 import logging
-from typing import Dict, Any
+from typing import Any, Dict, List
 from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, Query
 from boto3.dynamodb.conditions import Attr
@@ -27,6 +27,28 @@ _PAID_WITHOUT_VISIT = ("BOOKING_NOT_SAVED", "APPOINTMENT_NOT_PAYABLE")
 def _is_collected_fee(row: Dict[str, Any]) -> bool:
     return (row.get("type") == "BOOKING_FEE" and row.get("status") not in _NOT_COLLECTED
             and row.get("reviewReason") not in _PAID_WITHOUT_VISIT)
+
+
+def _refunded(rows: List[Dict[str, Any]]) -> float:
+    """
+    What went back to patients, counted as in the doctor's earnings (doctor-service tier.controller.ts): the bill holds what the
+    payment provider confirmed, also for a refund made in its dashboard, and a cancellation has a row of its own. For one visit
+    the larger of the two counts. A refund that still has to be made by hand has not gone back.
+    """
+    recorded: Dict[Any, float] = {}
+    for row in rows:
+        if row.get("type") == "REFUND" and row.get("status") != "FAILED_REQUIRES_MANUAL_REFUND":
+            recorded[row.get("referenceId")] = recorded.get(row.get("referenceId"), 0) + abs(float(row.get("amount", 0)))
+    total = 0.0
+    for fee in filter(_is_collected_fee, rows):
+        paid = float(fee.get("amount", 0))
+        dispute_lost = fee.get("status") == "REFUNDED" and fee.get("disputeOutcome") is not None
+        if fee.get("refundedAmountMinor") is not None and not dispute_lost:
+            confirmed = float(fee["refundedAmountMinor"]) / 100
+        else:
+            confirmed = paid if fee.get("status") == "REFUNDED" else 0
+        total += min(paid, max(confirmed, recorded.pop(fee.get("referenceId"), 0) if fee.get("referenceId") else 0))
+    return total + sum(recorded.values())  # the fees of these were paid before the chosen period
 
 
 def _count(table, condition=None) -> int:
@@ -123,7 +145,7 @@ async def revenue_summary(
 
     # Aggregate
     total_revenue = sum(float(t.get("amount", 0)) for t in all_txs if _is_collected_fee(t))
-    total_refunds = sum(abs(float(t.get("amount", 0))) for t in all_txs if t.get("type") == "REFUND")
+    total_refunds = _refunded(all_txs)
     net_revenue = total_revenue - total_refunds
 
     await write_audit_log(

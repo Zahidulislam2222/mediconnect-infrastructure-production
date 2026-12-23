@@ -95,13 +95,27 @@ locals {
         },
       ]
     }
-    # NOT APPLIED YET (2026-12-23, waits for the owner): the imaging service reads the account state before an upload.
+    # NOT APPLIED YET (2026-12-23, waits for the owner): the imaging role may only store files and audit entries today.
     "mediconnect-dicom-role" = {
-      policy = "dicom-account-state-read"
+      policy = "dicom-runtime-access"
       grants = [
         {
+          # The account state before an upload.
           actions   = ["dynamodb:GetItem"]
           resources = ["mediconnect-patients"]
+        },
+        {
+          # The list of a person's studies: written with every upload, read by search, view and delete.
+          actions   = ["dynamodb:PutItem", "dynamodb:GetItem", "dynamodb:Query", "dynamodb:UpdateItem", "dynamodb:DeleteItem"]
+          resources = ["mediconnect-dicom-studies"]
+        },
+        {
+          # Open and delete a stored scan and its preview.
+          actions = ["s3:GetObject", "s3:DeleteObject"]
+          arns = [
+            "${module.s3_us.bucket_arns["mediconnect-medical-images"]}/patient/*",
+            "${module.s3_eu.bucket_arns["mediconnect-medical-images-eu"]}/patient/*",
+          ]
         },
       ]
     }

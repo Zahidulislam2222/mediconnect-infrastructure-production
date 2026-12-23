@@ -4,11 +4,30 @@ Shared pytest fixtures for dicom-service tests.
 Provides mock AWS clients, authenticated users, and pydicom dataset
 factories so that no real AWS calls or PACS connections are made.
 """
+import socket as _socket
+
 import pytest
 import numpy as np
 from unittest.mock import AsyncMock, MagicMock, patch
 from pydicom.dataset import Dataset, FileDataset
 from pydicom.uid import generate_uid, ExplicitVRLittleEndian
+
+_LOCAL = {"localhost", "127.0.0.1", "::1", "", None}
+
+
+def _local_only(real, host_of):
+    def checked(*args, **kwargs):
+        host = host_of(args)
+        if (host.decode() if isinstance(host, bytes) else host) not in _LOCAL:
+            raise RuntimeError(f"Tests may not connect to {host}")
+        return real(*args, **kwargs)
+    return checked
+
+
+# No test may leave this computer, whatever it forgot to replace (2026-12-23). The Node suites have scripts/fixtures/no-cloud.mjs.
+_socket.getaddrinfo = _local_only(_socket.getaddrinfo, lambda args: args[0])
+for _name in ("connect", "connect_ex"):
+    setattr(_socket.socket, _name, _local_only(getattr(_socket.socket, _name), lambda args: args[1][0] if isinstance(args[1], tuple) else None))
 
 # Mock boto3 before importing app to prevent real AWS connections at module load
 with patch("boto3.resource") as mock_resource, \

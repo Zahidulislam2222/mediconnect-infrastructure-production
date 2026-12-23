@@ -36,8 +36,19 @@ Read from the hosting platforms on 2026-12-23 unless a date is given.
 
 ## Before the next release
 
-- Permissions: the five under `phases_3_8_access_20261223.needed_before_release` in `resource-registry.yaml`. Without them image uploads are refused, a consent cannot be saved and an EU account erasure does not finish.
-- New settings: `BUCKET_NAME_DICOM` for the imaging service with the value the patient service has, `DICOM_UPLOAD_TIMEOUT_MS` for the patient and doctor services, all `ASSISTANT_*` settings of `.env.example` for the communication service. `PACS_HOST` stays unset.
+- Permissions: the six under `phases_3_8_access_20261223.needed_before_release` in `resource-registry.yaml`. Without them image uploads are refused, and a consent cannot be saved.
+- New settings, found on 2026-12-23 by comparing the names in the live services with the ones this source reads (`scripts/release_settings.mjs`). Values: `.env.example`, unless stated.
+
+  | Service | Settings the live version does not have yet |
+  |---|---|
+  | Booking | `BOOKING_RATE_LIMIT_PER_MINUTE`, `BOOKING_CREATE_RATE_LIMIT_PER_MINUTE`, `BOOKING_PAYMENT_RATE_LIMIT_PER_MINUTE`, `STRIPE_LIVE_MODE_ALLOWED` (`false`), `SUBSCRIPTION_PORTAL_CONFIGURATION_PARAMETER_PATH` |
+  | Communication | `AI_PROMPT_MAX_LENGTH`, all `ASSISTANT_*`, `TABLE_APPOINTMENTS` (without it no video visit starts) |
+  | Doctor | `DICOM_UPLOAD_TIMEOUT_MS`, `DOCTOR_REVIEW_LINK_SECONDS` |
+  | Patient | `DICOM_UPLOAD_TIMEOUT_MS`, `PRIVACY_UPLOAD_SETTLE_SECONDS`, `STRIPE_LIVE_MODE_ALLOWED` (`false`) |
+  | Admin | `PHI_DATA_KEY_PARAMETER`, with the value of the patient service |
+  | Imaging | `TABLE_PATIENTS`, `BUCKET_NAME_DICOM` (the value of the patient service), `PACS_HOST` stays unset |
+  | Staff | The live version is of 2026-04-08 and has 14 settings: give it everything the comparison lists |
+
 - The payment provider must also send `payment_intent.canceled`.
 
 ## Limits of this evidence

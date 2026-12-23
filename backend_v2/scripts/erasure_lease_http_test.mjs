@@ -80,7 +80,7 @@ const gate = () => { let open; const opened = new Promise(resolve => { open = re
 /** `afterClaim(n)` runs when the n-th worker holds the claim, before its first stage; `afterRead(n)` after the n-th read of the row. */
 async function scenario(run, { afterClaim = async () => {}, afterRead = async () => {} } = {}) {
   const row = patientRow({ patientId: PATIENT, name: 'Synthetic Person', isIdentityVerified: true,
-    erasure: { requestId: REQUEST, requestedAt: new Date().toISOString(), completed: [], state: 'REVIEW_REQUIRED' },
+    erasure: { requestId: REQUEST, requestedAt: new Date(Date.now() - 3600_000).toISOString(), completed: [], state: 'REVIEW_REQUIRED' },
     erasureApproval: { requestId: REQUEST, decision: 'APPROVED', policyVersion: process.env.PRIVACY_POLICY_VERSION } });
   let claims = 0, workers = 0, reads = 0; const seen = { identityDeletes: 0 };
   mock.method(aws, 'getRegionalClient', () => ({ send: async command => {

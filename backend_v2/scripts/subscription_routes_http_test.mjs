@@ -274,6 +274,18 @@ test('upgrade requests a payment-gated plan change and grants nothing locally', 
   assert.deepEqual(rows.get(`${SUBS}|${patient}`), row, 'no plan or discount before payment');
 });
 
+test('the same plan change again gets its open payment back, nothing is charged anew; another change must wait', async () => {
+  for (const [asked, expected] of [[PRICES.premium, 202], ['price_other', 409]]) {
+    const patient = fresh(); adult(patient);
+    put(SUBS, { patientId: patient, status: 'active', planId: 'plus', stripeSubscriptionId: 'sub_open' });
+    stripe.subscriptions = [stripeSubscription('sub_open', 'active', PRICES.plus, { pending_update: { expires_at: 1, subscription_items: [{ id: 'si_sub_open', price: { id: asked } }] } })];
+    const result = await call('POST', '/upgrade', patient, { newPlanId: 'premium' });
+    assert.equal(result.status, expected, JSON.stringify(result.body));
+    assert.deepEqual([result.body.status, result.body.clientSecret], expected === 202 ? ['payment_required', 'pi_sub_open_secret_test'] : [undefined, undefined]);
+    assert.equal(stripeCalls('subscriptions.update').length, 0);
+  }
+});
+
 test('upgrade refusals: none (404), not active or frozen or pending (409), same plan (400)', async () => {
   const none = fresh(); adult(none);
   assert.equal((await call('POST', '/upgrade', none, { newPlanId: 'premium' })).status, 404);

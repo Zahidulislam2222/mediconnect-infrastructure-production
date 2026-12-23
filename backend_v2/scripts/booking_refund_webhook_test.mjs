@@ -607,7 +607,7 @@ test('refunds, failures and refunds made again: any order of the events ends in 
   for (let round = 0; round < 400; round++) {
     try {
       const h = harness({ chargeBill: { amount: 50 } }), events = []; h.payment.follow = false;
-      let clock = 1000; const sum = () => h.payment.refunds.filter(one => one.status !== 'failed').reduce((total, one) => total + one.amount, 0);
+      let clock = 1000, owed = 0; const sum = () => h.payment.refunds.filter(one => one.status !== 'failed').reduce((total, one) => total + one.amount, 0);
       const happen = (type, object) => events.push({ type, object: structuredClone(object), created: clock, id: `evt_${round}_${events.length}` });
       const deliver = async one => {
         const { status } = await h.deliver(one.type, one.object, one.id, '2023-10-16', one.created); assert.ok([200, 503].includes(status)); return status;
@@ -615,10 +615,11 @@ test('refunds, failures and refunds made again: any order of the events ends in 
       for (let step = 0; step < 2 + random(4); step++) {
         clock += 100; const alive = h.payment.refunds.filter(one => one.status !== 'failed');
         if (alive.length && random(2)) {
-          const one = alive[random(alive.length)]; one.status = 'failed';
+          const one = alive[random(alive.length)]; one.status = 'failed'; one.failedAt = clock; owed += one.amount;
           happen('refund.failed', { ...failedRefund(), ...one }); if (random(2)) happen('refund.updated', { ...failedRefund(), ...one });
         } else if (sum() < 5000) {
           h.payment.refunds.push({ id: `re_${step}`, amount: random(3) ? Math.min(5000 - sum(), 1000 * (1 + random(3))) : 5000 - sum(), status: 'succeeded', created: clock });
+          owed = Math.max(0, owed - h.payment.refunds.at(-1).amount);
           happen('charge.refunded', { id: 'ch_test', amount: 5000, amount_refunded: sum(), refunded: sum() === 5000, metadata: { patientId: 'test-patient', billId: 'test-bill', region: 'EU' } });
         }
         // Some events arrive while the story still goes on.
@@ -637,6 +638,8 @@ test('refunds, failures and refunds made again: any order of the events ends in 
       const label = `round ${round}: ${JSON.stringify(h.payment.refunds)}`, left = sum() || undefined;
       const status = !events.some(one => one.type === 'charge.refunded') ? 'PAID' : sum() === 5000 ? 'REFUNDED' : sum() ? 'PARTIALLY_REFUNDED' : 'PAID';
       assert.deepEqual([h.chargeBill().status, h.chargeBill().refundedAmountMinor, h.apt().refundedAmountMinor], [status, left, left], label);
+      const still = Math.min(owed, 5000 - sum()), returned = sum() + still; // the visit never looks paid while money is owed
+      assert.deepEqual([h.chargeBill().refundOwedMinor, h.apt().paymentStatus], [still || undefined, returned === 5000 ? 'refunded' : 'partially_refunded'], label);
       const loaded = new Map(h.effects.revenue.mock.calls.filter(call => !call.error).map(call => [call.arguments[0].eventRef, call.arguments[0].amount])); // the store keeps one row per reference
       assert.equal(Math.round([...loaded.values()].reduce((total, amount) => total + amount, 0) * 100) + 0, -sum() + 0, `${label} ${JSON.stringify([...loaded])}`);
       assert.equal(h.chargeBill().refundAnalyticsPending, undefined, label);
@@ -684,6 +687,30 @@ test('what a failed refund still owes is kept on the bill until it is paid again
     await h.deliver('charge.refunded', charge(1000)); assert.equal(h.chargeBill().refundOwedMinor, 2000);
     await h.deliver('charge.refunded', charge(3000)); assert.equal(h.chargeBill().refundOwedMinor, undefined);
     assert.deepEqual(h.notices.filter(one => /requested/i.test(one.message)).map(one => one.message.match(/\$[\d.]+/)?.[0]), ['$30.00', '$10.00', '$20.00']);
+  } finally { mock.restoreAll(); }
+});
+
+// Review of cb82992: a refund that was already there when another one failed does not repay it.
+test('two refunds, and one fails days later: it is owed, whichever of the two it was', async () => {
+  for (const failing of [0, 1]) try {
+    const h = harness({ chargeBill: { amount: 100 } }); h.payment.follow = false;
+    const charge = amount => ({ id: 'ch_test', amount: 10000, amount_refunded: amount, refunded: false, metadata: { patientId: 'test-patient', billId: 'test-bill', region: 'EU' } });
+    for (const n of [0, 1]) { h.payment.refunds.push({ id: `re_${n}`, amount: 3000, status: 'succeeded', created: 100 + n }); await h.deliver('charge.refunded', charge(3000 * (n + 1))); }
+    Object.assign(h.payment.refunds[failing], { status: 'failed', failedAt: 5000 }); await h.deliver('refund.failed', failedRefund({ id: `re_${failing}`, amount: 3000 }));
+    assert.deepEqual([h.chargeBill().refundedAmountMinor, h.chargeBill().refundOwedMinor, h.apt().paymentStatus], [3000, 3000, 'partially_refunded']);
+    h.payment.refunds.push({ id: 're_2', amount: 3000, status: 'succeeded', created: 6000 }); await h.deliver('charge.refunded', charge(6000));
+    assert.deepEqual([h.chargeBill().refundedAmountMinor, h.chargeBill().refundOwedMinor], [6000, undefined], 'paid again');
+  } finally { mock.restoreAll(); }
+});
+
+test('a refund first seen through the failure of another one is announced and audited once', async () => {
+  try {
+    const h = harness({ chargeBill: { amount: 50 } }); h.payment.follow = false;
+    const charge = amount => ({ id: 'ch_test', amount: 5000, amount_refunded: amount, refunded: false, metadata: { patientId: 'test-patient', billId: 'test-bill', region: 'EU' } });
+    h.payment.refunds = [{ id: 're_a', amount: 1000, status: 'failed', created: 1, failedAt: 5 }, { id: 're_b', amount: 1000, status: 'succeeded', created: 9 }];
+    assert.equal((await h.deliver('refund.failed', failedRefund({ id: 're_a', amount: 1000 }))).status, 200); await h.deliver('charge.refunded', charge(1000));
+    assert.deepEqual(h.notices.filter(one => /requested/i.test(one.message)).map(one => one.message.match(/\$[\d.]+/)?.[0]), ['$10.00']);
+    assert.equal(h.effects.audit.mock.calls.filter(call => call.arguments[2] === 'CHARGE_REFUNDED').length, 1);
   } finally { mock.restoreAll(); }
 });
 

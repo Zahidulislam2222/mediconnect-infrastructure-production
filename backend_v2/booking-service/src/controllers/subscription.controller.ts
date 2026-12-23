@@ -266,11 +266,14 @@ export async function upgradeSubscription(req: Request, res: Response) {
         const stripe = await getStripe(region);
         const newPriceId = await priceForPlan(newPlanId as PlanId, region);
 
-        const stripeSub = await stripe.subscriptions.retrieve(sub.stripeSubscriptionId);
+        const stripeSub = await stripe.subscriptions.retrieve(sub.stripeSubscriptionId, { expand: ['latest_invoice.payment_intent'] });
         if (stripeSub.status !== 'active') {
             return res.status(409).json({ error: 'SUBSCRIPTION_NOT_ACTIVE', message: SUBSCRIPTION_COPY.notActive });
         }
         if (stripeSub.pending_update) {
+            // The same change again (the card window was closed, or the answer got lost): its open payment can go on.
+            const openPayment = stripeSub.pending_update.subscription_items?.some(one => one.price?.id === newPriceId) ? clientSecretOf(stripeSub) : null;
+            if (openPayment) return res.status(202).json({ message: SUBSCRIPTION_COPY.changeRequested, planId: sub.planId, requestedPlanId: newPlanId, status: 'payment_required', clientSecret: openPayment });
             return res.status(409).json({ error: 'PLAN_CHANGE_PENDING', message: SUBSCRIPTION_COPY.changePending });
         }
         const item = stripeSub.items.data[0];

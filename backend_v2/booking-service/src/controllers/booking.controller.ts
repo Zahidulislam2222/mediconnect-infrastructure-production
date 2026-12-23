@@ -17,6 +17,7 @@ import { publishEvent, EventType } from '../../../shared/event-bus';
 
 import { getCancellationRefundSettings, getCancellationSettings, requiredResourceName, setting } from '../../../shared/settings';
 import { ERASED_MARKER } from '../../../shared/erasure';
+import { allItems } from '../../../shared/patient-data-tables';
 import { arrivedInTime, checkInRefusal, isAppointmentPatient } from '../../../shared/check-in';
 import { CANCELLATION_COPY, CHECK_IN_COPY, RECEIPT_NAME_FALLBACK, RECEIPT_STATUS, REFUND_NOTICES, type RefundStatus } from '../content/cancellation';
 import {
@@ -286,33 +287,39 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
 
     const amountToCharge = Math.round(fee * 100);
 
-    // 2. Atomic Locking (Condition: attribute_not_exists)
-    // ─── LOCK TTL FIX ──────────────────────────────────────────────────────
-    // ORIGINAL: expiresAt was set to now + 15 minutes for ALL locks.
-    // BUG: DynamoDB TTL would delete the lock 15 min after creation, even
-    // for appointments days away. After TTL deletion, the slot could be
-    // double-booked by another patient.
-    //
-    // FIX: Initial LOCKED state uses 15-min TTL (reservation window while
-    // payment processes). The BOOKED promotion (in TransactWrite below)
-    // extends expiresAt to appointment end time + 1 hour buffer.
-    // ─────────────────────────────────────────────────────────────────────────
-    const LOCK_RESERVATION_TTL_SECONDS = 15 * 60; // 15 min for payment processing
+    // 2. The slot is reserved for this booking (holder) while its payment runs, and stays taken once it is saved as BOOKED.
+    // A reservation that ran out may be taken over: its request died, or never learned whether its visit was saved, and
+    // nothing else removes it (the table's own expiry is off, and would be late). The one who lost it can then neither
+    // save its visit nor free the slot again, because every later step asks for the holder.
+    const LOCK_RESERVATION_SECONDS = 15 * 60;
     const LOCK_BOOKED_BUFFER_SECONDS = 60 * 60;   // 1 hour after appointment ends
     const appointmentEndTimeMs = new Date(normalizedTime).getTime() + SLOT_MINUTES * 60 * 1000;
     const bookedLockExpiresAt = Math.floor(appointmentEndTimeMs / 1000) + LOCK_BOOKED_BUFFER_SECONDS;
+    const lockedAt = Math.floor(Date.now() / 1000);
+    /** After a failure the slot is free at once; if this fails too, the reservation runs out. */
+    const releaseSlot = async () => {
+        try {
+            await docClient.send(new DeleteCommand({ TableName: TABLE_LOCKS, Key: { lockId: lockKey },
+                ConditionExpression: "holder = :me", ExpressionAttributeValues: { ":me": appointmentId } }));
+        } catch (error: any) {
+            logger.warn('[BOOKING] The slot was not released', { appointmentId, error: error?.name });
+        }
+    };
 
     try {
         await docClient.send(new PutCommand({
             TableName: TABLE_LOCKS,
             Item: {
                 lockId: lockKey,
+                holder: appointmentId,
                 reservedBy: patientId,
                 status: "LOCKED",
                 createdAt: new Date().toISOString(),
-                expiresAt: Math.floor(Date.now() / 1000) + LOCK_RESERVATION_TTL_SECONDS
+                expiresAt: lockedAt + LOCK_RESERVATION_SECONDS
             },
-            ConditionExpression: "attribute_not_exists(lockId)"
+            ConditionExpression: "attribute_not_exists(lockId) OR (#s = :locked AND expiresAt < :now)",
+            ExpressionAttributeNames: { "#s": "status" },
+            ExpressionAttributeValues: { ":locked": "LOCKED", ":now": lockedAt }
         }));
     } catch (e) {
         if (e instanceof ConditionalCheckFailedException || (e as { name?: string })?.name === 'ConditionalCheckFailedException') {
@@ -347,7 +354,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
             const declined = isCardDecline(paymentError);
             // Provider messages can name keys or settings, so only the type and code are logged and none is returned.
             logger.error("[BOOKING] Payment authorization failed", { type: paymentError?.type, code: paymentError?.code });
-            await docClient.send(new DeleteCommand({ TableName: TABLE_LOCKS, Key: { lockId: lockKey } }));
+            await releaseSlot();
             // Only a hold is requested here and it is never captured after an error, so nothing is charged in either case.
             return declined
                 ? res.status(402).json({ error: "Payment Failed", code: 'CARD_DECLINED', message: BOOKING_PAYMENT_COPY.declined })
@@ -416,7 +423,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
         } catch (error: any) {
             logger.error("[BOOKING] The payment record could not be written; nothing is captured", { appointmentId, error: error?.name });
             await stripeInstance.paymentIntents.cancel(paymentIntentId).catch((cancelError: any) => logger.warn("[BOOKING] Hold not released; it expires", { appointmentId, type: cancelError?.type }));
-            try { await docClient.send(new DeleteCommand({ TableName: TABLE_LOCKS, Key: { lockId: lockKey } })); } catch { logger.warn('BOOKING_COMPENSATION_FAILED'); }
+            await releaseSlot();
             return res.status(503).json({ error: "Payment Failed", code: 'PAYMENT_UNAVAILABLE', message: BOOKING_PAYMENT_COPY.unavailable });
         }
         const outcome = await captureBookingPayment(stripeInstance.paymentIntents, paymentIntentId, (step, error: any) =>
@@ -429,9 +436,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
             } else {
                 await closeLedgerRow(new DeleteCommand({ ...ledgerKey, ...stillProcessing, ExpressionAttributeValues: { ":processing": BOOKING_PAYMENT_PROCESSING } }));
             }
-            if (lockKey) {
-                try { await docClient.send(new DeleteCommand({ TableName: TABLE_LOCKS, Key: { lockId: lockKey } })); } catch { logger.warn('BOOKING_COMPENSATION_FAILED'); }
-            }
+            await releaseSlot();
             return outcome === 'released'
                 ? res.status(402).json({ error: "Payment Failed", code: 'PAYMENT_NOT_TAKEN', message: BOOKING_PAYMENT_COPY.notCharged })
                 : res.status(502).json({ error: "Payment Failed", code: 'PAYMENT_OUTCOME_UNKNOWN', message: BOOKING_PAYMENT_COPY.unknown });
@@ -468,15 +473,12 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
                 }
             },
             {
-                // ─── LOCK TTL FIX: Extend expiry when promoting to BOOKED ───
-                // ORIGINAL: Only updated status and appointmentId, leaving
-                // expiresAt at the initial 15-min TTL. DynamoDB would delete
-                // the lock before the appointment even started.
-                // FIX: Set expiresAt to appointment end + 1 hour buffer.
+                // The slot stays taken until an hour after the visit. If another booking took it over meanwhile, nothing is saved.
                 Update: {
                     TableName: TABLE_LOCKS,
                     Key: { lockId: lockKey },
                     UpdateExpression: "SET #s = :s, appointmentId = :aid, expiresAt = :exp",
+                    ConditionExpression: "holder = :aid",
                     ExpressionAttributeNames: { "#s": "status" },
                     ExpressionAttributeValues: { ":s": "BOOKED", ":aid": appointmentId, ":exp": bookedLockExpiresAt }
                 }
@@ -592,7 +594,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
         // or written, so release the slot and say so instead of reporting a system error.
         const reasons: { Code?: string }[] = dbError?.CancellationReasons ?? [];
         if (isFreeGpVisit && dbError?.name === 'TransactionCanceledException' && reasons.at(-1)?.Code === 'ConditionalCheckFailed') {
-            try { await docClient.send(new DeleteCommand({ TableName: TABLE_LOCKS, Key: { lockId: lockKey } })); } catch { logger.warn('BOOKING_COMPENSATION_FAILED'); }
+            await releaseSlot();
             return res.status(409).json({ code: 'FREE_GP_VISIT_UNAVAILABLE', message: 'Your free GP visit is no longer available. Please book again to pay for this visit.' });
         }
         // The save can have succeeded although its answer (or a later step) failed: a stored booking is kept, not refunded.
@@ -603,7 +605,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
                 return res.status(200).json({ message: "Appointment Secured", id: appointmentId, billId: transactionId, priority, queueStatus: "WAITING" });
             }
         } catch {
-            // The visit may exist, so nothing is refunded and the slot stays taken (its lock ends by itself).
+            // The visit may exist, so nothing is refunded and the slot stays taken until its reservation runs out.
             logger.error("[BOOKING] It is unknown whether the booking was saved", { appointmentId, paymentIntentId });
             if (paymentIntentId) await leaveToWebhook();
             return res.status(503).json({ error: "Booking not confirmed", code: 'BOOKING_OUTCOME_UNKNOWN', message: BOOKING_PAYMENT_COPY.bookingUnknown });
@@ -634,9 +636,7 @@ export const createBooking = catchAsync(async (req: Request, res: Response) => {
                 ConditionExpression: "#s IN (:processing, :paid)", ExpressionAttributeNames: { "#s": "status" },
                 ExpressionAttributeValues: { ":paid": "PAID", ":processing": BOOKING_PAYMENT_PROCESSING, ":reason": "BOOKING_NOT_SAVED" } }));
         }
-        if (lockKey) {
-            try { await docClient.send(new DeleteCommand({ TableName: TABLE_LOCKS, Key: { lockId: lockKey } })); } catch { logger.warn('BOOKING_COMPENSATION_FAILED'); }
-        }
+        await releaseSlot();
         const outcome = !paymentIntentId ? "Your booking was not completed."
             : refundLater ? "Your booking was not completed. Your payment will be returned automatically; you can follow it in Billing."
             : compensationRefund === "ISSUED" ? "Your payment has been refunded."
@@ -706,6 +706,29 @@ async function decryptAppointmentList(items: any[], region: string): Promise<any
     return Promise.all(items.map(item => decryptAppointmentNames(item, region)));
 }
 
+/** Past visits in one answer. Everything from yesterday on is always in the first one, so no page can hide a visit of today. */
+const PAST_VISITS_PAGE_SIZE = 50;
+const visitOrder = (a: any, b: any) => String(b.timeSlot ?? '').localeCompare(String(a.timeSlot ?? '')) || String(a.appointmentId).localeCompare(String(b.appointmentId));
+
+/** The index has no sort key, so one page of it is an arbitrary part: every row is read, then sorted by time, latest first. */
+async function visitPage(client: ReturnType<typeof getRegionalClient>, index: { IndexName: string; key: string }, id: unknown, startKey: unknown) {
+    let after: any;
+    if (startKey) {
+        // Clients send back the lastEvaluatedKey object they were given, as JSON, sometimes encoded twice.
+        try { after = JSON.parse(decodeURIComponent(String(startKey))); } catch { /* refused below */ }
+        if (typeof after?.appointmentId !== 'string' || typeof after?.timeSlot !== 'string') return undefined;
+    }
+    const all = (await allItems(client, ExclusiveStartKey => new QueryCommand({
+        TableName: TABLE_APPOINTMENTS, IndexName: index.IndexName,
+        KeyConditionExpression: `${index.key} = :id`, ExpressionAttributeValues: { ':id': id }, ExclusiveStartKey,
+    }))).sort(visitOrder);
+    const rows = after ? all.filter(row => visitOrder(after, row) < 0) : all;
+    const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const items = rows.slice(0, rows.filter(row => String(row.timeSlot ?? '') >= yesterday).length + PAST_VISITS_PAGE_SIZE), last = items[items.length - 1];
+    return { items, lastEvaluatedKey: items.length < rows.length ? { appointmentId: last.appointmentId, timeSlot: String(last.timeSlot ?? '') } : undefined };
+}
+const INVALID_VISIT_CURSOR = { code: 'INVALID_CURSOR', error: 'This page of the list is no longer available. Please reload the list.' };
+
 export const getAppointments = catchAsync(async (req: Request, res: Response) => {
     const region = extractRegion(req);
     const docClient = getRegionalClient(region);
@@ -717,11 +740,6 @@ export const getAppointments = catchAsync(async (req: Request, res: Response) =>
     const authReq = req as AuthRequest;
     const requesterId = authReq.user?.sub || authReq.user?.id;
     const isDoctor = (req as any).user?.isDoctor;
-
-    let exclusiveStartKey: any = undefined;
-    if (startKey) {
-        try { exclusiveStartKey = JSON.parse(decodeURIComponent(startKey as string)); } catch { logger.warn('APPOINTMENT_CURSOR_INVALID'); }
-    }
 
     if (patientId) {
         if (patientId !== requesterId) {
@@ -739,34 +757,23 @@ export const getAppointments = catchAsync(async (req: Request, res: Response) =>
             }
         }
 
-        const command = new QueryCommand({
-            TableName: TABLE_APPOINTMENTS, IndexName: "PatientIndex",
-            KeyConditionExpression: "patientId = :pid",
-            ExpressionAttributeValues: { ":pid": patientId },
-            ScanIndexForward: false, Limit: 50, ExclusiveStartKey: exclusiveStartKey 
-        });
-        const response = await docClient.send(command);
+        const page = await visitPage(docClient, { IndexName: 'PatientIndex', key: 'patientId' }, patientId, startKey);
+        if (!page) return res.status(400).json(INVALID_VISIT_CURSOR);
 
         await writeAuditLog(requesterId || "SYSTEM", String(patientId), "READ_APPOINTMENTS", "Viewed patient appointment history", { region, ipAddress: req.ip });
 
-        const rawItems = (response.Items || []).map(syncFhirStatus);
-        const items = await decryptAppointmentList(rawItems, region);
+        const items = await decryptAppointmentList(page.items.map(syncFhirStatus), region);
         return res.status(200).json({
             resourceType: "Bundle", type: "searchset", total: items.length,
             entry: items.map((a: any) => ({ resource: a.resource || a })),
-            existingBookings: items, lastEvaluatedKey: response.LastEvaluatedKey
+            existingBookings: items, lastEvaluatedKey: page.lastEvaluatedKey
         });
     }
 
     if (doctorId) {
-        const bookingCommand = new QueryCommand({
-            TableName: TABLE_APPOINTMENTS, IndexName: "DoctorIndex",
-            KeyConditionExpression: "doctorId = :did",
-            ExpressionAttributeValues: { ":did": doctorId },
-            ScanIndexForward: false, Limit: 50, ExclusiveStartKey: exclusiveStartKey 
-        });
-        const bookingRes = await docClient.send(bookingCommand);
-        let bookings = bookingRes.Items ||[];
+        const page = await visitPage(docClient, { IndexName: 'DoctorIndex', key: 'doctorId' }, doctorId, startKey);
+        if (!page) return res.status(400).json(INVALID_VISIT_CURSOR);
+        let bookings = page.items;
 
         if (!isDoctor || requesterId !== doctorId) {
             bookings = bookings.map(b => ({
@@ -784,7 +791,7 @@ export const getAppointments = catchAsync(async (req: Request, res: Response) =>
         return res.status(200).json({
             resourceType: "Bundle", type: "searchset", total: syncedBookings.length,
             entry: syncedBookings.map((a: any) => ({ resource: a.resource || a })),
-            existingBookings: syncedBookings, lastEvaluatedKey: bookingRes.LastEvaluatedKey
+            existingBookings: syncedBookings, lastEvaluatedKey: page.lastEvaluatedKey
         });
     }
 

@@ -64,11 +64,14 @@ These hold for the current source; an older live version may not send all of the
 | | 503 `BOOKING_OUTCOME_UNKNOWN` | The visit may exist: show Appointments and Billing before another try. A payment without a visit is returned automatically |
 | | 409 `SLOT_NOT_AVAILABLE` | Offer the current free times |
 | `PUT /appointments` by a doctor | 409 `STATUS_NOT_ALLOWED`, `VISIT_NOT_STARTED` | A visit goes from confirmed to in progress to completed, and is completed only from its start time, also when it is already in progress |
+| `GET /appointments` | `lastEvaluatedKey` | Latest first. The first answer holds every visit from yesterday on and up to 50 past ones, the next ones 50 each. Send the object back as JSON in `startKey`; 400 `INVALID_CURSOR` means reload |
 | `GET /billing` | `lastEvaluatedKey` | Opaque: send it back as JSON in `startKey`. 400 `INVALID_CURSOR` means reload. `referenceId` returns all bills of one prescription or visit |
 | `POST /billing/pay` | 409 `BILL_ALREADY_PAID`, `BILL_NOT_PAYABLE`, `PAYMENT_RECONCILIATION_REQUIRED`; 503 `OUTCOME_UNKNOWN` | Refresh Billing before offering another payment |
 | `POST /subscriptions/create` | 409 `SUBSCRIPTION_EXISTS` | Use `POST /subscriptions/upgrade` |
+| `POST /subscriptions/upgrade` | 202 `payment_required` with `clientSecret`, 409 `PLAN_CHANGE_PENDING` | Confirm the payment. The same request again returns the same open payment; another plan has to wait until it is paid or has expired |
+| `DELETE /me` | 202 `REVIEW_REQUIRED`, the same with `approved: true`, 409 `IN_PROGRESS`, 200 | Asked for and waiting for a decision; approved, but uploads from before must end first: again after `retryAfterSeconds`; running; done |
 | `POST /chatbot/message` | 429 `TOO_MANY_REQUESTS` | More than five messages in a minute; try again after the time in `RateLimit-Reset`. An emergency is still answered |
-| | 429 `RATE_LIMIT_EXCEEDED` | Today's messages are used up. An answer with `cached: true` does not count, so `remaining` stays the same |
+| | 429 `RATE_LIMIT_EXCEEDED` | Today's messages are used up. An answer with `cached: true` does not count, and neither does a question no model could answer, so `remaining` stays the same |
 | | 200 `message` | Plain text: show it as text, never as HTML. Links are already removed unless approved |
 | `POST /ai/symptoms`, `/ai/imaging`, `/ai/predict`, `/ai/summarize` | 429 `RATE_LIMIT_EXCEEDED` | The person's daily allowance for all AI tools is used up; show `message` |
 | `POST /ai/imaging` | 200 `analysis` | A description written by software, ending with that note and the emergency number; for a patient it can be the emergency guidance instead. The service asks its own question; a `prompt` is ignored. 503 also when the answer was withheld; its `message` carries the emergency number |
@@ -87,7 +90,7 @@ These hold for the current source; an older live version may not send all of the
 
 Authorize the intended object and purpose before issuing bounded upload access. Validate size, content type and file structure; scan files before release to readers. Bind object keys to the authorized subject/region and reject path traversal and arbitrary remote URLs. Large media belongs on the approved object/media path rather than unbounded API buffering.
 
-DICOM de-identification, metadata handling and malware scanning each need their own acceptance. The imaging service keeps only the picture, its technical values and a few coded terms, and gives the scan new numbers; every other field is dropped. Names written into the picture itself, or into a sentence of a structured report, stay, so this is not a complete de-identification. A copy goes to a PACS only when `PACS_HOST` is set; an account erasure does not reach a PACS yet, so leave it unset for real patients.
+DICOM de-identification, metadata handling and malware scanning each need their own acceptance. The imaging service keeps only the picture, its technical values and a few coded terms (each checked against a fixed vocabulary), and gives the scan new numbers; every other field is dropped. Names written into the picture itself, or into a sentence of a structured report, stay, so this is not a complete de-identification. A copy goes to a PACS only when `PACS_HOST` is set; an account erasure does not reach a PACS yet, so leave it unset for real patients.
 
 ## Real-time and consultation access
 

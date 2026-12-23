@@ -643,6 +643,10 @@ export const deleteProfile = catchAsync(async (req: Request, res: Response) => {
         }
         return res.status(202).json({ status: 'REVIEW_REQUIRED', requestId });
     }
+    // An upload that began before the approval may still be storing its file. The status is the one the apps know for waiting.
+    const settledAt = Date.parse(userCheck.Item.erasureApproval.reviewedAt ?? progress.requestedAt) + config.uploadSettleSeconds * 1000;
+    const waitSeconds = Math.ceil((settledAt - Date.now()) / 1000);
+    if (waitSeconds > 0) return res.status(202).set('Retry-After', String(waitSeconds)).json({ status: 'REVIEW_REQUIRED', approved: true, requestId, retryAfterSeconds: waitSeconds });
     const owner = randomUUID();
     const now = Date.now();
     try {
@@ -760,7 +764,8 @@ await workflow.stage('appointments', async () => {
         if (isFuture && isOpen) {
             // 1. Refund the future appointment
             let refundId = "NOT_APPLICABLE";
-            if (apt.paymentId && apt.paymentId !== "TEST_MODE" && apt.paymentStatus === 'paid') {
+            if (apt.paymentId && apt.paymentId !== "TEST_MODE" && ['paid', 'partially_refunded'].includes(apt.paymentStatus)) {
+                // The provider returns what has not been returned yet, as for a cancelled visit.
                 stripe ??= await erasureStripe(setting('BILLING_STRIPE_PARAMETER_PATH'));
                 {
                     const refund = await obtainErasureRefund(stripe, apt.paymentId, apt.appointmentId, requestId, config.maxPages);
@@ -771,7 +776,7 @@ await workflow.stage('appointments', async () => {
                         Item: {
                             billId: `erasure-refund-${apt.appointmentId}`, referenceId: apt.appointmentId,
                             patientId: userId, doctorId: apt.doctorId || "UNKNOWN",
-                            type: "REFUND", amount: -(apt.amountPaid || 0),
+                            type: "REFUND", amount: -(refund.amount / 100),
                             currency: "USD", status: "PROCESSED",
                             createdAt: new Date().toISOString(), description: "GDPR Account Deletion Auto-Refund"
                         }
@@ -1792,12 +1797,11 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     // EHR document download URLs
     for (const hr of healthRecords) {
         try {
-            if (hr.s3Key || hr.recordId) {
+            if (hr.s3Key) {
                 const ehrBucket = isEUExport
                     ? (setting("EHR_BUCKET_EU"))
                     : (setting("EHR_BUCKET_US"));
-                const key = hr.s3Key || `ehr/${userId}/${hr.recordId}`;
-                const url = await getSignedUrl(regionalS3Export, new GetObjectCommand({ Bucket: ehrBucket, Key: key }), { expiresIn: 3600 });
+                const url = await getSignedUrl(regionalS3Export, new GetObjectCommand({ Bucket: ehrBucket, Key: hr.s3Key }), { expiresIn: 3600 });
                 hr.downloadUrl = url;
             }
         }

@@ -758,7 +758,8 @@ async function handleChargeRefunded(charge: Stripe.Charge, regionalDb: any, regi
     }
 }
 
-async function afterRefundRecorded(charge: Stripe.Charge, refundedMinor: number, regionalDb: any, region: string, billId: string | undefined, appointmentId: string | undefined) {
+/** Runs once for every amount that was newly recorded, whichever event brought it. */
+async function afterRefundRecorded(charge: { id: string; metadata?: Stripe.Metadata | null }, refundedMinor: number, regionalDb: any, region: string, billId: string | undefined, appointmentId: string | undefined) {
     const patientId = charge.metadata?.patientId;
     // Audit log
     try {
@@ -871,10 +872,15 @@ async function reverseFailedRefund(refund: Stripe.Refund, regionalDb: ReturnType
         safeError(`Refund ${refund.id} ${refund.status}; no bill found; reconciliation required`);
         return;
     }
-    const { bill, load } = await syncRefunds(payment, { billId, doctorId: meta?.doctorId, refundId: chargeId ?? refund.id, fullyRefunded: false }, regionalDb, region, stripe, reportedAt);
+    const { bill, appointmentId, changeMinor, load } = await syncRefunds(payment, { billId, doctorId: meta?.doctorId, refundId: chargeId ?? refund.id, fullyRefunded: false }, regionalDb, region, stripe, reportedAt);
     if (refund.status === 'canceled') safeError(`Refund ${refund.id} was canceled; a person checks what the customer still gets`);
     if (bill?.type === 'BOOKING_FEE' && !isCollectedFee(bill)) safeError(`Refund ${refund.id} of a booking payment without a visit failed; a person must return the money`);
-    await load();
+    try {
+        // The list already held a refund whose own event is still to come; that event will then find nothing new.
+        if (changeMinor > 0) await afterRefundRecorded({ id: chargeId ?? refund.id, metadata: { ...meta, patientId: meta?.patientId ?? bill?.patientId ?? '' } }, changeMinor, regionalDb, region, billId, appointmentId);
+    } finally {
+        await load();
+    }
 }
 
 async function handleRefundFailed(refund: Stripe.Refund, regionalDb: ReturnType<typeof getRegionalClient>, region: string,

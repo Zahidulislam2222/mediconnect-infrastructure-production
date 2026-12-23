@@ -183,13 +183,13 @@ test('a timeout within AI_TIMEOUT_TOLERANCE_MS of the limit counts as a request 
 
 test('what counts for one person: the real cost of every answered call, output at its price; an outage costs nothing', async () => {
   const { runAiTurn } = providerModule, price = Number(process.env.AI_PRICE_INPUT_USD_PER_MTOK), perOutput = Number(process.env.AI_PRICE_OUTPUT_USD_PER_MTOK) / price;
-  const { state, provider } = world({ script: { anthropic: [textMessage('One'), textMessage('Two', { usage: { input_tokens: 1000, output_tokens: 200 } })] } }), usage = { reserved: false };
+  const { state, provider } = world({ script: { anthropic: [textMessage('One'), textMessage('Two', { usage: { input_tokens: 1000, output_tokens: 200 } })] } }), usage = providerModule.newTurnUsage();
   await runAiTurn(usage, async () => { await provider.generate('Synthetic prompt', 'US', generation()); await provider.generate('Synthetic prompt', 'US', generation()); });
   assert.equal(Math.round(usage.tokens), Math.round(1011 + 207 * perOutput)); assert.equal(Math.round(state.cost), Math.round(usage.tokens * price), 'the same as on the ledger');
-  const down = world({ script: { anthropic: [apiError(500), apiError(500)], openrouter: [apiError(500)] } }), failed = { reserved: false };
+  const down = world({ script: { anthropic: [apiError(500), apiError(500)], openrouter: [apiError(500)] } }), failed = providerModule.newTurnUsage();
   await assert.rejects(runAiTurn(failed, () => down.provider.generate('Synthetic prompt', 'US', generation())), AIUnavailableError);
-  assert.deepEqual([failed.reserved, failed.tokens], [true, undefined]); assert.ok(down.state.cost > 0, 'the service keeps its reservation');
-  const silent = world({ script: { anthropic: [textMessage('No usage', { usage: undefined })] } }), unknown = { reserved: false };
+  assert.deepEqual([failed.counts, failed.tokens], [false, 0]); assert.ok(down.state.cost > 0, 'the service keeps its reservation');
+  const silent = world({ script: { anthropic: [textMessage('No usage', { usage: undefined })] } }), unknown = providerModule.newTurnUsage();
   await runAiTurn(unknown, () => silent.provider.generate('Synthetic prompt', 'US', generation())); assert.equal(Math.round(unknown.tokens), Math.round(reserveFor('Synthetic prompt') / price));
 });
 
@@ -200,16 +200,20 @@ test('cache tokens: writes priced at AI_CACHE_WRITE_PRICE_MULTIPLIER, reads at t
   assert.deepEqual(state.usage, [[151, 7, Math.ceil((51 + 100 * multiplier) * price.input() + 7 * price.output())]]);
 });
 
-test('turn usage: a request is marked only when an attempt reserved on the ledger', async () => {
-  const { runAiTurn } = providerModule;
-  const refused = { reserved: false };
-  const capped = world({ cap: 0, script: { anthropic: [textMessage('never')] } });
-  await assert.rejects(runAiTurn(refused, () => capped.provider.generate('Synthetic prompt', 'US', generation())), AIUnavailableError);
-  assert.equal(refused.reserved, false, 'refused before reserving');
-  const failed = { reserved: false };
-  const failing = world({ script: { anthropic: [apiError(500), apiError(500)], openrouter: [apiError(500)] } });
-  await assert.rejects(runAiTurn(failed, () => failing.provider.generate('Synthetic prompt', 'US', generation())), AIUnavailableError);
-  assert.equal(failed.reserved, true, 'reserved, then failed: the turn counts');
+test('a daily message: used by an answer or by a request nobody can use, never by an outage or an empty budget', async () => {
+  const { runAiTurn, newTurnUsage } = providerModule;
+  for (const [label, options, counts] of [
+    ['empty budget', { cap: 0, script: { anthropic: [textMessage('never')] } }, false],
+    ['server errors', { script: { anthropic: [apiError(500), apiError(500)], openrouter: [apiError(500)] } }, false],
+    ['overloaded, then too many requests', { script: { anthropic: [apiError(529)], openrouter: [apiError(429)] } }, false],
+    ['our credit is used up (400), and the backup is down', { script: { anthropic: [apiError(400)], openrouter: [apiError(503)] } }, false],
+    ['our keys are refused', { script: { anthropic: [apiError(401)], openrouter: [apiError(403)] } }, false],
+    ['both refuse this request', { script: { anthropic: [apiError(400)], openrouter: [apiError(413)] } }, true],
+  ]) {
+    const usage = newTurnUsage(), { provider } = world(options);
+    await assert.rejects(runAiTurn(usage, () => provider.generate('Synthetic prompt', 'US', generation())), AIUnavailableError, label);
+    assert.deepEqual(usage, { counts, tokens: 0 }, label);
+  }
 });
 
 test('a malformed answer or one without usage keeps the full reservation and is not retried', async () => {

@@ -15,7 +15,8 @@ net.Socket.prototype.connect = function guarded(...args) {
   const first = Array.isArray(args[0]) ? args[0][0] : args[0];
   const options = typeof first === 'object' && first !== null ? first : { port: first, host: typeof args[1] === 'string' ? args[1] : undefined };
   const host = options.host ?? 'localhost';
-  if (options.path || LOCAL.has(host)) return connect.apply(this, args);
+  // A path alone is a pipe of this computer; https adds the path of its request next to the host.
+  if ((options.path && !options.host && !options.port) || LOCAL.has(host)) return connect.apply(this, args);
   refusedHosts.push(host);
   process.nextTick(() => this.destroy(Object.assign(new Error(`A test may not connect to ${host}`), { code: 'ECONNREFUSED' })));
   return this;
@@ -24,6 +25,8 @@ dgram.Socket.prototype.send = function guarded() { throw new Error('A test may n
 
 for (const name of ['AWS_PROFILE', 'AWS_DEFAULT_PROFILE', 'AWS_SESSION_TOKEN', 'AWS_ROLE_ARN', 'AWS_WEB_IDENTITY_TOKEN_FILE',
   'AWS_CONTAINER_CREDENTIALS_FULL_URI', 'AWS_CONTAINER_CREDENTIALS_RELATIVE_URI', 'GOOGLE_APPLICATION_CREDENTIALS']) delete process.env[name];
+// A stand-in for a locally started service (docs/GETTING-STARTED.md) is not one for the tests.
+for (const name of Object.keys(process.env)) if (name.startsWith('AWS_ENDPOINT_URL')) delete process.env[name];
 Object.assign(process.env, { AWS_ACCESS_KEY_ID: 'test-key-id', AWS_SECRET_ACCESS_KEY: 'test-secret', AWS_EC2_METADATA_DISABLED: 'true',
   AWS_SHARED_CREDENTIALS_FILE: 'no-such-file', AWS_CONFIG_FILE: 'no-such-file', CLOUDSDK_CONFIG: 'no-such-folder' });
 // Processes that a suite starts get the same locks.

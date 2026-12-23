@@ -34,6 +34,8 @@ Before live personal-data processing, approve a schedule per data class and juri
 
 Rights handling must verify identity with proportionate checks, locate data across stores/processors, enforce scope, provide accessible responses, log the decision safely and meet applicable deadlines. Exports need ownership checks, encryption/access expiry and integrity verification. Deletion must cover derived indexes, embeddings, caches and downstream processors, with backup handling and legal holds documented. Test the entire flow and processor acknowledgements before claiming completion.
 
+An approved erasure of a patient starts at the earliest `PRIVACY_UPLOAD_SETTLE_SECONDS` after the approval, so that a file whose upload began before it cannot stay behind. The export links the stored scans themselves; the small previews made from them are left out, because they hold nothing else.
+
 ## Cookies and browser requests
 
 Inventory scripts, requests, storage and cookies for each public and authenticated route. Permit only approved essential behavior by default; obtain and honor other choices where required. Test initial navigation, reload, withdrawal and region/device variants. Content security policy is a control, not proof that no injection or attempted tracking occurs.

@@ -86,26 +86,23 @@ async def process_dicom(
         modality = str(safe_dataset.get("Modality", "UNKNOWN"))
         study_desc = str(safe_dataset.get("StudyDescription", "Medical Imaging Scan"))
 
-        try:
-            await store_study_metadata(
-                patient_id=x_user_id,
-                study_uid=study_uid,
-                metadata={
-                    "modality": modality,
-                    "studyDate": fhir_resource.get("started", "")[:10],
-                    "studyDescription": study_desc,
-                    "seriesCount": 1,
-                    "instanceCount": 1,
-                    "s3Keys": [s3_dcm_key],
-                    "fhirResource": fhir_resource,
-                    "seriesUIDs": [series_uid],
-                    "instanceUIDs": [instance_uid],
-                },
-                region=x_user_region,
-            )
-        except Exception as e:
-            # The scan is stored and in the record; only the search does not find it.
-            logger.error(f"Study metadata not stored: {type(e).__name__}")
+        # The export of a person's data finds the files through this row, so an upload without it has failed.
+        await store_study_metadata(
+            patient_id=x_user_id,
+            study_uid=study_uid,
+            metadata={
+                "modality": modality,
+                "studyDate": fhir_resource.get("started", "")[:10],
+                "studyDescription": study_desc,
+                "seriesCount": 1,
+                "instanceCount": 1,
+                "s3Keys": [s3_dcm_key],
+                "fhirResource": fhir_resource,
+                "seriesUIDs": [series_uid],
+                "instanceUIDs": [instance_uid],
+            },
+            region=x_user_region,
+        )
 
         # 8. Audit
         await write_audit_log(x_user_id, x_user_id, "CREATE_DICOM", f"Processed DICOM {scan_id}", x_user_region)
@@ -151,26 +148,23 @@ async def _process_structured_report(
         instance_uid = str(getattr(safe_dataset, "SOPInstanceUID", "UNKNOWN"))
         series_uid = str(getattr(safe_dataset, "SeriesInstanceUID", "UNKNOWN"))
 
-        try:
-            await store_study_metadata(
-                patient_id=x_user_id,
-                study_uid=study_uid,
-                metadata={
-                    "modality": "SR",
-                    "studyDate": sr_content.get("content_date", "")[:10] if sr_content.get("content_date") else "",
-                    "studyDescription": sr_content.get("document_title", "Structured Report"),
-                    "seriesCount": 1,
-                    "instanceCount": 1,
-                    "s3Keys": [s3_dcm_key],
-                    "fhirResource": fhir_result["report"],
-                    "seriesUIDs": [series_uid],
-                    "instanceUIDs": [instance_uid],
-                },
-                region=x_user_region,
-            )
-        except Exception as e:
-            # The scan is stored and in the record; only the search does not find it.
-            logger.error(f"Study metadata not stored: {type(e).__name__}")
+        # The export of a person's data finds the files through this row, so an upload without it has failed.
+        await store_study_metadata(
+            patient_id=x_user_id,
+            study_uid=study_uid,
+            metadata={
+                "modality": "SR",
+                "studyDate": sr_content.get("content_date", "")[:10] if sr_content.get("content_date") else "",
+                "studyDescription": sr_content.get("document_title", "Structured Report"),
+                "seriesCount": 1,
+                "instanceCount": 1,
+                "s3Keys": [s3_dcm_key],
+                "fhirResource": fhir_result["report"],
+                "seriesUIDs": [series_uid],
+                "instanceUIDs": [instance_uid],
+            },
+            region=x_user_region,
+        )
 
         # 6. Audit
         finding_count = len(sr_content.get("findings", []))

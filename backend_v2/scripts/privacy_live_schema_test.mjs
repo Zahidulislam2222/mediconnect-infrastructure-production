@@ -136,7 +136,7 @@ async function scenario(run, { approved }) {
   const requestId = '00000000-0000-4000-8000-000000000001';
   const row = { patientId: PATIENT, name: 'Synthetic Person', isIdentityVerified: true, suspendedBy: 'test-admin-1', reactivatedBy: 'test-admin-2',
     erasureReviews: [{ requestId: 'older-request', decision: 'REFUSED', reviewedBy: 'test-admin-3' }],
-    ...(approved ? { erasure: { requestId, requestedAt: new Date().toISOString(), completed: [], state: 'REVIEW_REQUIRED' },
+    ...(approved ? { erasure: { requestId, requestedAt: new Date(Date.now() - 3600_000).toISOString(), completed: [], state: 'REVIEW_REQUIRED' },
       erasureApproval: { requestId, decision: 'APPROVED', reviewedBy: 'test-admin-4', policyVersion: process.env.PRIVACY_POLICY_VERSION, retainedCategories: ['medical', 'financial', 'audit', 'consent'] } }
       // Review 5 nit: the export scenario (not approved) carries a refused decision with its reviewer too.
       : { erasureApproval: { requestId: 'refused-request', decision: 'REFUSED', reviewedBy: 'test-admin-4' } }) };
@@ -221,6 +221,8 @@ test('export reads every patient table the way its live schema allows and return
   await scenario(async h => {
     const scans = LIVE_TABLES.TABLE_DICOM_STUDIES, keys = [`patient/${PATIENT}/scans/a.dcm`, `patient/${PATIENT}/scans/b.dcm`];
     h.store.set(scans, [...(h.store.get(scans) ?? []), { patientId: PATIENT, studyInstanceUID: 'test-study-files', s3Keys: keys }]);
+    const records = LIVE_TABLES.TABLE_EHR; // one with a file, one that is only an entry (a scan's record, a coded result)
+    h.store.set(records, [...(h.store.get(records) ?? []), { patientId: PATIENT, recordId: 'test-with-file', s3Key: `${PATIENT}/x.pdf` }, { patientId: PATIENT, recordId: 'test-entry-only' }]);
     const response = await fetch(`${h.base}/me/export`);
     assert.deepEqual(h.rejected, []);
     assert.equal(response.status, 200);
@@ -236,6 +238,8 @@ test('export reads every patient table the way its live schema allows and return
     const study = JSON.parse(Buffer.from(bundle.entry.map(entry => entry.resource.data).find(data => Buffer.from(data, 'base64').toString().startsWith('{"collection":"dicomStudies"')), 'base64')).records.find(one => one.studyInstanceUID === 'test-study-files');
     assert.deepEqual(study.downloadUrls.map(url => decodeURIComponent(new URL(url).pathname).slice(-keys[0].length)), keys, 'one link for every file of the study');
     assert.ok(study.downloadUrls.every(url => new URL(url).host.startsWith(`${process.env.BUCKET_NAME_DICOM}-eu.`)), study.downloadUrls[0]);
+    const exported = id => decoded.split('\n').flatMap(line => { try { return JSON.parse(line).records ?? []; } catch { return []; } }).find(one => one.recordId === id);
+    assert.ok(exported('test-with-file').downloadUrl.includes('x.pdf')); assert.equal(exported('test-entry-only').downloadUrl, undefined, 'no link to a file that does not exist');
     assert.ok(!decoded.includes(OTHER), 'no other patient rows exported');
     assert.ok(decoded.includes('refused-request') && decoded.includes(`test-mpiId-${PATIENT}`),
       'the refused decision and the record link (its own key, review 6) are exported');

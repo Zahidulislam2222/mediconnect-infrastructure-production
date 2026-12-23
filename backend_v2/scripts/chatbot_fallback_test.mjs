@@ -29,7 +29,7 @@ const metrics = require('./dist/shared/metrics.js');
 const { modelRouter } = require('./dist/communication-service/src/utils/model-router.js');
 const { AIUnavailableError } = require('./dist/communication-service/src/utils/clinical-assessment.js');
 const { answerCacheKey } = require('./dist/communication-service/src/services/assistant-turn.js');
-const { addAiCost, markAiReservation } = require('./dist/communication-service/src/utils/ai-provider.js');
+const { addAiCost } = require('./dist/communication-service/src/utils/ai-provider.js');
 const redis = require('./dist/shared/redis.js');
 const answerCache = new Map();
 const chatbot = require('./dist/communication-service/src/controllers/chatbot.controller.js');
@@ -124,10 +124,10 @@ async function harness({ user, route, usage }) {
   return { send, close, routed, writes, queries, usageRow };
 }
 
-for (const [label, reserveFirst] of [['refused before reserving', false], ['reserved then failed', true]]) {
-  test(`real local HTTP (${label}): no history, no validation call; the claimed message is kept only if a reservation was made`, async () => {
+for (const [label, unusable] of [['no model answered', false], ['every provider refused the request itself', true]]) {
+  test(`real local HTTP (${label}): no history, no validation call; the claimed message is kept only if a call counted`, async () => {
     const world = await harness({ user: { sub: 'test-patient' }, route: async () => {
-      if (reserveFirst) markAiReservation();
+      if (unusable) addAiCost(0);
       throw new AIUnavailableError();
     } });
     try {
@@ -136,9 +136,9 @@ for (const [label, reserveFirst] of [['refused before reserving', false], ['rese
       assert.match(body.message, /temporarily unavailable/);
       assert.equal(world.routed.includes('validation'), false, 'no billed validation of a fallback text');
       assert.deepEqual(world.writes.filter(write => write.table === process.env.TABLE_CHAT_SESSIONS).map(write => [write.item.role, write.item.content]), [['user', 'How do I book an appointment with a doctor?']], 'the question is saved, the fallback text is not');
-      assert.equal(world.usageRow('test-patient').messagesUsed, reserveFirst ? 1 : 0, 'claimed before the model call; given back only if nothing reserved');
-      if (!reserveFirst) assert.equal(world.usageRow('test-patient').tokensUsed, 0, 'the token reservation is given back too');
-      assert.equal(body.remaining, reserveFirst ? 9 : 10);
+      assert.equal(world.usageRow('test-patient').messagesUsed, unusable ? 1 : 0, 'claimed before the model call; given back when no model answered');
+      if (!unusable) assert.equal(world.usageRow('test-patient').tokensUsed, 0, 'the token reservation is given back too');
+      assert.equal(body.remaining, unusable ? 9 : 10);
     } finally {
       await world.close();
     }
@@ -148,7 +148,7 @@ for (const [label, reserveFirst] of [['refused before reserving', false], ['rese
 test('real local HTTP: 20 concurrent requests of one user (limit 10) -> at most 10 turns reach the model; the rest get 429', async () => {
   let generations = 0;
   const world = await harness({ user: PATIENT, route: async task => {
-    markAiReservation();
+    addAiCost(0);
     if (task === 'generation') generations += 1;
     // Hold the model call so every request is in flight before any turn finishes.
     await new Promise(resolve => setTimeout(resolve, 50));
@@ -186,7 +186,7 @@ test('round 5 (8): a cached answer costs no daily message, because no model was 
 
 test('T8-58: the token budget is claimed before the model call, so parallel turns cannot all pass the same reading', async () => {
   const world = await harness({ user: PATIENT, usage: { messagesUsed: 2, tokensUsed: 75000 }, route: async () => {
-    markAiReservation(); addAiCost(4000);
+    addAiCost(4000);
     await new Promise(resolve => setTimeout(resolve, 50));
     throw new AIUnavailableError();
   } });

@@ -20,7 +20,7 @@ import { AssistantSettings } from '../../../shared/settings';
 import { EventType } from '../../../shared/event-bus';
 import { MetricName } from '../../../shared/metrics';
 import { safeError, safeLog } from '../../../shared/logger';
-import { AiTurnUsage, runAiTurn } from '../utils/ai-provider';
+import { AiTurnUsage, newTurnUsage, runAiTurn } from '../utils/ai-provider';
 import { Intent, advisesMedicine, claimsAction, detectIntent, givesMedicalAdvice, isAbuse, statesUnapprovedDose, touchesHealth, untrusted } from '../utils/answer-guards';
 import { KnowledgeEntry, SYSTEM_PROMPT, assistantCopy, assistantKnowledge, findEntries, guessLanguage } from '../utils/assistant-content';
 import { EmergencyMatch, detectEmergency, detectEmergencyInContext, emergencyGuidance, emergencyLine, withoutEmergencyLine } from '../utils/emergency';
@@ -78,13 +78,12 @@ const NO_CONTEXT = /\[no-context\]|^\s*sorry, i(?:'|’)?m not able to/i;
 const today = () => new Date().toISOString().split('T')[0];
 
 /**
- * What a generated turn may persist. Only an answer the user was shown and that passed validation is cached. A turn counts against the daily messages whenever a model attempt reserved on the AI ledger,
- * even if no answer came back, so one client cannot drain the global cap for free; it is given back only when every call
- * was refused before reserving. The person's question is saved in every case, because a follow-up ("he is having it now") only makes
+ * What a generated turn may persist. Only an answer the user was shown and that passed validation is cached. A turn counts
+ * against the daily messages when a model answered, shown or not (AiTurnUsage says when else). The person's question is saved in every case, because a follow-up ("he is having it now") only makes
  * sense with it; a fixed text is not saved as an answer, so it never comes back in later prompts.
  */
-export function turnPersistence(turn: { shown: boolean; trusted: boolean; reserved: boolean }): { cache: boolean; countUsage: boolean; saveAnswer: boolean } {
-    return { cache: turn.shown && turn.trusted, countUsage: turn.reserved || turn.shown, saveAnswer: turn.shown };
+export function turnPersistence(turn: { shown: boolean; trusted: boolean; counts: boolean }): { cache: boolean; countUsage: boolean; saveAnswer: boolean } {
+    return { cache: turn.shown && turn.trusted, countUsage: turn.counts || turn.shown, saveAnswer: turn.shown };
 }
 
 type ModelSignal = 'unknown' | 'off_topic' | 'emergency' | 'self_harm';
@@ -148,7 +147,7 @@ export function buildPrompt(question: string, entries: KnowledgeEntry[], library
 }
 
 export function runAssistantTurn(input: AssistantInput, deps: AssistantDependencies): Promise<AssistantResult> {
-    const aiUsage: AiTurnUsage = { reserved: false };
+    const aiUsage = newTurnUsage();
     return runAiTurn(aiUsage, () => turn(input, deps, aiUsage));
 }
 
@@ -279,7 +278,7 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
     }
     const trace: AssistantTrace = { outcome: 'unavailable', offered: offered.map(source => source.id), rawAnswer };
     // What all calls of this turn cost, the check of the answer included (AiTurnUsage).
-    const settle = (count: boolean) => store.settle(patientId, date, reservedTokens, count ? { messages: 1, tokens: Math.ceil(aiUsage.tokens ?? 0) } : { messages: 0, tokens: 0 });
+    const settle = (count: boolean) => store.settle(patientId, date, reservedTokens, count ? { messages: 1, tokens: Math.ceil(aiUsage.tokens) } : { messages: 0, tokens: 0 });
 
     let answerText = safe(fixed.unavailable);
     let sources: AnswerSource[] = [];
@@ -321,7 +320,7 @@ async function turn(input: AssistantInput, deps: AssistantDependencies, aiUsage:
     trace.validation = validation;
 
     // ── Save and count
-    const persist = turnPersistence({ shown, trusted: validation.trusted, reserved: aiUsage.reserved });
+    const persist = turnPersistence({ shown, trusted: validation.trusted, counts: aiUsage.counts });
     if (persist.cache && cacheKey) await deps.cache.set(cacheKey, JSON.stringify({ message: answerText, sources }), settings.cacheTtlSeconds);
     await settle(persist.countUsage);
     await store.saveTurn({ sessionId, patientId, startedAt, question: scrubbedMessage, ...(persist.saveAnswer ? { answer: answerText } : {}), intent, cached: false });

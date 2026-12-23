@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { createServer, get } from 'node:http';
 import { get as secureGet } from 'node:https';
+import { connect as secureConnect } from 'node:tls';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
 
@@ -16,7 +17,8 @@ test('no library reaches another computer; this computer stays reachable', async
   for (const error of [await failure(get(`http://${HOST}/`)), await failure(secureGet(`https://${HOST}/`)), (await fetch(`https://${HOST}/`).catch(caught => caught)).cause]) {
     assert.match(error.message, new RegExp(`may not connect to ${HOST}`));
   }
-  assert.deepEqual(refusedHosts, [HOST, HOST, HOST]);
+  const direct = await failure(secureConnect({ host: HOST, port: 443, path: '/not/a/pipe' })); assert.match(direct.message, /may not connect/);
+  assert.deepEqual(refusedHosts, [HOST, HOST, HOST, HOST]);
   const server = createServer((_req, res) => res.end('here')).listen(0, '127.0.0.1'); await once(server, 'listening');
   try { for (const host of ['127.0.0.1', 'localhost']) assert.equal(await (await fetch(`http://${host}:${server.address().port}/`)).text(), 'here'); } finally { server.close(); }
 });

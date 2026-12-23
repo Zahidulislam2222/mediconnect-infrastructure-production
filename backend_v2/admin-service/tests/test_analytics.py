@@ -4,6 +4,7 @@ Analytics endpoint tests for admin-service.
 All analytics endpoints return aggregate, anonymized data -- no PII is
 exposed. This is critical for HIPAA minimum necessary standard compliance.
 """
+import pytest
 from unittest.mock import patch, MagicMock, AsyncMock
 
 
@@ -68,6 +69,25 @@ def test_revenue_default_period(mock_get_table, mock_audit, client, mock_require
     assert data["netRevenue"] == 300.00
     assert data["transactionCount"] == 3
     assert "generatedAt" in data
+
+
+@pytest.mark.parametrize("rows, refunded", [
+    ([{"type": "BOOKING_FEE", "amount": 50, "status": "PARTIALLY_REFUNDED", "referenceId": "a", "refundedAmountMinor": 2000}], 20),
+    ([{"type": "BOOKING_FEE", "amount": 50, "status": "REFUNDED", "referenceId": "a", "refundedAmountMinor": 5000},
+      {"type": "REFUND", "amount": -50, "status": "PROCESSED", "referenceId": "a"}], 50),
+    ([{"type": "BOOKING_FEE", "amount": 50, "status": "PAID", "referenceId": "a"},
+      {"type": "REFUND", "amount": -50, "status": "FAILED_REQUIRES_MANUAL_REFUND", "referenceId": "a"}], 0),
+    ([{"type": "BOOKING_FEE", "amount": 50, "status": "REFUNDED", "referenceId": "a", "disputeOutcome": "lost", "refundedAmountMinor": 1000}], 50),
+    ([{"type": "REFUND", "amount": -30, "status": "PROCESSED", "referenceId": "older"}], 30),
+], ids=["dashboard refund", "cancellation counted once", "still to be made by hand", "dispute lost", "fee before the period"])
+@patch("routers.analytics.write_audit_log", new_callable=AsyncMock)
+@patch("routers.analytics.get_table")
+def test_refunds_are_what_went_back(mock_get_table, mock_audit, client, mock_require_admin, rows, refunded):
+    """Review of cb82992: a refund made in the provider's dashboard was missing, a cancellation could count twice."""
+    mock_get_table.return_value.scan.return_value = {"Items": rows}
+    data = client.get("/api/v1/admin/analytics/revenue?period=all").json()
+    assert data["totalRefunds"] == refunded
+    assert data["netRevenue"] == data["totalRevenue"] - refunded
 
 
 @patch("routers.analytics.write_audit_log", new_callable=AsyncMock)

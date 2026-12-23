@@ -19,7 +19,7 @@ const { GoogleAuth } = require('google-auth-library');
 const privacySubscription = require('./dist/shared/privacy-subscription.js');
 const { deleteProfile, reviewErasure, exportPatientData } = require('./dist/patient-service/src/controllers/patient.controller.js');
 
-async function scenario(run, { approved = false, analyticsAvailable = false, identity = { id: 'test-patient', region: 'EU' }, subscription = null, subscriptionFails = false, auditFails = false, tableRows = {}, deleteFails = null, stripeKey = 'sk_test_key', completed = [], requestedAt = new Date().toISOString(), reviewedAt = new Date().toISOString() } = {}) {
+async function scenario(run, { approved = false, analyticsAvailable = false, identity = { id: 'test-patient', region: 'EU' }, subscription = null, subscriptionFails = false, auditFails = false, tableRows = {}, deleteFails = null, stripeKey = 'sk_test_key', completed = [], requestedAt = new Date().toISOString(), reviewedAt = new Date(Date.now() - 3600_000).toISOString() } = {}) {
   process.env.PRIVACY_EXECUTION_ENABLED = approved ? 'true' : 'false';
   const requestId = '00000000-0000-4000-8000-000000000001';
   let row = { patientId: 'test-patient', name: 'Synthetic Person', isIdentityVerified: true,
@@ -462,6 +462,17 @@ test('HTTP erasure refused after some steps and approved again repeats every ste
   }
 });
 
+// Review of cb82992: an upload that began before the approval could store its file after the erasure had passed.
+test('an approved erasure starts only when every upload from before the approval must have ended', async () => {
+  const settle = Number(process.env.PRIVACY_UPLOAD_SETTLE_SECONDS); assert.ok(settle >= 300, 'as long as the longest upload');
+  await scenario(async h => {
+    const answer = await fetch(`${h.base}/me`, { method: 'DELETE' }), body = await answer.json();
+    assert.deepEqual([answer.status, body.status, body.approved, answer.headers.get('retry-after')], [202, 'REVIEW_REQUIRED', true, String(body.retryAfterSeconds)]);
+    assert.ok(body.retryAfterSeconds > 5 && body.retryAfterSeconds <= 10, String(body.retryAfterSeconds));
+    assert.deepEqual([h.row().erasure.state, h.row().erasureOwner, h.commands.filter(one => /Update|Delete|Put|Write/.test(one.constructor.name)).length], ['REVIEW_REQUIRED', undefined, 0], 'nothing changed yet');
+  }, { approved: true, analyticsAvailable: true, reviewedAt: new Date(Date.now() - settle * 1000 + 10_000).toISOString() });
+});
+
 // Phase 3-4 re-review 2026-12-23 #1: the date of the request decided, so a visit held before the approval was refunded.
 test('HTTP erasure cancels only visits still ahead at the approval; visits that took place keep their status and payment', async t => {
   withSettings(t, { TABLE_APPOINTMENTS: 'test-appointments' }); // the example settings give every table one name
@@ -474,4 +485,17 @@ test('HTTP erasure cancels only visits still ahead at the approval; visits that 
     assert.deepEqual(changes, { held: 'kept', 'held-not-closed': 'kept', 'finished-early': 'kept', running: 'kept', refunded: 'kept', ahead: 'CANCELLED' });
   }, { approved: true, analyticsAvailable: true, requestedAt: day(-20), reviewedAt: day(-1), tableRows: { 'test-appointments': [
     visit('held', 'COMPLETED', -10), visit('held-not-closed', 'CONFIRMED', -10), visit('finished-early', 'COMPLETED', 0.01), visit('running', 'IN_PROGRESS', 0.01), visit('refunded', 'REFUNDED', 3), visit('ahead', 'CONFIRMED', 3)] } });
+});
+
+// /verify 2026-12-23: a cancelled visit returned the rest of a partly refunded payment, an account erasure kept it.
+test('HTTP erasure returns what is still unreturned of a visit ahead, and nothing twice', async t => {
+  withSettings(t, { TABLE_APPOINTMENTS: 'test-appointments', TABLE_TRANSACTIONS: 'test-transactions' });
+  const visit = (appointmentId, paymentStatus) => ({ appointmentId, patientId: 'test-patient', doctorId: 'test-doctor', status: 'CONFIRMED', timeSlot: new Date(Date.now() + 3 * 86400000).toISOString(), paymentStatus, paymentId: `pi_${appointmentId}`, amountPaid: 50, resource: {} });
+  await scenario(async h => {
+    const asked = mock.method(require('./dist/shared/privacy-refund.js'), 'obtainErasureRefund', async (_stripe, paymentId) => ({ id: `re_${paymentId}`, amount: paymentId === 'pi_part' ? 3000 : 5000 }));
+    assert.equal((await fetch(`${h.base}/me`, { method: 'DELETE' })).status, 200, `stopped at ${h.row().erasure.failedStage}`);
+    assert.deepEqual(asked.mock.calls.map(call => call.arguments[1]).sort(), ['pi_full', 'pi_part']);
+    const rows = h.commands.filter(({ input }) => input.Item?.type === 'REFUND').map(({ input }) => [input.Item.referenceId, input.Item.amount]).sort();
+    assert.deepEqual(rows, [['full', -50], ['part', -30]]);
+  }, { approved: true, analyticsAvailable: true, tableRows: { 'test-appointments': [visit('full', 'paid'), visit('part', 'partially_refunded'), visit('returned', 'refunded')] } });
 });

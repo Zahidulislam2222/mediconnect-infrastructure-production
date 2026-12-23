@@ -23,7 +23,7 @@ The live services run on Cloud Run as `<service>-us-backup` in `us-central1` and
 1. Set the permissions and settings listed in [release status](RELEASE-STATUS.md) under "Before the next release".
 2. Build and push the image to the registry of that region.
 3. Give the version that serves now a tag, so that it can be used again: `gcloud run services update-traffic <service>-us-backup --region us-central1 --update-tags prev=<revision>`.
-4. Start the new version without visitors: `gcloud run deploy <service>-us-backup --region us-central1 --image <image> --no-traffic --tag next`.
+4. Compare its settings with the running service first; a missing one stops the start or one of its functions: `gcloud run services describe <service>-us-backup --region us-central1 --format=json | node scripts/release_settings.mjs <service>` in `backend_v2`, after a build. Some names are optional or come from the parameter store: compare with [the release status](RELEASE-STATUS.md). Then start the new version without visitors: `gcloud run deploy <service>-us-backup --region us-central1 --image <image> --no-traffic --tag next`.
 5. Check the address of the tag `next`: `/health`, `/ready`, a request without sign-in (401) and the changed flow.
 6. Send the visitors to it: `gcloud run services update-traffic <service>-us-backup --region us-central1 --to-tags next=100`.
 7. Repeat for the EU. Then delete images that no version needs.
@@ -81,7 +81,11 @@ The log says `CRITICAL` or `manual refund` for the same cases. No alert is sent 
 
 ### Switch the assistant off
 
-`gcloud run services update communication-service-us-backup --region us-central1 --update-env-vars ASSISTANT_ENABLED=false`, then the EU. This makes a new version, so the image must be in the registry. The version that was live on 2026-12-23 (`5fd7117`) does not know this switch; there, `AI_DAILY_COST_CAP_USD=0` stops all calls.
+1. `gcloud run services update communication-service-us-backup --region us-central1 --update-env-vars ASSISTANT_ENABLED=false`. This makes a new version, so the image must be in the registry. It copies the newest version, not the one that has the visitors: if a version without visitors is waiting (step 4 of a release), send the visitors to it first or take it away.
+2. `gcloud run services update-traffic communication-service-us-backup --region us-central1 --to-latest`. **Without this step nothing changes for visitors**: after a release or a return by tag, a new version gets none by itself.
+3. Ask the assistant something as a signed-in person: it must say that it is not available. Then do the same for the EU (`communication-service-eu-backup`, `europe-west3`).
+
+The version that was live on 2026-12-23 (`5fd7117`) does not know this switch; there, `AI_DAILY_COST_CAP_USD=0` in step 1 stops all calls, with the same steps 2 and 3.
 
 ### Bring a table back to an earlier moment
 

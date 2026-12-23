@@ -14,7 +14,7 @@ for (const line of readFileSync(new URL('../.env.example', import.meta.url), 'ut
 Object.assign(process.env, { AWS_EC2_METADATA_DISABLED: 'true', NODE_ENV: 'test', REDIS_URL: '', DOCTOR_SERVICE_URL: '', TABLE_CHATBOT_USAGE: 'test-usage', TABLE_SUBSCRIPTIONS: 'test-subscriptions' });
 const require = createRequire(new URL('../communication-service/package.json', import.meta.url));
 const load = path => require(`./dist/${path}.js`), service = path => load(`communication-service/src/${path}`);
-const { addAiCost, markAiReservation } = service('utils/ai-provider'), { AICircuitBreaker } = service('utils/ai-circuit-breaker');
+const { addAiCost } = service('utils/ai-provider'), { AICircuitBreaker } = service('utils/ai-circuit-breaker');
 const { emergencyLine } = service('utils/emergency'), { assistantCopy: { tools } } = service('utils/assistant-content'), { getAssistantSettings } = load('shared/settings');
 const { validate, ClinicalImageBody, PredictRiskBody, SummarizeConsultationBody } = load('shared/validation');
 
@@ -31,7 +31,7 @@ mock.method(load('shared/aws-config'), 'getRegionalClient', () => ({ send: async
     : { messagesUsed: row.messagesUsed - values[':unusedMessages'], tokensUsed: row.tokensUsed + values[':tokenChange'] };
   return { Attributes: { messagesUsed: usage[person].messagesUsed } };
 } }));
-const answer = (prompt, system) => { calls.push({ prompt, system }); if (reply instanceof Error) throw reply; markAiReservation(); return { text: reply, provider: 'test' }; };
+const answer = (prompt, system) => { calls.push({ prompt, system }); if (reply instanceof Error) throw reply; addAiCost(0); return { text: reply, provider: 'test' }; };
 mock.method(AICircuitBreaker.prototype, 'generateResponse', async (prompt, _logs, _region, system) => answer(prompt, system));
 mock.method(AICircuitBreaker.prototype, 'generateVisionResponse', async (prompt, _image, _region, system) => answer(prompt, system));
 
@@ -99,9 +99,9 @@ test('every tool counts against the daily allowance of the person, and one perso
 });
 
 test('what a tool really cost counts, output included; a long visit is refused before the call when too little is left; the switch stops every tool', async () => {
-  const { runAiTurn } = service('utils/ai-provider'), usageOf = {}; await runAiTurn(usageOf, async () => { markAiReservation(); addAiCost(500); addAiCost(700); }); assert.deepEqual(usageOf, { reserved: true, tokens: 1200 });
+  const { runAiTurn } = service('utils/ai-provider'), usageOf = { counts: false, tokens: 0 }; await runAiTurn(usageOf, async () => { addAiCost(500); addAiCost(700); }); assert.deepEqual(usageOf, { counts: true, tokens: 1200 });
   const { withDailyAllowance } = service('services/daily-allowance'), { tokens } = getAssistantSettings().limits.clinician;
-  await withDailyAllowance({ sub: 'd', isDoctor: true }, 'US', 100, async () => { markAiReservation(); addAiCost(tokens - 1000); }); assert.equal(usage.d.tokensUsed, tokens - 1000);
+  await withDailyAllowance({ sub: 'd', isDoctor: true }, 'US', 100, async () => { addAiCost(tokens - 1000); }); assert.equal(usage.d.tokensUsed, tokens - 1000);
   assert.equal((await post('/summarize', 'doctor:d', { transcript: 'word '.repeat(2000) })).status, 429); assert.equal(calls.length, 0);
   process.env.ASSISTANT_ENABLED = 'false';
   try { for (const [path, body] of [['/summarize', visit], ['/predict', risk], ['/imaging', { imageBase64: 'aGk=' }]]) assert.equal((await post(path, 'doctor:e', body)).status, 503, path); assert.equal(calls.length, 0); }

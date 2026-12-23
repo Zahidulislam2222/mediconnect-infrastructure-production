@@ -198,10 +198,10 @@ test('parseAnswer and turnPersistence', () => {
   assert.deepEqual(parseAnswer('Hi\n[[Sources: PLANS | Health: No]]', offered), { text: 'Hi', sources: offered, health: false });
   assert.deepEqual(parseAnswer('Hi', offered), { text: 'Hi', sources: [], health: true }, 'no control line: the stricter rule');
   assert.equal(parseAnswer('[[unknown]]', offered).signal, 'unknown');
-  assert.deepEqual(turnPersistence({ shown: true, trusted: true, reserved: true }), { cache: true, countUsage: true, saveAnswer: true });
-  assert.deepEqual(turnPersistence({ shown: true, trusted: false, reserved: true }), { cache: false, countUsage: true, saveAnswer: true }, 'shown with a warning: never cached');
-  assert.deepEqual(turnPersistence({ shown: false, trusted: true, reserved: true }), { cache: false, countUsage: true, saveAnswer: false }, 'a fixed text is neither cached nor saved');
-  assert.deepEqual(turnPersistence({ shown: false, trusted: false, reserved: false }), { cache: false, countUsage: false, saveAnswer: false }, 'refused before any reservation: not counted');
+  assert.deepEqual(turnPersistence({ shown: true, trusted: true, counts: true }), { cache: true, countUsage: true, saveAnswer: true });
+  assert.deepEqual(turnPersistence({ shown: true, trusted: false, counts: true }), { cache: false, countUsage: true, saveAnswer: true }, 'shown with a warning: never cached');
+  assert.deepEqual(turnPersistence({ shown: false, trusted: true, counts: true }), { cache: false, countUsage: true, saveAnswer: false }, 'a fixed text is neither cached nor saved');
+  assert.deepEqual(turnPersistence({ shown: false, trusted: false, counts: false }), { cache: false, countUsage: false, saveAnswer: false }, 'refused before any reservation: not counted');
 });
 
 // ── Fresh review of 2026-12-23 ─────────────────────────────────────────────────────────────────────────────────────

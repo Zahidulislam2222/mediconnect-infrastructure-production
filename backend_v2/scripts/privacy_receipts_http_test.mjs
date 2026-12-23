@@ -35,7 +35,7 @@ async function approvedErasure({ failS3Key, appointments = APPOINTMENTS } = {}) 
   process.env.PRIVACY_EXECUTION_ENABLED = 'true';
   const requestId = '00000000-0000-4000-8000-000000000002';
   const row = { patientId: 'test-patient', name: 'Synthetic Person', isIdentityVerified: true,
-    erasure: { requestId, requestedAt: new Date().toISOString(), completed: [], state: 'REVIEW_REQUIRED' },
+    erasure: { requestId, requestedAt: new Date(Date.now() - 3600_000).toISOString(), completed: [], state: 'REVIEW_REQUIRED' },
     erasureApproval: { requestId, decision: 'APPROVED', policyVersion: process.env.PRIVACY_POLICY_VERSION, retainedCategories: ['medical', 'financial', 'audit', 'consent'] } };
   const deleted = []; const listedBuckets = new Set(); const appointmentUpdates = [];
   mock.method(aws, 'getRegionalClient', () => ({ send: async command => {

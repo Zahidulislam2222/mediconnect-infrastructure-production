@@ -335,6 +335,7 @@ export const executePayouts = catchAsync(async (req: Request, res: Response) => 
  * GET /admin/payouts/history
  * Admin views past payouts.
  */
+const PAYOUT_HISTORY_SIZE = 100;
 export const getPayoutHistory = catchAsync(async (req: Request, res: Response) => {
     const region = extractRegion(req);
     const db = getRegionalClient(region);
@@ -343,10 +344,9 @@ export const getPayoutHistory = catchAsync(async (req: Request, res: Response) =
         return res.status(403).json({ error: 'ADMIN_REQUIRED' });
     }
 
-    const result = await db.send(new ScanCommand({
-        TableName: doctorPayoutsTable(),
-        Limit: 100,
-    }));
+    // A scan answers in no order, so all rows are read to find the latest.
+    const payouts = (await allItems(db, ExclusiveStartKey => new ScanCommand({ TableName: doctorPayoutsTable(), ExclusiveStartKey })))
+        .sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')));
 
-    res.json({ payouts: result.Items || [] });
+    res.json({ payouts: payouts.slice(0, PAYOUT_HISTORY_SIZE) });
 });

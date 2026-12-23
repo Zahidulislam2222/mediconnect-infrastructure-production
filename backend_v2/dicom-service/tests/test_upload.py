@@ -156,6 +156,40 @@ def test_nothing_of_the_person_is_stored(client, mock_require_auth, stored, samp
         assert (scan.SliceThickness, scan.WindowCenter, list(scan.PixelSpacing), scan.pixel_array.shape) == (2.5, 40, [0.5, 0.5], (8, 8)), "the picture can still be shown"
 
 
+# Review of cb82992: a field that may stay could still hold a name, and bytes could follow the picture.
+def test_a_coded_field_keeps_codes_only(sample_dicom_dataset_with_pixels):
+    from services.deidentify import apply_hipaa_safe_harbor
+    ds = sample_dicom_dataset_with_pixels
+    ds.file_meta = FileMetaDataset(); ds.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+    coded = {"BodyPartExamined": "MUSTERMANN", "ImageType": ["ORIGINAL", "MUSTERMANN"], "ViewPosition": "MUSTERMANN", "RescaleType": "MUSTERMANN",
+             "PatientOrientation": ["L", "MUSTERMANN"], "Laterality": "MUSTERMANN", "ConversionType": "MUSTERMANN", "Modality": "MUSTERMANN"}
+    for keyword, value in coded.items():
+        setattr(ds, keyword, value)
+    ds.add_new(0x00204000, "UN", b"MUSTERMANN")  # image comments, sent with an unknown type
+    ds.add_new(0x00181030, "OB", b"MUSTERMANN")  # protocol name, sent as bytes
+    picture = ds.PixelData
+    ds.PixelData = picture + b"MUSTERMANN"
+    safe = apply_hipaa_safe_harbor(ds, "secure-user-id")
+    assert "MUSTERMANN" not in str(safe) and safe.PixelData == picture
+    assert not [keyword for keyword in coded if keyword in safe]
+
+
+def test_a_coded_field_with_a_known_value_stays(sample_dicom_dataset_with_pixels):
+    from services.deidentify import apply_hipaa_safe_harbor
+    ds = sample_dicom_dataset_with_pixels
+    coded = {"Modality": "CT", "BodyPartExamined": "CHEST", "ImageType": ["ORIGINAL", "PRIMARY", "AXIAL"], "PatientOrientation": ["L", "P"], "PatientPosition": "HFS",
+             "RescaleType": "HU", "Laterality": "", "PhotometricInterpretation": "MONOCHROME2", "SpecificCharacterSet": "ISO_IR 100"}
+    for keyword, value in coded.items():
+        setattr(ds, keyword, value)
+    safe = apply_hipaa_safe_harbor(ds, "secure-user-id")
+    assert {keyword: (list(safe[keyword].value) if isinstance(value, list) else safe[keyword].value) for keyword, value in coded.items()} == coded
+
+
+def test_an_upload_the_export_could_not_find_has_failed(client, mock_require_auth, dicom_file, stored):
+    with patch("routers.imaging.store_study_metadata", new_callable=AsyncMock, side_effect=RuntimeError("table unavailable")):
+        assert client.post("/api/v1/upload", files={"file": ("ct.dcm", dicom_file[0], "application/dicom")}).status_code == 500
+
+
 def test_a_report_keeps_its_findings_but_not_the_people_and_dates(sample_dicom_dataset):
     from pydicom.dataset import Dataset
     from services.deidentify import apply_hipaa_safe_harbor

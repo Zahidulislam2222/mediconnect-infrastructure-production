@@ -16,7 +16,7 @@ const require = createRequire(new URL('../communication-service/package.json', i
 const audit = require('./dist/shared/audit.js');
 const aws = require('./dist/shared/aws-config.js');
 const sink = require('./dist/shared/analytics-sink.js');
-const { addAiCost, markAiReservation } = require('./dist/communication-service/src/utils/ai-provider.js');
+const { addAiCost } = require('./dist/communication-service/src/utils/ai-provider.js');
 const { AIUnavailableError } = require('./dist/communication-service/src/utils/clinical-assessment.js');
 const { AICircuitBreaker } = require('./dist/communication-service/src/utils/ai-circuit-breaker.js');
 const { assistantCopy } = require('./dist/communication-service/src/utils/assistant-content.js');
@@ -36,7 +36,7 @@ mock.method(aws, 'getRegionalClient', () => ({ send: async ({ constructor: { nam
   return { Attributes: { messagesUsed: usage.messagesUsed } };
 } }));
 mock.method(AICircuitBreaker.prototype, 'generateResponse', async (prompt, _logs, _region, system) => {
-  prompts.push({ prompt, system }); if (reserved) markAiReservation();
+  prompts.push({ prompt, system }); if (reserved) addAiCost(0);
   if (reply instanceof Error) throw reply;
   if (reserved) addAiCost(900);
   return { text: typeof reply === 'string' ? reply : JSON.stringify(reply), provider: 'test-provider', model: 'test-model' };

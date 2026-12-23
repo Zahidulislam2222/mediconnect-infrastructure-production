@@ -26,7 +26,8 @@ export const uploadDicom = async (req: Request, res: Response) => {
         if ([400, 403, 413, 429].includes(response.status)) return res.status(response.status).json({ error: [data.detail, data.error].find(text => typeof text === 'string') ?? 'Not accepted' });
         if (!response.ok || !data.fhirResource) throw new Error(`The imaging service answered ${response.status}`);
 
-        // The account may have been closed while the scan was stored. The erasure removes the scan, but it may be past the records.
+        // The account may have been closed while the scan was stored. The erasure waits for
+        // uploads that began before its approval (PRIVACY_UPLOAD_SETTLE_SECONDS) and removes the files; no new record may appear.
         try {
             await getRegionalClient(user.region).send(new TransactWriteCommand({ TransactItems: [
                 { ConditionCheck: { TableName: requiredResourceName('TABLE_PATIENTS'), Key: { patientId: user.sub }, ConditionExpression: PATIENT_OPEN.condition,

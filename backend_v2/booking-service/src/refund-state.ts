@@ -24,14 +24,16 @@ export interface RefundTotals {
 export async function refundTotals(refunds: Pick<Stripe.RefundsResource, 'list'>, payment: PaymentRef): Promise<RefundTotals> {
     const all: Stripe.Refund[] = [];
     for (let page: Stripe.ApiList<Stripe.Refund> | undefined; !page || page.has_more;) {
-        page = await refunds.list({ ...payment, limit: 100, ...(all.length ? { starting_after: all[all.length - 1].id } : {}) });
+        page = await refunds.list({ ...payment, limit: 100, expand: ['data.failure_balance_transaction'], ...(all.length ? { starting_after: all[all.length - 1].id } : {}) });
         if (page.has_more && !page.data.length) throw new Error('The refund list has no next page');
         all.push(...page.data);
     }
     const failed = (one: Stripe.Refund) => one.status === 'failed' || one.status === 'canceled';
-    let owedMinor = 0;
-    // A refund made after a failed one repays it.
-    for (const one of [...all].reverse().sort((a, b) => (a.created ?? 0) - (b.created ?? 0))) owedMinor = failed(one) ? owedMinor + one.amount : Math.max(0, owedMinor - one.amount);
+    // A refund can fail days after it was made. The provider books the money back at that moment, so only a refund made
+    // after it repays the customer; one that was already there does not.
+    const failedAt = (one: Stripe.Refund) => typeof one.failure_balance_transaction === 'object' && one.failure_balance_transaction?.created || (one.created ?? 0);
+    const steps = [...all].reverse().flatMap(one => [{ at: one.created ?? 0, owed: -one.amount }, ...(failed(one) ? [{ at: failedAt(one), owed: one.amount }] : [])]).sort((x, y) => x.at - y.at);
+    const owedMinor = steps.reduce((owed, step) => Math.max(0, owed + step.owed), 0);
     return { refundedMinor: all.filter(one => !failed(one)).reduce((sum, one) => sum + one.amount, 0), owedMinor, anyFailed: all.some(failed) };
 }
 
@@ -85,11 +87,14 @@ export async function recordRefunds(db: Database, { bill, visit, totals, paidMin
         const remove = [...(refundedMinor ? [] : ['refundedAmountMinor', 'refundedAt', 'refundId']), ...(owedMinor ? [] : ['refundOwedMinor'])].filter(name => bill[name] !== undefined);
         items.push(update(requiredResourceName('TABLE_TRANSACTIONS'), { billId: bill.billId }, set, remove, bill, ['status', 'refundVersion', 'refundedAmountMinor', 'refundAnalyticsPending']));
     }
-    if (visit && amountOn(visit) !== refundedMinor) {
-        // With nothing refunded any more the visit keeps its payment status: the customer is still owed the money.
+    // What is still owed counts as given back on the visit: it is no longer a paid visit, whichever event came first, and a
+    // payout to the doctor takes paid visits only.
+    const returned = refundedMinor + owedMinor;
+    const paymentStatus = returned ? (paidMinor === undefined ? full : returned >= paidMinor) ? 'refunded' : 'partially_refunded' : undefined;
+    if (visit && (amountOn(visit) !== refundedMinor || (paymentStatus && visit.paymentStatus !== paymentStatus))) {
         items.push(update(setting('TABLE_APPOINTMENTS'), { appointmentId: visit.appointmentId },
-            { lastUpdated: now, ...(refundedMinor ? { refundedAmountMinor: refundedMinor, paymentStatus: full ? 'refunded' : 'partially_refunded' } : {}) },
-            refundedMinor ? [] : ['refundedAmountMinor'], visit, ['refundedAmountMinor']));
+            { lastUpdated: now, ...(refundedMinor ? { refundedAmountMinor: refundedMinor } : {}), ...(paymentStatus ? { paymentStatus } : {}) },
+            refundedMinor || visit.refundedAmountMinor === undefined ? [] : ['refundedAmountMinor'], visit, ['refundedAmountMinor', 'paymentStatus']));
     }
     if (items.length) await db.send(new TransactWriteCommand({ TransactItems: items }));
     return { changeMinor, pending };

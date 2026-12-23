@@ -724,6 +724,37 @@ test('a booking that loses the slot keeps the free GP visit', async () => {
   } finally { mock.restoreAll(); }
 });
 
+// D-53, 2026-12-23: a reservation left behind (stopped process, unknown outcome) blocked its slot for ever.
+const reservation = (seconds, extra = {}) => ({ lockId: `test-doctor#${bookable()}`, status: 'LOCKED', holder: 'test-other', reservedBy: 'test-other', expiresAt: Math.floor(Date.now() / 1000) + seconds, ...extra });
+test('a slot reservation ends: only one that ran out may be taken over', async () => {
+  for (const [label, lock, status] of [['ran out', reservation(-1), 200], ['written before reservations had a holder', reservation(-1, { holder: undefined }), 200],
+    ['still running', reservation(60), 409], ['booked, whatever its time', reservation(-1, { status: 'BOOKED' }), 409]]) try {
+    const h = harness({ appointments: [] }); h.put(LOCKS, lock);
+    const result = await h.book(); assert.equal(result.status, status, label);
+    const [stored] = h.lockFor(bookable());
+    if (status === 200) assert.deepEqual([stored.status, stored.appointmentId, stored.holder, h.bookedAppointments().length], ['BOOKED', result.body.id, result.body.id, 1], label);
+    else assert.deepEqual([stored, h.bookedAppointments().length, h.stripe.captured.length], [lock, 0, 0], label);
+  } finally { mock.restoreAll(); }
+});
+test('after an unknown outcome without a visit the slot can be booked again once the reservation ran out', async () => {
+  try {
+    const options = { appointments: [], failFinalize: 1, unreadable: true }, h = harness(options);
+    assert.equal((await h.book()).body.code, 'BOOKING_OUTCOME_UNKNOWN');
+    assert.equal((await h.book()).status, 409, 'not while it may still be saved');
+    const [lock] = h.lockFor(bookable()); h.put(LOCKS, { ...lock, expiresAt: Math.floor(Date.now() / 1000) - 1 });
+    assert.equal((await h.book()).status, 200); assert.equal(h.bookedAppointments().length, 1);
+  } finally { mock.restoreAll(); }
+});
+test('a booking that lost its slot while paying saves no visit, returns the money once and leaves the slot to the other', async () => {
+  try {
+    const taken = reservation(600); let h;
+    h = harness({ appointments: [], beforeFinalize: () => h.put(LOCKS, taken) });
+    const result = await h.book();
+    assert.deepEqual([result.status, h.bookedAppointments().length, h.stripe.refundCalls.length], [500, 0, 1]); assert.match(result.body.error, /has been refunded/);
+    assert.deepEqual(h.lockFor(bookable()), [taken]);
+  } finally { mock.restoreAll(); }
+});
+
 test('a cancellation whose claim was taken over is never finalized over the new claimant', async () => {
   for (const cancel of ['patientCancel', 'doctorCancel']) {
     try {

@@ -263,12 +263,14 @@ export function getPrivacySettings() {
         batchAttempts: z.coerce.number().int().positive().max(10),
         retryDelayMs: z.coerce.number().int().nonnegative(),
         leaseSeconds: z.coerce.number().int().positive(),
+        uploadSettleSeconds: z.coerce.number().int().nonnegative(),
         policyVersion: z.string().min(1),
         executionEnabled: z.enum(['true', 'false']).transform(value => value === 'true'),
         usRegion: z.string().min(1), euRegion: z.string().min(1),
     }).parse({
         maxPages: setting('PRIVACY_MAX_PAGES'), batchAttempts: setting('PRIVACY_BATCH_ATTEMPTS'),
         retryDelayMs: setting('PRIVACY_RETRY_DELAY_MS'), leaseSeconds: setting('PRIVACY_LEASE_SECONDS'),
+        uploadSettleSeconds: setting('PRIVACY_UPLOAD_SETTLE_SECONDS'),
         policyVersion: setting('PRIVACY_POLICY_VERSION'), executionEnabled: setting('PRIVACY_EXECUTION_ENABLED'),
         usRegion: setting('PRIVACY_US_REGION'), euRegion: setting('PRIVACY_EU_REGION'),
     });

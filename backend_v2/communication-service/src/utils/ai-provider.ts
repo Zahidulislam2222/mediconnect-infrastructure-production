@@ -272,33 +272,32 @@ export const defaultProviderDependencies: ProviderDependencies = {
     },
 };
 
-/** Per-request record of whether any model attempt reserved on a ledger (the chatbot counts such turns; review 3 #2). */
+/**
+ * What the model calls of one request mean for the person's daily allowance. An outage costs a person nothing, or ten tries
+ * during one would end their day; the service's own ledger keeps its reservations. Two things count: an answered call, and a
+ * request that every provider refused as unusable, because otherwise one client could use up the shared calls for free.
+ */
 export interface AiTurnUsage {
-    reserved: boolean;
-    /**
-     * What the answered calls of the turn cost, in input tokens: output and cache writes count at their price. A call that failed
-     * costs the person nothing, or one outage would use up a whole day; the service's own ledger keeps its full reservation.
-     */
-    tokens?: number;
+    counts: boolean;
+    /** What the answered calls cost, in input tokens: output and cache writes count at their price. */
+    tokens: number;
 }
+
+export const newTurnUsage = (): AiTurnUsage => ({ counts: false, tokens: 0 });
 
 const turnUsage = new AsyncLocalStorage<AiTurnUsage>();
 
-/** Runs a request's work so that every reservation made inside it marks `usage.reserved`. */
+/** Runs a request's work so that the model calls made inside it are added to `usage`. */
 export function runAiTurn<T>(usage: AiTurnUsage, work: () => Promise<T>): Promise<T> {
     return turnUsage.run(usage, work);
 }
 
-/** Marks the current request as having reserved on a ledger (no-op outside runAiTurn). */
-export function markAiReservation(): void {
-    const usage = turnUsage.getStore();
-    if (usage) usage.reserved = true;
-}
-
-/** Adds what an answered call cost to the current request (no-op outside runAiTurn). */
+/** Adds what an answered call cost to the current request (no-op outside runAiTurn). 0 for a request refused as unusable. */
 export function addAiCost(tokens: number): void {
     const usage = turnUsage.getStore();
-    if (usage) usage.tokens = (usage.tokens ?? 0) + tokens;
+    if (!usage) return;
+    usage.counts = true;
+    usage.tokens += tokens;
 }
 
 /**
@@ -377,6 +376,7 @@ export class AIProvider {
             { provider: backup, model: config.backupModel },
         ];
         const backupIndex = attempts.length - 1;
+        let unusable = true; // until one attempt fails for another reason than the request itself
 
         for (let index = 0; index < attempts.length; index++) {
             const attempt = attempts[index];
@@ -396,7 +396,6 @@ export class AIProvider {
                 safeLog(`AI ${this.purpose} call or spend cap reached; no model call made`);
                 throw new AIUnavailableError();
             }
-            markAiReservation();
 
             let message: Anthropic.Message;
             const startedAt = Date.now();
@@ -415,6 +414,7 @@ export class AIProvider {
                 const abandoned = error instanceof Anthropic.APIConnectionTimeoutError
                     && Date.now() - startedAt >= runtime.timeoutMs - runtime.timeoutToleranceMs;
                 const step = nextStepAfter(error, abandoned);
+                unusable &&= error instanceof Anthropic.APIError && [400, 413, 422].includes(error.status ?? 0);
                 // Refused without work: release the reservation. Otherwise it stays in full (the request may be billed).
                 if (refusedWithoutWork(error)) await this.settle(runtime, reservation, 0, 0, 0);
                 const next = step === 'retry' ? index + 1 : step === 'backup' && index < backupIndex ? backupIndex : attempts.length;
@@ -424,6 +424,7 @@ export class AIProvider {
                     continue;
                 }
                 safeError(`AI provider ${attempt.provider.name} failed (${describeError(error)})`);
+                if (unusable) addAiCost(0);
                 throw new AIUnavailableError();
             }
 
