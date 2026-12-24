@@ -1319,13 +1319,14 @@ phase4_cognito_confirmation_20261012:
   broader_privacy_complete: false
 
 phases_3_8_access_20261223:
-  status: CODED_LOCAL_NOT_RELEASED
+  status: APPLIED_LIVE_20261224
   resources_added: false
   resource_references: [TABLE_SUBSCRIPTIONS, TABLE_EMERGENCY_ACCESS, TABLE_CHATBOT_USAGE, TABLE_CHAT_SESSIONS, TABLE_DOCTORS, TABLE_APPOINTMENTS]
   proof: IAM policy simulation 2026-12-23 in both regions (read-only)
   already_allowed: patient (subscriptions, both Stripe key parameters, emergency-access), doctor (doctors, emergency-access), booking (subscriptions, Stripe key), communication (appointments, chatbot-usage, chat-sessions, doctors)
   review_fixes: doctor Scan/UpdateItem/DeleteItem on emergency-access and booking DeleteItem on transactions and graph-data are allowed in both regions (same simulation method)
   new_settings: {communication: [ASSISTANT_MAX_DAILY_SHARE, TABLE_APPOINTMENTS]}
+  applied: "2026-12-24, put-role-policy, live documents equal the prepared ones; simulation 40 of 40 (22 needed calls allowed, 18 others still refused)"
   needed_before_release:
     - {role: mediconnect-comm-role, action: "dynamodb:GetItem", resource: mediconnect-subscriptions, reason: plan of the assistant user; without it every member gets the free limit}
     - {role: mediconnect-admin-role, action: "ssm:GetParameter", resource: /mediconnect/prod/crypto/phi_data_key, reason: readable names on admin pages}

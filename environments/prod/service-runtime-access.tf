@@ -6,6 +6,8 @@
 # conditional delete per row); the patient role gets no Scan or BatchWriteItem there and may never write or delete a
 # sign-in ticket (ticket#*), which the table TTL on ticketExpiresAt removes. The same policy adds the two stores the
 # erasure also searches and the role lacked: EU recordings and the US analytics dead-letter prefixes.
+# Applied live 2026-12-24 with the owner's approval (put-role-policy, same documents): the subscription read of the
+# communication role, the data key of the admin role, the account check of the patient role and the imaging role's policy.
 locals {
   service_runtime_table_arn_prefixes = [
     for region in [data.aws_region.booking_runtime_us.name, data.aws_region.booking_runtime_eu.name] :
@@ -40,6 +42,21 @@ locals {
           # Chat delivery looks up the recipient's open connections.
           actions   = ["dynamodb:Query"]
           resources = ["mediconnect-chat-connections/index/UserIdIndex"]
+        },
+        {
+          # The plan of the assistant user; without it every member gets the free limit.
+          actions   = ["dynamodb:GetItem"]
+          resources = ["mediconnect-subscriptions"]
+        },
+      ]
+    }
+    "mediconnect-admin-role" = {
+      policy = "admin-runtime-access"
+      grants = [
+        {
+          # Readable names on the admin pages: the shared data key, never the prescription signing key.
+          actions = ["ssm:GetParameter"]
+          arns    = local.crypto_key_arns["data"]
         },
       ]
     }
@@ -88,14 +105,14 @@ locals {
           ]
         },
         {
-          # NOT APPLIED YET (2026-12-23, waits for the owner): a new consent and a Blue Button link are stored together with
-          # a check that the account is still open. Needed before the patient release that contains it.
-          actions   = ["dynamodb:ConditionCheckItem"]
-          resources = ["mediconnect-patients"]
+          # A new consent and a Blue Button link are stored together with a check that the account is still open. One ARN for
+          # both regions, as in this role's older policies: its inline policies may hold 10,240 characters in total and are
+          # nearly full. Put the next permission of this role into a managed policy.
+          actions = ["dynamodb:ConditionCheckItem"]
+          arns    = ["arn:aws:dynamodb:*:${data.aws_caller_identity.booking_runtime.account_id}:table/mediconnect-patients"]
         },
       ]
     }
-    # NOT APPLIED YET (2026-12-23, waits for the owner): the imaging role may only store files and audit entries today.
     "mediconnect-dicom-role" = {
       policy = "dicom-runtime-access"
       grants = [
