@@ -6,11 +6,11 @@
 # Run `bash verify_migration.sh` to verify claims in this file.
 # ============================================================================
 
-last_updated: "2026-12-04"
+last_updated: "2026-12-24"
 last_verified_by: "Four backend revisions active:258 provider hashes/24candidate+8active HTTP PASS; two confirmation hooks exact ZIP/configuration and6no-op/denial PASS; full phase exits remain open"
 
 patient_privacy_release_20261012:
-  status: "LOCAL_CANDIDATE_NOT_DEPLOYED"
+  status: "SUPERSEDED: later patient versions were released on 2026-12-05, 2026-12-12 and 2026-12-24 without this start script; kept as history"
   scope: "Existing patient source, pinned Node22/npm-ci/nonroot image and configured atomic federation bootstrap"
   live_before: "Both existing regional patient services still serve April revisions; old compiled-source drift classification remains pending"
   resources_added: false

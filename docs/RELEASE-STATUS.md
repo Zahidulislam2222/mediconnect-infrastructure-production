@@ -8,11 +8,12 @@ Read from the hosting platforms on 2026-12-24 unless a date is given.
 
 | Component | Version in service | Still open |
 |---|---|---|
-| Public website (showcase, no sign-in by design) | [`f001270`](https://github.com/Zahidulislam2222/mediconnect-hub/commit/f0012701e36ff7596f2f3de49ecfb982a6cbc98d), 2026-12-24 | The signed-in version is tested locally and is not a public site |
-| All seven backend services (booking, patient, doctor, admin, communication, staff, imaging), US and EU | [`d140037`](https://github.com/Zahidulislam2222/mediconnect-infrastructure-production/commit/d1400377de27e9b89125b4a01eae91bb72aa2d89), 2026-12-24 | Signed-in checks on this version; a complete erasure on the live system; payments run in the provider's test mode only |
+| Public website (showcase, no sign-in by design) | [`b78c0e6`](https://github.com/Zahidulislam2222/mediconnect-hub/commit/b78c0e6a7811f59f1a300d936fbf2f937516e9a8), 2026-12-24 | The signed-in version is tested locally and is not a public site |
+| All seven backend services (booking, patient, doctor, admin, communication, staff, imaging), US and EU | [`00b4167`](https://github.com/Zahidulislam2222/mediconnect-infrastructure-production/commit/00b4167), 2026-12-24 | Booking and doctor journeys in the EU; a complete erasure on the live system; live chat push (the gateway needs a change, the call chat asks every 15 seconds instead); payments run in the provider's test mode only |
 | Content system | [`a441ef7`](https://github.com/Zahidulislam2222/mediconnect-cms/commit/a441ef7ab2998375bf6bb65ea288263be4ace0b4), 2026-10-13 record | Framework upgrade and backup procedure rehearsed locally, not run on the server; two legacy cover images are missing |
 | Knowledge service (retrieval) | Runs locally | No live deployment |
 | Android and iOS apps | Source and draft pull requests | No store release and no acceptance on real devices |
+| Windows app | Source; built, installed and driven by automated tests | Not signed and not published; printing, the real camera question and card payments with 3-D Secure not checked in the app |
 
 ## Phase acceptance
 
@@ -30,8 +31,19 @@ Read from the hosting platforms on 2026-12-24 unless a date is given.
 | 8. Security, recovery and handover | In progress | Off-server restore, alert delivery, handover review |
 | 9. Android app | Built | Remaining keyboard tests, device acceptance, signing |
 | 10. iOS app | Built; unit and interface tests passed on simulators for both regions | Device acceptance, signing |
+| 11. Windows app | Built; twelve automated tests of the running app pass on a development machine, the full run on GitHub is in progress | Green GitHub run, signing decision, the by-hand checks named above |
 
-## Release of 2026-12-24
+## Second release of 2026-12-24
+
+A signed-in check of the first release with synthetic accounts in both regions found faults that no earlier test had shown. This release fixes them:
+
+- The call page: chat lines arrive without the push channel, unsent lines are kept, and the button that leaves the call stays in view.
+- The service health page called running services down, because the addresses were not in the deployment. Six addresses and a time limit are now set on the admin service (both regions).
+- All services accept the address of the Windows app (`https://tauri.localhost`). A foreign address is still refused.
+
+Built, started, compared, staged and switched as below. Afterwards signed-in administrators saw all seven services up in both regions, staff pages answered in both regions, and in the US a signed-in patient and doctor got the chat lines since a given time. The EU patient and doctor accounts are not verified and were refused, as intended, so EU visits and chats are not checked live.
+
+## First release of 2026-12-24
 
 - Images were built from a clean export of the published commit, started with their real settings on an isolated network, deployed without traffic, checked, and only then switched. The running image and every setting name were compared with the reviewed ones afterwards.
 - Six permissions were added first (`phases_3_8_access_20261223` in `resource-registry.yaml`), and simulated on the live roles together with four that must stay refused.

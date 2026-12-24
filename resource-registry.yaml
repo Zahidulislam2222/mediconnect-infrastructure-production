@@ -1,9 +1,6 @@
 # ============================================================================
-# Patient runtime candidate2026-10-12: existing EU/US patient services only.
-# No resource created or deployed. New shared/runtime modules own five required
-# FEDERATION_* environment settings; AWS_WEB_IDENTITY_TOKEN_FILE remains SDK configuration.
-# Locked Node22/nonroot source image is local; original revisions remain live.
-# Exact provider drift/config/parity and native privacy acceptance are still open.
+# shared/runtime (a start script with five FEDERATION_* settings, 2026-10-12) is tested but used by no image and set on no
+# service. The live patient service starts from its own Dockerfile. What runs now: docs/RELEASE-STATUS.md.
 # Resource Registry — Single Source of Truth
 # ============================================================================
 # Maps every cloud resource the app code references to its Terraform file
@@ -22,7 +19,7 @@
 # native inventory proves them live.
 # ============================================================================
 
-last_updated: "2026-10-12"
+last_updated: "2026-12-24"
 last_verified_by: "Four backend revisions active:258 provider hashes/24candidate+8active HTTP PASS; two confirmation hooks exact ZIP/configuration and6no-op/denial PASS; full phase exits remain open"
 
 operations_continuation_20260928:
