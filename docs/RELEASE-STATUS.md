@@ -8,11 +8,11 @@ Read from the hosting platforms on 2026-12-24 unless a date is given.
 
 | Component | Version in service | Still open |
 |---|---|---|
-| Public website (showcase, no sign-in by design) | [`b78c0e6`](https://github.com/Zahidulislam2222/mediconnect-hub/commit/b78c0e6a7811f59f1a300d936fbf2f937516e9a8), 2026-12-24 | The signed-in version is tested locally and is not a public site |
+| Public website (showcase, no sign-in by design) | [`40cd8dc`](https://github.com/Zahidulislam2222/mediconnect-hub/commit/40cd8dc5c5bd317ed25a843cccba43f8e2b1caf0), 2026-12-24 | The signed-in version is tested locally and is not a public site |
 | All seven backend services (booking, patient, doctor, admin, communication, staff, imaging), US and EU | [`00b4167`](https://github.com/Zahidulislam2222/mediconnect-infrastructure-production/commit/00b4167), 2026-12-24 | Booking and doctor journeys in the EU; a complete erasure on the live system; live chat push (the gateway needs a change, the call chat asks every 15 seconds instead); payments run in the provider's test mode only |
 | Content system | [`a441ef7`](https://github.com/Zahidulislam2222/mediconnect-cms/commit/a441ef7ab2998375bf6bb65ea288263be4ace0b4), 2026-10-13 record | Framework upgrade and backup procedure rehearsed locally, not run on the server; two legacy cover images are missing |
 | Knowledge service (retrieval) | Runs locally | No live deployment |
-| Android and iOS apps | Source and draft pull requests | No store release and no acceptance on real devices |
+| Android and iOS apps | Source on the main branch | No store release and no acceptance on real devices |
 | Windows app | Source; built, installed and driven by automated tests | Not signed and not published; printing, the real camera question and card payments with 3-D Secure not checked in the app |
 
 ## Phase acceptance
@@ -31,7 +31,7 @@ Read from the hosting platforms on 2026-12-24 unless a date is given.
 | 8. Security, recovery and handover | In progress | Off-server restore, alert delivery, handover review |
 | 9. Android app | Built | Remaining keyboard tests, device acceptance, signing |
 | 10. iOS app | Built; unit and interface tests passed on simulators for both regions | Device acceptance, signing |
-| 11. Windows app | Built; twelve automated tests of the running app pass on a development machine, the full run on GitHub is in progress | Green GitHub run, signing decision, the by-hand checks named above |
+| 11. Windows app | Built. On a clean GitHub machine it installs, updates an older version, passes 14 tests of the running app (a 15th, phone links, is skipped because that machine cannot show it) and is removed again ([run](https://github.com/Zahidulislam2222/mediconnect-hub/actions/runs/51526356127)) | Decision on publishing and signing, the by-hand checks named above |
 
 ## Second release of 2026-12-24
 
