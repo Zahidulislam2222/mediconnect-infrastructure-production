@@ -101,7 +101,7 @@ aws cognito-idp admin-create-user --region <region> --user-pool-id <pool> --user
 aws cognito-idp admin-add-user-to-group --region <region> --user-pool-id <pool> --username <email> --group-name <group>
 ```
 
-Cognito sends a temporary password that is valid for seven days. A patient or doctor chooses an own password at the first sign-in on the website, connects an authenticator app and accepts the terms. The admin and staff sign-in page has no set-up steps: for these two groups the operator also sets the final password (`admin-set-user-password --permanent`) and connects the authenticator (`initiate-auth`, `associate-software-token`, `verify-software-token`, `respond-to-auth-challenge` with `MFA_SETUP`) before handing the account over. To open registration again, change the pool setting and build the website and the apps with the open value.
+Cognito sends a temporary password that is valid for seven days. A patient or doctor chooses an own password at the first sign-in in one of the apps (the public website has no sign-in), connects an authenticator app and accepts the terms. The admin and staff sign-in page has no set-up steps: for these two groups the operator also sets the final password (`admin-set-user-password --permanent`) and connects the authenticator (`initiate-auth`, `associate-software-token`, `verify-software-token`, `respond-to-auth-challenge` with `MFA_SETUP`) before handing the account over. To open registration again, change the pool setting and build the website and the apps with the open value.
 
 ### The chat connection
 

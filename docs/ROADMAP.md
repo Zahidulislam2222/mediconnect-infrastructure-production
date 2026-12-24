@@ -1,14 +1,14 @@
 # Delivery and scale roadmap
 
-Reviewed 2026-12-23. Milestones are acceptance gates, not promised delivery dates. Current component evidence and open phases are recorded in [release status](RELEASE-STATUS.md).
+Reviewed 2026-12-24. Milestones are acceptance gates, not promised delivery dates. Current component evidence and open phases are recorded in [release status](RELEASE-STATUS.md).
 
 ## Immediate completion
 
 | Workstream | Next acceptance |
 |---|---|
-| Public website | Release the waiting version; repeat the external-request, accessibility and responsive checks on the live pages |
-| Backend and identity | Release the current version in both regions, then the signed-in role, ownership and MFA journeys and an erasure in the EU and of an account with visits, payments and files (a simple US one completed on 2026-12-24) |
-| Booking, billing and pharmacy | Release the current version, then the sandbox payment, refund and webhook journeys on the live system |
+| Public website | Repeat the external-request, accessibility and responsive checks at each release |
+| Backend and identity | Doctor journeys and a chat between two accounts in the EU (its test accounts need the photo ID check); an erasure in the EU and of an account with visits, payments and files (a simple US one completed on 2026-12-24) |
+| Booking, billing and pharmacy | The sandbox payment, refund and webhook journeys on the live system |
 | CMS | Run the rehearsed backup, restore and framework upgrade on the server; replace two missing legacy images |
 | Knowledge | Review the retrieval content before the assistant may use it; decide whether the service is deployed |
 | Security/recovery | Verify alert delivery and an encrypted off-device restore with the separately stored key; keep dependency advisories within policy |

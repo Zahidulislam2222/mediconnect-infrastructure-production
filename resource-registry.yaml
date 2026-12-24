@@ -1098,8 +1098,8 @@ eu_us_privacy_continuation_20260909:
   clinical_release: BLOCKED
 
 websocket_ticket_reference:
-  status: CODE_READY
-  deployed: false
+  status: OK
+  deployed: true # 2026-12-24, both regions; evidence in docs/RELEASE-STATUS.md
   source: backend_v2/shared/socket-ticket.ts
   authorizer: backend_v2/ws-authorizer/index.mjs
   connection_rows: backend_v2/failover-proxy (settings TABLE_CHAT_CONNECTIONS, WS_CONNECTION_ROW_SECONDS)
