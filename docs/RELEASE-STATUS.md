@@ -9,7 +9,7 @@ Read from the hosting platforms on 2026-12-24 unless a date is given.
 | Component | Version in service | Still open |
 |---|---|---|
 | Public website (showcase, no sign-in by design) | [`40cd8dc`](https://github.com/Zahidulislam2222/mediconnect-hub/commit/40cd8dc5c5bd317ed25a843cccba43f8e2b1caf0), 2026-12-24 | The signed-in version is tested locally and is not a public site |
-| All seven backend services (booking, patient, doctor, admin, communication, staff, imaging), US and EU | [`00b4167`](https://github.com/Zahidulislam2222/mediconnect-infrastructure-production/commit/00b4167), 2026-12-24 | Booking and doctor journeys in the EU; a complete erasure on the live system; live chat push (the gateway needs a change, the call chat asks every 15 seconds instead); payments run in the provider's test mode only |
+| All seven backend services (booking, patient, doctor, admin, communication, staff, imaging), US and EU | [`00b4167`](https://github.com/Zahidulislam2222/mediconnect-infrastructure-production/commit/00b4167), 2026-12-24 | Booking and doctor journeys in the EU; an erasure in the EU and of an account with visits, payments and files; live chat push (the gateway needs a change, the call chat asks every 15 seconds instead); payments run in the provider's test mode only |
 | Content system | [`a441ef7`](https://github.com/Zahidulislam2222/mediconnect-cms/commit/a441ef7ab2998375bf6bb65ea288263be4ace0b4), 2026-10-13 record | Framework upgrade and backup procedure rehearsed locally, not run on the server; two legacy cover images are missing |
 | Knowledge service (retrieval) | Runs locally | No live deployment |
 | Android and iOS apps | Source on the main branch | No store release and no acceptance on real devices |
@@ -24,7 +24,7 @@ Read from the hosting platforms on 2026-12-24 unless a date is given.
 | 1. Public website | Accepted for its release scope | Checks are repeated at each release |
 | 2. Backend provenance | All seven services run images built from one reviewed, published commit | Checks are repeated at each release |
 | 3. Booking, billing and pharmacy | Current version live since 2026-12-24 | The sandbox payment journeys on the live system |
-| 4. Identity, privacy and clinical data | Current version live since 2026-12-24 | One complete live erasure, signed-in checks in both regions |
+| 4. Identity, privacy and clinical data | Current version live since 2026-12-24 | Retention periods. One approved erasure of a synthetic US account completed on the live system on 2026-12-24: sign-in account and contact details gone, other accounts unchanged; the account had no visits, payments or files |
 | 5. Content operations | Built and rehearsed against a copy | Backup, restore and upgrade on the server |
 | 6. Assistant and symptom checker | Current version live since 2026-12-24 and reviewed. On 150 questions it had not seen, 136 answers passed the automatic grading, including all 48 on emergencies and self-harm (2026-12-23) | Live check, clinical review of the emergency texts before real patients |
 | 7. Integrated journeys | Tested on a local copy of the whole platform with synthetic accounts (that tooling is kept by the maintainer, not in this repository) | The same journeys on the released version |
