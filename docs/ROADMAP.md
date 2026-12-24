@@ -36,3 +36,5 @@ Current work uses approved existing hosting, payments in test mode and a hosted 
 ## Definition of a completed milestone
 
 Record criteria met/total, each gate result, exact revision/configuration, real flow exercised, independent review verdict, remote Git SHA and deployed artifact parity where applicable. Maintain the data/resource inventory, public status and private recovery narrative in the same task. Add a regression gate when a defect escapes.
+
+A stricter start script for services on Cloud Run (`backend_v2/shared/runtime/federation-entrypoint.mjs`: checks its settings, replaces the identity token in one step, ends the service when the token cannot be renewed) is written and tested. No image uses it yet; switching needs its five `FEDERATION_*` settings in both regions.

@@ -151,6 +151,10 @@ const backendReferences = collectMatches(maintainedBackendFiles, [
   // configuration names even when the helper call receives a variable.
   /["'](MODEL_[A-Z0-9_]+)["']/g,
 ]);
+const federationSettingsSource = fs.readFileSync(path.join(backendRoot, 'shared/runtime/federation-settings.mjs'), 'utf8');
+for (const match of federationSettingsSource.matchAll(/["'](FEDERATION_[A-Z0-9_]+)["']/g)) {
+  backendReferences.add(match[1]);
+}
 // Names chosen between two settings, built from the region, or listed as data and read later (T8-55).
 for (const file of maintainedBackendFiles.filter((name) => name.endsWith(".ts"))) {
   const content = fs.readFileSync(file, "utf8");
