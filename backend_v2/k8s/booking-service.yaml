@@ -37,9 +37,18 @@ spec:
           ports:
             - containerPort: 8083
           
+          # T8-49: every other setting of .env.example this service reads. Created per region from the reviewed release
+          # env file (kubectl create configmap mediconnect-booking-settings --from-env-file=...; no secrets in it). Not
+          # optional: without it the pod does not start, instead of failing later on a missing table name. A name listed
+          # under env below wins.
+          envFrom:
+            - configMapRef:
+                name: mediconnect-booking-settings
           env:
             - name: NODE_ENV
               value: "production"
+            - name: PHI_DATA_KEY_PARAMETER
+              value: "/mediconnect/prod/crypto/phi_data_key"
             - name: PORT
               value: "8083"
             - name: GOOGLE_CLIENT_ID
@@ -62,6 +71,8 @@ spec:
               value: "__TABLE_PATIENTS__"
             - name: TABLE_TRANSACTIONS
               value: "__TABLE_TRANSACTIONS__"
+            - name: TABLE_SUBSCRIPTIONS
+              value: "__TABLE_SUBSCRIPTIONS__"
             - name: TABLE_WEBHOOK_EVENTS
               value: "__TABLE_WEBHOOK_EVENTS__"
             - name: WEBHOOK_CLAIM_TTL_SECONDS
@@ -80,6 +91,22 @@ spec:
               value: "__STRIPE_REQUEST_TIMEOUT_MS__"
             - name: STRIPE_MAX_NETWORK_RETRIES
               value: "__STRIPE_MAX_NETWORK_RETRIES__"
+            - name: BOOKING_RATE_LIMIT_PER_MINUTE
+              value: "__BOOKING_RATE_LIMIT_PER_MINUTE__"
+            - name: BOOKING_CREATE_RATE_LIMIT_PER_MINUTE
+              value: "__BOOKING_CREATE_RATE_LIMIT_PER_MINUTE__"
+            - name: BOOKING_PAYMENT_RATE_LIMIT_PER_MINUTE
+              value: "__BOOKING_PAYMENT_RATE_LIMIT_PER_MINUTE__"
+            - name: SUBSCRIPTION_STRIPE_PARAMETER_PATH
+              value: "__SUBSCRIPTION_STRIPE_PARAMETER_PATH__"
+            - name: SUBSCRIPTION_PLUS_PRICE_PARAMETER_PATH
+              value: "__SUBSCRIPTION_PLUS_PRICE_PARAMETER_PATH__"
+            - name: SUBSCRIPTION_PREMIUM_PRICE_PARAMETER_PATH
+              value: "__SUBSCRIPTION_PREMIUM_PRICE_PARAMETER_PATH__"
+            - name: SUBSCRIPTION_PORTAL_CONFIGURATION_PARAMETER_PATH
+              value: "__SUBSCRIPTION_PORTAL_CONFIGURATION_PARAMETER_PATH__"
+            - name: FRONTEND_URL
+              value: "__FRONTEND_URL__"
             - name: CANCELLATION_CLAIM_TTL_SECONDS
               value: "__CANCELLATION_CLAIM_TTL_SECONDS__"
             - name: CANCELLATION_REFUND_MAX_PAGES

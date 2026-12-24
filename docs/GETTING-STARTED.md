@@ -1,6 +1,6 @@
 # Development and configuration
 
-Reviewed 2026-10-13. Start with [release status](RELEASE-STATUS.md) and the instructions in the repository you are changing.
+Reviewed 2026-12-23. Start with [release status](RELEASE-STATUS.md) and the instructions in the repository you are changing.
 
 ## Repository map
 
@@ -15,11 +15,13 @@ The repositories have independent lockfiles, branches and release evidence. The 
 
 ## Tooling
 
-Use each package's `engines`, Dockerfile and lockfile as the version authority. The reviewed Node backend packaging uses Node 22; the CMS package declares its supported Node range. Python dependency files and immutable container references own Python/SDK versions. Native build tooling follows `native/README.md`; a web build does not establish a native device result.
+The Node backend uses the version in `backend_v2/.node-version`, the Python services Python 3.12; each Dockerfile and lockfile states the rest. the CMS package declares its supported Node range. Python dependency files and immutable container references own Python/SDK versions. Native build tooling follows `native/README.md`; a web build does not establish a native device result.
 
 Install from lockfiles. Do not run dependency upgrades as part of setup or assume a globally installed compiler checks every TypeScript project.
 
 ## Environment setup
+
+**Warning: every Node service reads `/mediconnect/prod/*` from AWS Parameter Store when it starts and uses the values it finds, also instead of your own table names. Never start one in a shell that can reach the real account.** Use the steps under "Start one service on your computer".
 
 1. Copy the applicable `.env.example` into an ignored local environment file.
 2. Populate approved local service endpoints, identity settings and test-only credentials.
@@ -63,11 +65,47 @@ npm ci
 npm test
 npm run lint
 npm run typecheck:cognito
-npm run typecheck:federation
+npm run typecheck --workspaces --if-present
 npm run build --workspaces --if-present
 ```
 
-Individual workspaces own their additional scripts. Tests use controlled local inputs/transports; real payment, messaging, cloud or model calls need the corresponding data/cost approval.
+Every suite starts with `scripts/fixtures/no-cloud.mjs`: it refuses connections to other computers and hides any cloud sign-in of yours. Real payment, messaging, cloud or model calls need the corresponding data/cost approval.
+
+### Start one service on your computer
+
+In a terminal of its own, from `backend_v2`, start the stand-in for Parameter Store:
+
+```bash
+node scripts/local/ssm-stand-in.mjs
+```
+
+In a second terminal, also from `backend_v2`:
+
+```bash
+unset AWS_PROFILE AWS_SESSION_TOKEN
+export AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local AWS_ENDPOINT_URL=http://127.0.0.1:4599
+export AWS_SHARED_CREDENTIALS_FILE=no-such-file AWS_CONFIG_FILE=no-such-file AWS_EC2_METADATA_DISABLED=true
+cp .env.example .env    # then give HIPAA_SALT any test value
+npm run build --workspace booking-service
+PORT=8083 node --env-file=.env booking-service/dist/booking-service/src/index.js
+```
+
+`http://127.0.0.1:8083/health` and `/ready` answer 200. The file has to be passed with `--env-file`: the settings are read before the service would load it. The stand-in knows no tables, so a request that needs data fails.
+
+## Python service checks
+
+From `backend_v2/admin-service`, and the same from `backend_v2/dicom-service` (on Ubuntu this needs the package `python3.12-venv`):
+
+```bash
+python3.12 -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt pytest==9.0.2
+python -m pytest -q
+```
+
+## Infrastructure checks
+
+`verify_app_vs_iac.sh` needs `pip install -r scripts/requirements-resource-audit.txt`. `verify_migration.sh` reads the live cloud accounts, so only the operator runs it.
 
 From the infrastructure root, read the migration status and resource registry, run `bash verify_app_vs_iac.sh`, and preserve its full result. Infrastructure/state changes also require `bash verify_migration.sh`, native cloud inventory and a reviewed plan. Terraform apply/destroy/import and cloud resource changes are operator actions.
 

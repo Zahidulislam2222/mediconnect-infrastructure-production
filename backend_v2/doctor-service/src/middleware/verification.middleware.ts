@@ -34,3 +34,10 @@ export const requireDoctorVerification = async (req: Request, res: Response, nex
         res.status(500).json({ error: "Security validation failed" });
     }
 };
+/** Doctor-only routes (T3-11): authMiddleware lets patients through on GET, so the role is checked explicitly. */
+export const requireDoctorRole = (req: Request, res: Response, next: NextFunction) => {
+    const user = (req as any).user;
+    if (!user || !user.sub) return res.status(401).json({ error: "Unauthorized" });
+    if (user.isDoctor !== true) return res.status(403).json({ error: "Only doctors can use this resource." });
+    next();
+};

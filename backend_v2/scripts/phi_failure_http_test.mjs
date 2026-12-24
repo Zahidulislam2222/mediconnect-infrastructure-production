@@ -1,3 +1,4 @@
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -21,8 +22,9 @@ for (const service of ['patient', 'booking']) {
       assert.equal(region, 'EU');
       return { send: async command => {
         commands.push(command);
-        assert.equal(command.constructor.name, 'GetCommand', 'Database mutation must never occur after encryption failure');
-        return { Item: { patientId: 'test-patient', name: 'Synthetic Name', isIdentityVerified: true, verificationStatus: 'APPROVED' } };
+        assert.match(command.constructor.name, /^(?:Get|Query)Command$/, 'Database mutation must never occur after encryption failure');
+        if (command.constructor.name === 'QueryCommand') return { Items: [] };
+        return { Item: { patientId: 'test-patient', name: 'Synthetic Name', isIdentityVerified: true, verificationStatus: 'APPROVED', schedule: Object.fromEntries(['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].map(day => [day, '09:00-17:00'])) } };
       } };
     });
     mock.method(aws, 'getSSMParameter', async () => assert.fail('Payment provider contacted before PHI was protected'));
@@ -41,7 +43,7 @@ for (const service of ['patient', 'booking']) {
       ['POST', '/patients', { name: 'Synthetic Name', email: 'patient@example.invalid', consentDetails: { agreedToTerms: true } }, 'PHI_ENCRYPTION_UNAVAILABLE'],
       ['PUT', '/patients/test-patient', { name: 'Synthetic Updated' }, 'PHI_ENCRYPTION_UNAVAILABLE'],
       ['GET', '/me', undefined, 'PHI_DECRYPTION_UNAVAILABLE'],
-    ] : [['POST', '/booking', { doctorId: 'test-doctor', timeSlot: new Date(Date.now() + 86400000).toISOString(), paymentToken: 'test-token' }, 'PHI_ENCRYPTION_UNAVAILABLE']];
+    ] : [['POST', '/booking', { doctorId: 'test-doctor', timeSlot: `${new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10)}T12:00:00Z`, paymentToken: 'test-token' }, 'PHI_ENCRYPTION_UNAVAILABLE']];
     try {
       for (const [method, path, body, code] of cases) {
         const response = await fetch(base + path, { method, headers: { 'Content-Type': 'application/json', 'x-user-region': 'EU' }, ...(body ? { body: JSON.stringify(body) } : {}) });

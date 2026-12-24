@@ -1,9 +1,8 @@
-import { getRegionalClient } from './aws-config';
-import { SNSClient, PublishCommand } from '@aws-sdk/client-sns';
+import { getRegionalClient, getRegionalSNSClient } from './aws-config';
+import { PublishCommand } from '@aws-sdk/client-sns';
 import { ScanCommand } from '@aws-sdk/lib-dynamodb';
 import { publishEvent, EventType } from './event-bus';
 import { safeError } from './logger';
-import { setting } from './settings';
 
 // In-memory rate tracking for breach detection
 const accessCounts: Map<string, { count: number; firstSeen: number }> = new Map();
@@ -71,8 +70,8 @@ async function sendBreachAlert(
     }
 
     try {
-        const snsClient = new SNSClient({ region: region || setting("AWS_REGION") });
-        await snsClient.send(new PublishCommand({
+        // The topic's own region decides where to publish: "US"/"EU" are not AWS regions, and one topic serves both (D-28).
+        await getRegionalSNSClient(snsTopicArn.split(':')[3]).send(new PublishCommand({
             TopicArn: snsTopicArn,
             Subject: `[MediConnect BREACH ALERT] ${alertType}: ${action}`,
             Message: JSON.stringify({

@@ -1,4 +1,5 @@
 #!/bin/bash
+echo "Retired: this script releases to targets that are no longer used. See docs/OPERATIONS.md."; exit 1
 # MediConnect Communication Service Deploy
 # Professional Deployment: Host Compilation + Safe Permissions
 set -e
@@ -31,11 +32,12 @@ echo "🔑 Logging into Registry..."
 az acr login --name $ACR
 
 echo "🐳 Building Docker Image..."
-# We use the root context 'backend_v2' to allow copying the 'dist' folder correctly
+# Repository-root context: the Dockerfile copies backend_v2/ paths and the workspace lockfile.
 docker build --no-cache \
+  --build-arg "NODE_VERSION=$(cat backend_v2/.node-version)" \
   -t $ACR.azurecr.io/$SERVICE_NAME:$IMAGE_TAG \
   -f backend_v2/communication-service/Dockerfile \
-  backend_v2
+  .
 
 echo "☁️ Pushing to Azure..."
 docker push $ACR.azurecr.io/$SERVICE_NAME:$IMAGE_TAG

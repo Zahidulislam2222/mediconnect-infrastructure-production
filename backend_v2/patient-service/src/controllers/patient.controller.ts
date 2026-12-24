@@ -1,13 +1,15 @@
 import { requestJurisdiction } from '../../../shared/region-context';
 import { createPortabilityBundle } from '../../../shared/fhir-portability';
 import { obtainErasureRefund } from '../../../shared/privacy-refund';
+import { endErasedPatientSubscriptions } from '../../../shared/privacy-subscription';
+import { assertStripeKeyAllowed } from '../../../shared/stripe-key';
 import { completeErasureQuery, completeAnalyticsExport } from '../../../shared/privacy-analytics';
 import { z } from 'zod';
 import { completePrivacyClient, eraseS3Versions, eraseSubjectDlqVersions, ErasureWorkflow, ErasureProgress } from '../../../shared/privacy-operations';
 import { Request, Response, NextFunction } from 'express';
 
 // AWS SDK v3
-import { GetCommand, PutCommand, UpdateCommand, ScanCommand, QueryCommand, DeleteCommand, BatchWriteCommand } from "@aws-sdk/lib-dynamodb";
+import { GetCommand, PutCommand, UpdateCommand, ScanCommand, QueryCommand, DeleteCommand, BatchWriteCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
 import { PutObjectCommand, GetObjectCommand, DeleteObjectCommand, ListObjectVersionsCommand, DeleteObjectsCommand, ListObjectsV2Command } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { CompareFacesCommand } from "@aws-sdk/client-rekognition";
@@ -21,11 +23,16 @@ import { GoogleAuth } from "google-auth-library";
 
 // Shared Utilities
 import { safeLog, safeError } from '../../../shared/logger';
+import { ownAvatarKey, readableAvatar } from '../../../shared/avatar-key';
 import { writeAuditLog } from '../../../shared/audit';
-import { encryptPHI, decryptPHI, decryptToken } from '../../../shared/kms-crypto';
+import { encryptPHI, decryptPHI, decryptToken, isPhiCiphertext } from '../../../shared/kms-crypto';
 import axios from 'axios';
 import { publishEvent, EventType } from '../../../shared/event-bus';
-import { TABLE_NAMES, requiredEnv, setting, getPrivacySettings, getPrivacyAnalyticsSettings } from '../../../shared/settings';
+import { TABLE_NAMES, regionalBucket, requiredEnv, requiredResourceName, setting, getPrivacySettings, getPrivacyAnalyticsSettings } from '../../../shared/settings';
+import { PATIENT_ROWS_TABLES, allItems, patientRowsCommand, patientRowsTableName, rowPrimaryKey } from '../../../shared/patient-data-tables';
+import { ACCOUNT_CLOSING, ERASED_MARKER, PATIENT_NOT_ERASED, PATIENT_OPEN, closedAccount } from '../../../shared/erasure';
+import { requirePatientClinicalAccess } from '../../../shared/patient-access-http';
+import { ageInYears } from '../../../shared/patient-age';
 
 // Shared Clients
 import { getRegionalClient, getRegionalS3Client, getRegionalRekognitionClient, getRegionalSNSClient } from '../../../shared/aws-config';
@@ -49,30 +56,73 @@ const catchAsync = (fn: any) => (req: Request, res: Response, next: NextFunction
 };
 
 // 🟢 COMPILER & GDPR FIX: Safely parse headers to determine Legal Jurisdiction
+
+/**
+ * A stored value in portable JSON form: DynamoDB sets (JS Set, e.g. the T8-36 dispute sets) become sorted arrays, which
+ * JSON.stringify would otherwise write as {} and so drop from the export.
+ */
+function portableValue(value: unknown): unknown {
+    if (value instanceof Set) return [...value].map(portableValue).sort();
+    if (Array.isArray(value)) return value.map(portableValue);
+    if (value && typeof value === 'object' && value.constructor === Object) {
+        return Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, portableValue(inner)]));
+    }
+    return value;
+}
+
+/**
+ * The fields the services store encrypted, per exported record type (T8-80). Only these are decrypted: free text such as
+ * an appointment's reason or a prescription's instructions is user-controlled, so decrypting whatever looks like
+ * ciphertext there would let someone read another person's value by pasting its ciphertext (review 2026-12-22 #1).
+ * A path walks into arrays.
+ */
+const ENCRYPTED_EXPORT_FIELDS = {
+    patientResource: ['name.text', 'name.family', 'name.given', 'telecom.value', 'birthDate'],
+    appointment: ['patientName', 'doctorName', 'resource.participant.actor.display'],
+    prescription: ['patientName', 'doctorName'],
+    chatMessage: ['text', 'resource.payload.contentString'],
+} as const;
+
+/**
+ * Decrypts the named fields of an exported record, one layer each, and leaves everything else as stored. Throws when a
+ * value cannot be decrypted, so the export fails instead of handing the person ciphertext.
+ */
+async function decryptFields<T>(record: T, paths: readonly string[], region: string): Promise<T> {
+    // The operator needs the row to repair it: its own id, never the value.
+    const rowId = (row: any) => row?.appointmentId ?? row?.prescriptionId ?? (row?.conversationId && `${row.conversationId}/${row.timestamp}`) ?? 'patient';
+    if (Array.isArray(record)) {
+        return await Promise.all(record.map(async row => {
+            try { return await decryptFields(row, paths, region); }
+            catch (error) { safeError('[GDPR] Export stopped at a record that cannot be decrypted', { record: rowId(row) }); throw error; }
+        })) as T;
+    }
+    const walk = async (value: unknown, path: string[]): Promise<unknown> => {
+        if (Array.isArray(value)) return Promise.all(value.map(item => walk(item, path)));
+        if (path.length === 0) return isPhiCiphertext(value) ? (await decryptPHI({ value: value as string }, region)).value : value;
+        if (!value || typeof value !== 'object' || value.constructor !== Object || !(path[0] in value)) return value;
+        return { ...value, [path[0]]: await walk((value as Record<string, unknown>)[path[0]], path.slice(1)) };
+    };
+    let result: unknown = record;
+    for (const path of paths) result = await walk(result, path.split('.'));
+    return result as T;
+}
+
 export const extractRegion = (req: Request): string => requestJurisdiction(req);
 
 /**
  * Generates a temporary signed URL for viewing private S3 avatars.
  * 🟢 HIPAA 2026 Standard: PHI links must expire in 15 minutes (900s).
  */
-async function signAvatarUrl(avatarKey: string | null, region: string): Promise<string | null> {
-    if (!avatarKey) return null;
-
-    let finalKey = avatarKey;
-
-    if (avatarKey.startsWith('http')) {
-        const match = avatarKey.match(/(patient|doctor)\/[a-zA-Z0-9-]+\/[^?]+/);
-        if (match) finalKey = match[0]; 
-        else return avatarKey;
-    }
+async function signAvatarUrl(avatarKey: string | null, region: string, ownerId: string): Promise<string | null> {
+    // Review 3 #3: only the row owner's own single-folder object is ever signed (see readableAvatar).
+    const readable = readableAvatar('patient', ownerId, avatarKey);
+    if (readable.kind === 'none') return null;
+    if (readable.kind === 'external') return readable.url;
+    const finalKey = readable.key;
 
     try {
         const regionalS3 = getRegionalS3Client(region);
-        const baseBucket = CONFIG.BUCKET_NAME;
-        const isEU = region.toUpperCase() === 'EU';
-        const bucketName = (isEU && !baseBucket.endsWith('-eu')) 
-    ? `${baseBucket}-eu` 
-    : baseBucket;
+    const bucketName = regionalBucket(CONFIG.BUCKET_NAME, region);
         const command = new GetObjectCommand({ Bucket: bucketName, Key: finalKey });
         
         return await getSignedUrl(regionalS3, command, { expiresIn: 900 });
@@ -166,12 +216,12 @@ export const createPatient = catchAsync(async (req: Request, res: Response) => {
         ],
         gender: gender?.toLowerCase(),
         birthDate: dob,
-        address: req.body.address ? [{ use: "home", text: req.body.address }] : [],
+        address: [], // sign-up asks for no address; the profile page saves it encrypted in the row's own field
         communication: [{ language: { coding: [{ system: "urn:ietf:bcp:47", code: req.body.language || "en" }] }, preferred: true }],
         meta: { lastUpdated: timestamp, versionId: "1" }
     };
 
-    // 🟢 HIPAA: Encrypt PHI fields at rest using KMS envelope encryption
+    // 🟢 HIPAA: Encrypt PHI fields at rest with field encryption (shared/kms-crypto.ts, AES-256-GCM)
     let encryptedPHI: Record<string, string>;
     try {
         encryptedPHI = await encryptPHI(
@@ -239,6 +289,46 @@ export const createPatient = catchAsync(async (req: Request, res: Response) => {
 /**
  * 2. GET PROFILE (Strict Ownership Check)
  */
+/** The patient's own fields that are stored encrypted (D-25: the address too; rows saved before that hold it readable). */
+const ENCRYPTED_PROFILE_FIELDS = ['name', 'dob', 'phone', 'email', 'address'] as const;
+/** Puts the readable values into the row; throws when one cannot be decrypted. */
+async function decryptOwnFields(row: Record<string, any>, region: string): Promise<void> {
+    const stored = Object.fromEntries(ENCRYPTED_PROFILE_FIELDS.filter(field => typeof row[field] === 'string' && row[field]).map(field => [field, row[field] as string]));
+    Object.assign(row, await decryptPHI(stored, region));
+}
+
+/**
+ * What the admin service records on a patient row (suspend/reactivate): the administrators' ids (Phase 4 review 2 #4) and
+ * their free text about the person (T8-79). Never part of a profile answer; the person's own export keeps the text.
+ */
+const ADMIN_ID_FIELDS = ['suspendedBy', 'reactivatedBy'] as const;
+function forReader<T extends Record<string, any>>(row: T): T {
+    const copy: Record<string, any> = { ...withoutAdminIds(row) };
+    delete copy.suspendReason;
+    return copy as T;
+}
+function withoutAdminIds<T extends Record<string, any> | undefined>(row: T): T {
+    if (!row) return row;
+    const copy: Record<string, any> = { ...row };
+    for (const field of ADMIN_ID_FIELDS) delete copy[field];
+    // Review 4 F1: the erasure review records carry the reviewing administrator's id (reviewErasure).
+    if (copy.erasureApproval) copy.erasureApproval = withoutReviewer(copy.erasureApproval);
+    if (Array.isArray(copy.erasureReviews)) copy.erasureReviews = copy.erasureReviews.map(withoutReviewer);
+    return copy as T;
+}
+function withoutReviewer(review: unknown): unknown {
+    if (!review || typeof review !== 'object') return review;
+    const copy: Record<string, unknown> = { ...(review as Record<string, unknown>) };
+    delete copy.reviewedBy;
+    return copy;
+}
+/** The patient's own subscription row without the administrator's id an admin freeze records on it (review 4 F2). */
+function withoutSubscriptionAdminId(row: Record<string, any>): Record<string, any> {
+    const copy = { ...row };
+    delete copy.adminFrozenBy;
+    return copy;
+}
+
 export const getProfile = catchAsync(async (req: Request, res: Response) => {
     const region = extractRegion(req);
     const dynamicDb = getRegionalClient(region);
@@ -264,17 +354,10 @@ export const getProfile = catchAsync(async (req: Request, res: Response) => {
 
     // 🟢 HIPAA: Decrypt PHI fields before returning to client
     try {
-        const decrypted = await decryptPHI(
-            { name: response.Item.name, dob: response.Item.dob, phone: response.Item.phone, email: response.Item.email },
-            region
-        );
-        if (decrypted.name) response.Item.name = decrypted.name;
-        if (decrypted.dob) response.Item.dob = decrypted.dob;
-        if (decrypted.phone) response.Item.phone = decrypted.phone;
-        if (decrypted.email) response.Item.email = decrypted.email;
+        await decryptOwnFields(response.Item, region);
     } catch { return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'Protected data is temporarily unavailable.' }); }
 
-    response.Item.avatar = await signAvatarUrl(response.Item.avatar, region);
+    response.Item.avatar = await signAvatarUrl(response.Item.avatar, region, targetId);
 
     await writeAuditLog(requesterId, targetId, "READ_PROFILE", "Profile accessed", {
         role: isDoctor ? "doctor" : "patient",
@@ -282,7 +365,7 @@ export const getProfile = catchAsync(async (req: Request, res: Response) => {
         ipAddress: req.ip
     });
 
-    res.json(response.Item);
+    res.json(forReader(response.Item));
 });
 
 /**
@@ -303,12 +386,15 @@ export const updateProfile = catchAsync(async (req: Request, res: Response) => {
 
     // 🟢 SECURITY FIX: Prevent S3 Avatar Spoofing
     if (body.avatar && typeof body.avatar === 'string') {
-        if (!body.avatar.includes(requesterId)) {
+        // Phase 4 review 2 #1: only an object directly in the caller's own folder ("contains the caller's id" let
+        // another user's key through, which the profile read then signed for download).
+        const decision = ownAvatarKey('patient', requesterId, body.avatar);
+        if (decision.kind === 'refused') {
             await writeAuditLog(requesterId, requestedId, "SPOOF_ATTEMPT", "Attempted to link external S3 asset", { region, ipAddress: req.ip });
             return res.status(403).json({ error: "Security Violation: Cannot link to another user's avatar." });
         }
-        const match = body.avatar.match(/(patient|doctor)\/[a-zA-Z0-9-]+\/[^?]+/);
-        if (match) body.avatar = match[0];
+        if (decision.kind === 'not-a-key') delete body.avatar;
+        else body.avatar = decision.key;
     }
 
     // 🟢 SECURITY FIX: Removed 'isEmailVerified' to prevent Privilege Escalation
@@ -325,11 +411,9 @@ export const updateProfile = catchAsync(async (req: Request, res: Response) => {
 
             // FHIR Mapping
             if (field === 'name') {
-                parts.push("#res.#nm[0].#txt = :fhirName");
+                parts.push("#res.#nm = :fhirName"); // filled with the encrypted name below
                 names["#res"] = "resource";
                 names["#nm"] = "name";
-                names["#txt"] = "text";
-                values[":fhirName"] = body[field];
             }
             if (field === 'dob') {
                 parts.push("#res.#bd = :dob");
@@ -337,9 +421,9 @@ export const updateProfile = catchAsync(async (req: Request, res: Response) => {
                 names["#bd"] = "birthDate";
             }
             if (field === 'phone') {
-                parts.push("#res.telecom[1].#val = :phone");
+                parts.push("#res.#tel = :telecom"); // filled with the encrypted phone below
                 names["#res"] = "resource";
-                names["#val"] = "value";
+                names["#tel"] = "telecom";
             }
         }
     });
@@ -352,22 +436,33 @@ export const updateProfile = catchAsync(async (req: Request, res: Response) => {
         if (values[':name']) phiFields.name = values[':name'];
         if (values[':dob']) phiFields.dob = values[':dob'];
         if (values[':phone']) phiFields.phone = values[':phone'];
+        if (values[':address']) phiFields.address = values[':address'];
         if (Object.keys(phiFields).length > 0) {
             const encrypted = await encryptPHI(phiFields, region);
             if (encrypted.name) values[':name'] = encrypted.name;
             if (encrypted.dob) values[':dob'] = encrypted.dob;
             if (encrypted.phone) values[':phone'] = encrypted.phone;
+            if (encrypted.address) values[':address'] = encrypted.address;
         }
     } catch {
         return res.status(503).json({ code: 'PHI_ENCRYPTION_UNAVAILABLE', error: 'Protected data could not be saved. Please retry later.' });
     }
 
-    // Sync FHIR resource name with encrypted value
-    if (values[':fhirName'] && values[':name']) values[':fhirName'] = values[':name'];
+    // Sync the FHIR resource with the encrypted values, in the shape sign-up stores.
+    if (names['#nm']) values[':fhirName'] = [{ use: 'official', text: values[':name'], family: values[':name'], given: [values[':name']] }];
+    if (names['#tel']) {
+        // D-24: the list is written as a whole. Sign-up without a phone stores the e-mail only, and DynamoDB refuses a
+        // path to a second entry that does not exist.
+        const current = await dynamicDb.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { patientId: requestedId }, ConsistentRead: true }));
+        if (!current.Item) return res.status(404).json({ error: 'Profile not found.' });
+        const others = (current.Item.resource?.telecom ?? []).filter((entry: any) => entry?.system !== 'phone');
+        values[':telecom'] = [...others, ...(values[':phone'] ? [{ system: 'phone', value: values[':phone'], use: 'mobile' }] : [])];
+    }
 
     const now = new Date().toISOString();
     parts.push("#updatedAt = :now", "#res.#meta.#lu = :now");
     names["#updatedAt"] = "updatedAt";
+    names["#res"] = "resource"; // Always used above: a photo- or preferences-only update set no other FHIR field.
     names["#meta"] = "meta";
     names["#lu"] = "lastUpdated";
     values[":now"] = now;
@@ -376,10 +471,15 @@ export const updateProfile = catchAsync(async (req: Request, res: Response) => {
         TableName: CONFIG.DYNAMO_TABLE,
         Key: { patientId: requestedId },
         UpdateExpression: "SET " + parts.join(", "),
-        ExpressionAttributeNames: names,
-        ExpressionAttributeValues: values,
+        ConditionExpression: PATIENT_NOT_ERASED.condition,
+        ExpressionAttributeNames: { ...names, ...PATIENT_NOT_ERASED.names },
+        ExpressionAttributeValues: { ...values, ...PATIENT_NOT_ERASED.values },
         ReturnValues: "ALL_NEW"
-    }));
+    })).catch((error: any) => {
+        if (error?.name === 'ConditionalCheckFailedException') return undefined;
+        throw error;
+    });
+    if (!response) return res.status(403).json(ACCOUNT_CLOSING);
 
     await writeAuditLog(requesterId, requestedId, "UPDATE_PROFILE", "Patient profile updated", {
         region, ipAddress: req.ip
@@ -388,7 +488,10 @@ export const updateProfile = catchAsync(async (req: Request, res: Response) => {
     // Event bus: patient updated
     publishEvent(EventType.PATIENT_UPDATED, { patientId: requestedId, updatedBy: requesterId }, region).catch(() => {});
 
-    res.json({ message: "Profile updated successfully", profile: response.Attributes });
+    const profile: Record<string, any> = { ...response.Attributes };
+    // The change is saved: when the values cannot be read back now, the answer leaves the profile out rather than fail.
+    const readable = await decryptOwnFields(profile, region).then(() => true, () => false);
+    res.json({ message: "Profile updated successfully", ...(readable ? { profile: forReader(profile) } : {}) });
 });
 
 /**
@@ -409,12 +512,16 @@ export const verifyIdentity = catchAsync(async (req: Request, res: Response) => 
 
     const userCheck = await dynamicDb.send(new GetCommand({
         TableName: targetTable,
-        Key: { patientId: userId }
+        Key: { patientId: userId },
+        ConsistentRead: true
     }));
 
     if (!userCheck.Item) {
         return res.status(401).json({ error: "Security Alert: Account no longer exists." });
     }
+    // A sign-in from before an erasure stays valid until it expires; it must not put a photo and an identity back.
+    const refusal = closedAccount(userCheck.Item);
+    if (refusal) return res.status(403).json(refusal);
 
     // 🟢 HIPAA/GDPR FIX: Strict Pathing & Auto-Delete Tags
     const idCardKey = `patient/${userId}/id_card.jpg`;
@@ -422,20 +529,29 @@ export const verifyIdentity = catchAsync(async (req: Request, res: Response) => 
 
     const regionalS3 = getRegionalS3Client(region);
     const regionalRek = getRegionalRekognitionClient(region);
-    const baseBucket = CONFIG.BUCKET_NAME;
-    const isEU = region.toUpperCase() === 'EU';
-    const bucketName = (isEU && !baseBucket.endsWith('-eu')) 
-    ? `${baseBucket}-eu` 
-    : baseBucket;
+    const bucketName = regionalBucket(CONFIG.BUCKET_NAME, region);
 
+    const stored: { Key: string; VersionId?: string }[] = [];
+    /**
+     * The account can be closed while the photos are being checked, and an erasure may already have passed the files. Then
+     * exactly the versions written here are removed again. If it is approved after this read, its own file step finds them.
+     */
+    const withdrawIfClosed = async () => {
+        const { Item } = await dynamicDb.send(new GetCommand({ TableName: targetTable, Key: { patientId: userId }, ConsistentRead: true }));
+        const closed = closedAccount(Item);
+        if (closed) for (const file of stored) await regionalS3.send(new DeleteObjectCommand({ Bucket: bucketName, ...file }));
+        return closed;
+    };
+    const withdrawAndFail = async (error: unknown) => { await withdrawIfClosed(); throw error; };
     if (idImage) {
-        await regionalS3.send(new PutObjectCommand({
+        const { VersionId } = await regionalS3.send(new PutObjectCommand({
             Bucket: bucketName,
             Key: idCardKey,
             Body: Buffer.from(idImage, 'base64'),
             ContentType: 'image/jpeg',
             Tagging: fileTags
         }));
+        stored.push({ Key: idCardKey, VersionId });
     }
 
     const compareCmd = new CompareFacesCommand({
@@ -444,29 +560,41 @@ export const verifyIdentity = catchAsync(async (req: Request, res: Response) => 
         SimilarityThreshold: 80
     });
     
-    const aiResponse = await regionalRek.send(compareCmd);
+    const aiResponse = await regionalRek.send(compareCmd).catch(withdrawAndFail);
     if (!aiResponse.FaceMatches || aiResponse.FaceMatches.length === 0) {
+        const closed = await withdrawIfClosed();
+        if (closed) return res.status(403).json(closed);
         return res.json({ verified: false, message: "Face does not match ID card." });
     }
 
     const selfieKey = `patient/${userId}/selfie_verified.jpg`;
-    await regionalS3.send(new PutObjectCommand({
+    const selfie = await regionalS3.send(new PutObjectCommand({
         Bucket: bucketName, Key: selfieKey,
         Body: Buffer.from(selfieImage, 'base64'), ContentType: 'image/jpeg'
-    }));
+    })).catch(withdrawAndFail);
+    stored.push({ Key: selfieKey, VersionId: selfie.VersionId });
 
-    await dynamicDb.send(new UpdateCommand({
+    const kept = await dynamicDb.send(new UpdateCommand({
         TableName: targetTable,
         Key: { patientId: userId },
         UpdateExpression: "set avatar = :a, isIdentityVerified = :v, identityStatus = :s, #g = :g, #res.#gen = :g",
+        ConditionExpression: PATIENT_OPEN.condition,
     ExpressionAttributeNames: { 
+        ...PATIENT_OPEN.names,
         "#g": "gender",
         "#res": "resource",
         "#gen": "gender"
     },
     ExpressionAttributeValues: { 
+        ...PATIENT_OPEN.values,
         ':a': selfieKey, ':v': true, ':s': "VERIFIED", ':g': gender }
-    }));
+    })).then(() => true, (error: any) => {
+        if (error?.name === 'ConditionalCheckFailedException') return false;
+        return withdrawAndFail(error);
+    });
+    if (!kept) {
+        return res.status(403).json(await withdrawIfClosed() ?? ACCOUNT_CLOSING);
+    }
 
     await writeAuditLog(userId, userId, "IDENTITY_VERIFIED", "Patient AI facial biometric match successful", {
         region, ipAddress: req.ip
@@ -515,14 +643,19 @@ export const deleteProfile = catchAsync(async (req: Request, res: Response) => {
         }
         return res.status(202).json({ status: 'REVIEW_REQUIRED', requestId });
     }
+    // An upload that began before the approval may still be storing its file. The status is the one the apps know for waiting.
+    const settledAt = Date.parse(userCheck.Item.erasureApproval.reviewedAt ?? progress.requestedAt) + config.uploadSettleSeconds * 1000;
+    const waitSeconds = Math.ceil((settledAt - Date.now()) / 1000);
+    if (waitSeconds > 0) return res.status(202).set('Retry-After', String(waitSeconds)).json({ status: 'REVIEW_REQUIRED', approved: true, requestId, retryAfterSeconds: waitSeconds });
     const owner = randomUUID();
     const now = Date.now();
     try {
         await rawDb.send(new UpdateCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { patientId: userId },
             UpdateExpression: 'SET erasure = :progress, erasureOwner = :owner, erasureLeaseUntil = :lease REMOVE #ttl',
-            ConditionExpression: '(attribute_not_exists(erasureLeaseUntil) OR erasureLeaseUntil < :now) AND erasure.requestId = :request AND erasureApproval.requestId = :request AND erasureApproval.decision = :approved AND erasureApproval.policyVersion = :policy AND (attribute_not_exists(legalHold) OR legalHold = :false)',
-            ExpressionAttributeNames: { '#ttl': 'ttl' },
-            ExpressionAttributeValues: { ':progress': { ...progress, state: 'IN_PROGRESS' }, ':owner': owner, ':lease': now + config.leaseSeconds * 1000, ':now': now, ':approved': 'APPROVED', ':policy': config.policyVersion, ':false': false, ':request': requestId } }));
+            ConditionExpression: '(attribute_not_exists(erasureLeaseUntil) OR erasureLeaseUntil < :now) AND erasure.requestId = :request AND erasureApproval.requestId = :request AND erasureApproval.decision = :approved AND erasureApproval.policyVersion = :policy AND (attribute_not_exists(legalHold) OR legalHold = :false) AND erasure.#state <> :completed',
+            // :completed: another worker may have finished between the read above and this claim.
+            ExpressionAttributeNames: { '#ttl': 'ttl', '#state': 'state' },
+            ExpressionAttributeValues: { ':progress': { ...progress, state: 'IN_PROGRESS' }, ':owner': owner, ':lease': now + config.leaseSeconds * 1000, ':now': now, ':approved': 'APPROVED', ':policy': config.policyVersion, ':false': false, ':request': requestId, ':completed': 'COMPLETED' } }));
     } catch (error: any) {
         if (error.name === 'ConditionalCheckFailedException') return res.status(409).json({ status: 'IN_PROGRESS', requestId });
         throw error;
@@ -533,11 +666,55 @@ export const deleteProfile = catchAsync(async (req: Request, res: Response) => {
             ExpressionAttributeValues: { ':progress': JSON.parse(JSON.stringify(value)), ':owner': owner, ':lease': Date.now() + config.leaseSeconds * 1000 } }));
     };
     const workflow = new ErasureWorkflow(progress, persist);
+// T8-87: the subject's own WebSocket connection rows, found by index and deleted one by one, each only if it still
+// belongs to the subject. Run in the chat stage and again after the identity stage, because a sign-in ticket issued
+// shortly before the erasure (or a still-valid access token) can open a connection meanwhile. Sign-in tickets
+// (ticket#<hash>) are not looked up: the key is the hash of a secret the server never keeps. A ticket is valid for
+// at most WS_TICKET_LIFETIME_SECONDS (<= 300 s, checked when used); its stored row (subjectId, role, jurisdiction)
+// is removed by the table TTL on ticketExpiresAt, which DynamoDB applies within days of expiry, and only while TTL
+// is enabled on the table (release precondition). No Scan or BatchWrite on this table.
+const eraseConnectionRows = async () => {
+    const connections = await dynamicDb.send(new QueryCommand({ TableName: TABLE_NAMES.chatConnections,
+        IndexName: 'UserIdIndex', KeyConditionExpression: 'userId = :uid', ExpressionAttributeValues: { ':uid': userId } }));
+    for (const connection of connections.Items || []) {
+        if (typeof connection.connectionId !== 'string' || connection.connectionId.startsWith('ticket#')) continue;
+        try {
+            await dynamicDb.send(new DeleteCommand({ TableName: TABLE_NAMES.chatConnections, Key: { connectionId: connection.connectionId },
+                ConditionExpression: 'userId = :uid', ExpressionAttributeValues: { ':uid': userId } }));
+        } catch (error: any) {
+            // Already gone, or the key now holds another user's row: nothing of the subject's is left there.
+            if (error?.name !== 'ConditionalCheckFailedException') throw error;
+        }
+    }
+};
+    let completed = false;
     try {
+// First, so that a provider failure stops the erasure before anything is removed. Bookings and subscriptions use one
+// provider account (one webhook serves both).
+const erasureStripe = async (parameterPath: string) => {
+    const key = await getSSMParameter(parameterPath, region, true);
+    // The lookup also answers "nothing" when the store is throttled or refuses, so a missing key proves nothing.
+    if (!key) throw new Error('PRIVACY_PAYMENT_PROVIDER_REQUIRED');
+    assertStripeKeyAllowed(key);
+    return new Stripe(key);
+};
+await workflow.stage('subscription', async () => {
+    const stored = (await rawDb.send(new GetCommand({ TableName: setting('TABLE_SUBSCRIPTIONS'), Key: { patientId: userId }, ConsistentRead: true }))).Item;
+    // Asked even without a stored row: a subscription on an unknown price is acknowledged without one.
+    const stripe = await erasureStripe(setting('SUBSCRIPTION_STRIPE_PARAMETER_PATH'));
+    const ended = await endErasedPatientSubscriptions(stripe, userId, stored?.stripeCustomerId, config.maxPages);
+    if (ended > 0) await writeAuditLog(userId, userId, 'ERASURE_SUBSCRIPTION_ENDED', `Subscriptions ended at the provider: ${ended}`, { region });
+});
+// Money that a failed refund still owes this person: without the account nobody could reach them (docs/OPERATIONS.md). After the
+// subscription, so that no more is charged meanwhile, and on every run: a refund made by an earlier run can fail days later.
+await workflow.check('refund-owed', async () => {
+    const bills = await allItems(dynamicDb, startKey => new QueryCommand({ TableName: setting('TABLE_TRANSACTIONS'), IndexName: 'PatientIndex',
+        KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId }, ExclusiveStartKey: startKey }));
+    if (bills.some(bill => Number(bill.refundOwedMinor) > 0)) throw new Error('PRIVACY_REFUND_OWED');
+});
 await workflow.stage('appointments', async () => {
 
-    const stripeKey = await getSSMParameter("/mediconnect/stripe/keys", region, true);
-    const stripe = stripeKey ? new Stripe(stripeKey) : null;
+    let stripe: Stripe | undefined;
     const apptQuery = await dynamicDb.send(new QueryCommand({
         TableName: setting("TABLE_APPOINTMENTS"),
         IndexName: "PatientIndex",
@@ -545,19 +722,21 @@ await workflow.stage('appointments', async () => {
         ExpressionAttributeValues: { ":pid": userId }
     }));
     const appointments = apptQuery.Items || [];
-    const nowMs = Date.parse(progress.requestedAt);
+    // Upcoming as of the approval, which every retry shares: visits held between the request and the approval stay.
+    const nowMs = Date.parse(userCheck.Item!.erasureApproval.reviewedAt ?? progress.requestedAt);
     if (!Number.isFinite(nowMs)) throw new Error('PRIVACY_INVALID_REQUEST_TIME');
     for (const apt of appointments) {
         const aptTimeMs = new Date(apt.timeSlot).getTime();
         const isFuture = aptTimeMs > nowMs;
-        const isNotCancelled = apt.status !== "CANCELLED" && apt.status !== "CANCELLED_NO_SHOW";
+        // A visit that took place, is taking place or was already cancelled or refunded is never refunded here.
+        const isOpen = !/^(?:COMPLETED|IN_PROGRESS|CANCELLED|REFUNDED)/.test(String(apt.status));
         // GDPR Anonymization for FHIR Resource
         const fhirResource = apt.resource || {};
-        fhirResource.name = [{ use: "official", text: "ANONYMIZED_GDPR" }];
+        fhirResource.name = [{ use: "official", text: ERASED_MARKER }];
         if (Array.isArray(fhirResource.participant)) {
             (fhirResource.participant || []).forEach((p: any) => {
                 if (p.actor?.reference === `Patient/${userId}`) {
-                    p.actor.display = "ANONYMIZED_GDPR";
+                    p.actor.display = ERASED_MARKER;
                 }
             });
         }
@@ -589,11 +768,12 @@ await workflow.stage('appointments', async () => {
                     if (![404, 410].includes(calErr.response?.status)) throw calErr;
                 }
             }
-        if (isFuture && isNotCancelled) {
+        if (isFuture && isOpen) {
             // 1. Refund the future appointment
             let refundId = "NOT_APPLICABLE";
-            if (apt.paymentId && apt.paymentId !== "TEST_MODE" && apt.paymentStatus === 'paid') {
-                if (!stripe) throw new Error('PRIVACY_REFUND_PROVIDER_REQUIRED');
+            if (apt.paymentId && apt.paymentId !== "TEST_MODE" && ['paid', 'partially_refunded'].includes(apt.paymentStatus)) {
+                // The provider returns what has not been returned yet, as for a cancelled visit.
+                stripe ??= await erasureStripe(setting('BILLING_STRIPE_PARAMETER_PATH'));
                 {
                     const refund = await obtainErasureRefund(stripe, apt.paymentId, apt.appointmentId, requestId, config.maxPages);
                     refundId = refund.id;
@@ -603,7 +783,7 @@ await workflow.stage('appointments', async () => {
                         Item: {
                             billId: `erasure-refund-${apt.appointmentId}`, referenceId: apt.appointmentId,
                             patientId: userId, doctorId: apt.doctorId || "UNKNOWN",
-                            type: "REFUND", amount: -(apt.amountPaid || 0),
+                            type: "REFUND", amount: -(refund.amount / 100),
                             currency: "USD", status: "PROCESSED",
                             createdAt: new Date().toISOString(), description: "GDPR Account Deletion Auto-Refund"
                         }
@@ -626,10 +806,10 @@ await workflow.stage('appointments', async () => {
             await dynamicDb.send(new UpdateCommand({
                 TableName: setting("TABLE_APPOINTMENTS"),
                 Key: { appointmentId: apt.appointmentId },
-                UpdateExpression: "SET #s = :s, refundId = :r, patientName = :anon, patientAvatar = :null, #res = :resource, lastUpdated = :now",
+                UpdateExpression: "SET #s = :s, refundId = :r, patientName = :anon, patientAvatar = :null, patientAge = :null, #res = :resource, lastUpdated = :now",
                 ExpressionAttributeNames: { "#s": "status", "#res": "resource" },
                 ExpressionAttributeValues: {
-                    ":s": "CANCELLED", ":r": refundId, ":anon": "ANONYMIZED_GDPR", ":null": null, ":resource": fhirResource, ":now": new Date().toISOString()
+                    ":s": "CANCELLED", ":r": refundId, ":anon": ERASED_MARKER, ":null": null, ":resource": fhirResource, ":now": new Date().toISOString()
                 }
             }));
 
@@ -639,10 +819,10 @@ await workflow.stage('appointments', async () => {
             await dynamicDb.send(new UpdateCommand({
                 TableName: setting("TABLE_APPOINTMENTS"),
                 Key: { appointmentId: apt.appointmentId },
-                UpdateExpression: "SET patientName = :anon, patientAvatar = :null, #res = :resource, lastUpdated = :now",
+                UpdateExpression: "SET patientName = :anon, patientAvatar = :null, patientAge = :null, #res = :resource, lastUpdated = :now",
                 ExpressionAttributeNames: { "#res": "resource" },
                 ExpressionAttributeValues: {
-                    ":anon": "ANONYMIZED_GDPR", ":null": null, ":resource": fhirResource, ":now": new Date().toISOString()
+                    ":anon": ERASED_MARKER, ":null": null, ":resource": fhirResource, ":now": new Date().toISOString()
                 }
             }));
         }
@@ -673,23 +853,28 @@ await workflow.stage('chat', async () => {
         }
         chatLastKey = chatScan.LastEvaluatedKey;
     } while (chatLastKey);
-    const tickets = await dynamicDb.send(new ScanCommand({ TableName: TABLE_NAMES.chatConnections,
-        FilterExpression: 'subjectId = :uid AND #kind = :kind', ExpressionAttributeNames: { '#kind': 'kind' },
-        ExpressionAttributeValues: { ':uid': userId, ':kind': 'CONNECTION_TICKET' } }));
-    for (let start = 0; start < (tickets.Items || []).length; start += 25) {
-        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [TABLE_NAMES.chatConnections]: tickets.Items.slice(start, start + 25)
-            .map((item: any) => ({ DeleteRequest: { Key: { connectionId: item.connectionId } } })) } }));
-    }
+    await eraseConnectionRows();
     // Granular GDPR audit for chat history erasure
     {
         await writeAuditLog(userId, userId, "GDPR_CHAT_ERASURE", "Chat history deleted under GDPR Art. 17 right to erasure", { region });
     }
 
 });
+// T4-3: the health assistant keeps raw messages (90-day TTL) and daily usage per patient: deleted on erasure.
+const eraseAssistantRows = async () => {
+    for (const table of [PATIENT_ROWS_TABLES.chatbotSessions, PATIENT_ROWS_TABLES.chatbotUsage]) {
+        const rows = await allItems(dynamicDb, startKey => patientRowsCommand(table, userId, { startKey }));
+        for (const row of rows) {
+            if (row.patientId !== userId) continue;
+            await dynamicDb.send(new DeleteCommand({ TableName: patientRowsTableName(table), Key: rowPrimaryKey(table, row) }));
+        }
+    }
+};
+await workflow.stage('chatbot', eraseAssistantRows);
 await workflow.stage('graph', async () => {
 
     const graphQuery = await dynamicDb.send(new QueryCommand({
-        TableName: 'mediconnect-graph-data',
+        TableName: setting("TABLE_GRAPH"),
         KeyConditionExpression: 'PK = :pk',
         ExpressionAttributeValues: { ':pk': `PATIENT#${userId}` }
     }));
@@ -698,14 +883,14 @@ await workflow.stage('graph', async () => {
         const batch = graphItems.slice(i, i + 25).map((item: any) => ({
             DeleteRequest: { Key: { PK: item.PK, SK: item.SK } }
         }));
-        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { 'mediconnect-graph-data': batch } }));
+        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [setting("TABLE_GRAPH")]: batch } }));
     }
 
 });
 await workflow.stage('reverse-graph', async () => {
 
     const reverseGraphScan = await dynamicDb.send(new ScanCommand({
-        TableName: 'mediconnect-graph-data',
+        TableName: setting("TABLE_GRAPH"),
         FilterExpression: 'SK = :patientSk',
         ExpressionAttributeValues: { ':patientSk': `PATIENT#${userId}` }
     }));
@@ -714,14 +899,14 @@ await workflow.stage('reverse-graph', async () => {
         const batch = reverseItems.slice(i, i + 25).map((item: any) => ({
             DeleteRequest: { Key: { PK: item.PK, SK: item.SK } }
         }));
-        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { 'mediconnect-graph-data': batch } }));
+        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [setting("TABLE_GRAPH")]: batch } }));
     }
 
 });
 await workflow.stage('prescriptions', async () => {
 
     const rxQuery = await dynamicDb.send(new QueryCommand({
-        TableName: 'mediconnect-prescriptions',
+        TableName: requiredResourceName('TABLE_PRESCRIPTIONS'),
         IndexName: 'PatientIndex',
         KeyConditionExpression: 'patientId = :pid',
         ExpressionAttributeValues: { ':pid': userId }
@@ -740,10 +925,10 @@ await workflow.stage('prescriptions', async () => {
     }
     for (const rx of (rxQuery.Items || [])) {
         await dynamicDb.send(new UpdateCommand({
-            TableName: 'mediconnect-prescriptions',
+            TableName: requiredResourceName('TABLE_PRESCRIPTIONS'),
             Key: { prescriptionId: rx.prescriptionId },
             UpdateExpression: 'SET patientName = :anon, lastUpdated = :now',
-            ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':now': new Date().toISOString() }
+            ExpressionAttributeValues: { ':anon': ERASED_MARKER, ':now': new Date().toISOString() }
         }));
     }
 
@@ -751,16 +936,17 @@ await workflow.stage('prescriptions', async () => {
 await workflow.stage('mpi', async () => {
 
     const mpiQuery = await dynamicDb.send(new ScanCommand({
-        TableName: setting("TABLE_MPI"),
+        TableName: patientRowsTableName(PATIENT_ROWS_TABLES.mpiLinks),
         FilterExpression: 'sourcePatientId = :pid OR targetPatientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
+        ExpressionAttributeValues: { ':pid': userId },
+        ConsistentRead: true
     }));
     const mpiItems = mpiQuery.Items || [];
     for (let i = 0; i < mpiItems.length; i += 25) {
         const batch = mpiItems.slice(i, i + 25).map((item: any) => ({
-            DeleteRequest: { Key: { linkId: item.linkId } }
+            DeleteRequest: { Key: rowPrimaryKey(PATIENT_ROWS_TABLES.mpiLinks, item) }
         }));
-        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [setting("TABLE_MPI")]: batch } }));
+        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [patientRowsTableName(PATIENT_ROWS_TABLES.mpiLinks)]: batch } }));
     }
 
 });
@@ -798,70 +984,51 @@ await workflow.stage('immunizations', async () => {
 });
 await workflow.stage('care-plans', async () => {
 
-    const cpQuery = await dynamicDb.send(new QueryCommand({
-        TableName: setting("TABLE_CARE_PLANS"),
-        KeyConditionExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const cpQuery = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.carePlans, userId));
     const cpItems = cpQuery.Items || [];
     for (let i = 0; i < cpItems.length; i += 25) {
         const batch = cpItems.slice(i, i + 25).map((item: any) => ({
-            DeleteRequest: { Key: { patientId: item.patientId, planId: item.planId || item.carePlanId } }
+            DeleteRequest: { Key: rowPrimaryKey(PATIENT_ROWS_TABLES.carePlans, item) }
         }));
-        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [setting("TABLE_CARE_PLANS")]: batch } }));
+        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [patientRowsTableName(PATIENT_ROWS_TABLES.carePlans)]: batch } }));
     }
 
 });
 await workflow.stage('labs', async () => {
 
-    const labQuery = await dynamicDb.send(new QueryCommand({
-        TableName: setting("TABLE_LAB_ORDERS"),
-        IndexName: 'PatientIndex',
-        KeyConditionExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const labQuery = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.labOrders, userId));
     for (const lab of (labQuery.Items || [])) {
         await dynamicDb.send(new UpdateCommand({
-            TableName: setting("TABLE_LAB_ORDERS"),
-            Key: { labOrderId: lab.labOrderId },
+            TableName: patientRowsTableName(PATIENT_ROWS_TABLES.labOrders),
+            Key: rowPrimaryKey(PATIENT_ROWS_TABLES.labOrders, lab),
             UpdateExpression: 'SET patientName = :anon, patientDob = :null, patientGender = :null, lastUpdated = :now',
-            ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':null': null, ':now': new Date().toISOString() }
+            ExpressionAttributeValues: { ':anon': ERASED_MARKER, ':null': null, ':now': new Date().toISOString() }
         }));
     }
 
 });
 await workflow.stage('referrals', async () => {
 
-    const refQuery = await dynamicDb.send(new QueryCommand({
-        TableName: setting("TABLE_REFERRALS"),
-        IndexName: 'PatientIndex',
-        KeyConditionExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const refQuery = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.referrals, userId));
     for (const ref of (refQuery.Items || [])) {
         await dynamicDb.send(new UpdateCommand({
-            TableName: setting("TABLE_REFERRALS"),
-            Key: { referralId: ref.referralId },
+            TableName: patientRowsTableName(PATIENT_ROWS_TABLES.referrals),
+            Key: rowPrimaryKey(PATIENT_ROWS_TABLES.referrals, ref),
             UpdateExpression: 'SET patientName = :anon, lastUpdated = :now',
-            ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':now': new Date().toISOString() }
+            ExpressionAttributeValues: { ':anon': ERASED_MARKER, ':now': new Date().toISOString() }
         }));
     }
 
 });
 await workflow.stage('medications', async () => {
 
-    const reconQuery = await dynamicDb.send(new QueryCommand({
-        TableName: setting("TABLE_MED_RECON"),
-        IndexName: 'PatientIndex',
-        KeyConditionExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const reconQuery = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.medicationReconciliations, userId));
     for (const recon of (reconQuery.Items || [])) {
         await dynamicDb.send(new UpdateCommand({
-            TableName: setting("TABLE_MED_RECON"),
-            Key: { reconciliationId: recon.reconciliationId },
+            TableName: patientRowsTableName(PATIENT_ROWS_TABLES.medicationReconciliations),
+            Key: rowPrimaryKey(PATIENT_ROWS_TABLES.medicationReconciliations, recon),
             UpdateExpression: 'SET patientName = :anon, lastUpdated = :now',
-            ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':now': new Date().toISOString() }
+            ExpressionAttributeValues: { ':anon': ERASED_MARKER, ':now': new Date().toISOString() }
         }));
     }
 
@@ -902,54 +1069,39 @@ await workflow.stage('ehr', async () => {
 });
 await workflow.stage('sdoh', async () => {
 
-    const sdohQuery = await dynamicDb.send(new QueryCommand({
-        TableName: setting("TABLE_SDOH"),
-        IndexName: 'patientId-index',
-        KeyConditionExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const sdohQuery = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.sdohAssessments, userId));
     const sdohItems = sdohQuery.Items || [];
     for (let i = 0; i < sdohItems.length; i += 25) {
         const batch = sdohItems.slice(i, i + 25).map((item: any) => ({
-            DeleteRequest: { Key: { assessmentId: item.assessmentId } }
+            DeleteRequest: { Key: rowPrimaryKey(PATIENT_ROWS_TABLES.sdohAssessments, item) }
         }));
-        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [setting("TABLE_SDOH")]: batch } }));
+        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [patientRowsTableName(PATIENT_ROWS_TABLES.sdohAssessments)]: batch } }));
     }
     safeLog(`[GDPR] Deleted ${sdohItems.length} SDOH assessments for patient ${userId}`);
 
 });
 await workflow.stage('eligibility', async () => {
 
-    const eligQuery = await dynamicDb.send(new QueryCommand({
-        TableName: setting("TABLE_ELIGIBILITY"),
-        IndexName: 'patientId-index',
-        KeyConditionExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const eligQuery = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.eligibilityChecks, userId));
     const eligItems = eligQuery.Items || [];
     for (let i = 0; i < eligItems.length; i += 25) {
         const batch = eligItems.slice(i, i + 25).map((item: any) => ({
-            DeleteRequest: { Key: { checkId: item.checkId } }
+            DeleteRequest: { Key: rowPrimaryKey(PATIENT_ROWS_TABLES.eligibilityChecks, item) }
         }));
-        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [setting("TABLE_ELIGIBILITY")]: batch } }));
+        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [patientRowsTableName(PATIENT_ROWS_TABLES.eligibilityChecks)]: batch } }));
     }
     safeLog(`[GDPR] Deleted ${eligItems.length} eligibility checks for patient ${userId}`);
 
 });
 await workflow.stage('prior-authorization', async () => {
 
-    const priorAuthQuery = await dynamicDb.send(new QueryCommand({
-        TableName: setting("TABLE_PRIOR_AUTH"),
-        IndexName: 'patientId-index',
-        KeyConditionExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const priorAuthQuery = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.priorAuthorizations, userId));
     const priorAuthItems = priorAuthQuery.Items || [];
     for (let i = 0; i < priorAuthItems.length; i += 25) {
         const batch = priorAuthItems.slice(i, i + 25).map((item: any) => ({
-            DeleteRequest: { Key: { authId: item.authId } }
+            DeleteRequest: { Key: rowPrimaryKey(PATIENT_ROWS_TABLES.priorAuthorizations, item) }
         }));
-        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [setting("TABLE_PRIOR_AUTH")]: batch } }));
+        await dynamicDb.send(new BatchWriteCommand({ RequestItems: { [patientRowsTableName(PATIENT_ROWS_TABLES.priorAuthorizations)]: batch } }));
     }
     safeLog(`[GDPR] Deleted ${priorAuthItems.length} prior auth records for patient ${userId}`);
 
@@ -963,8 +1115,8 @@ await workflow.stage('video-sessions', async () => {
     }));
     for (const session of (videoQuery.Items || [])) {
         await dynamicDb.send(new DeleteCommand({
-            TableName: setting("TABLE_SESSIONS"),
-            Key: { sessionId: session.sessionId }
+            TableName: patientRowsTableName(PATIENT_ROWS_TABLES.videoSessions),
+            Key: rowPrimaryKey(PATIENT_ROWS_TABLES.videoSessions, session)
         }));
     }
     safeLog(`[GDPR] Deleted ${(videoQuery.Items || []).length} video sessions for patient ${userId}`);
@@ -972,15 +1124,11 @@ await workflow.stage('video-sessions', async () => {
 });
 await workflow.stage('blue-button', async () => {
 
-    const bbQuery = await dynamicDb.send(new QueryCommand({
-        TableName: setting("TABLE_BB_CONNECTIONS"),
-        KeyConditionExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const bbQuery = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.blueButtonConnections, userId));
     for (const conn of (bbQuery.Items || [])) {
         await dynamicDb.send(new DeleteCommand({
-            TableName: setting("TABLE_BB_CONNECTIONS"),
-            Key: { patientId: conn.patientId }
+            TableName: patientRowsTableName(PATIENT_ROWS_TABLES.blueButtonConnections),
+            Key: rowPrimaryKey(PATIENT_ROWS_TABLES.blueButtonConnections, conn)
         }));
     }
     safeLog(`[GDPR] Deleted ${(bbQuery.Items || []).length} Blue Button connections for patient ${userId}`);
@@ -1004,15 +1152,11 @@ await workflow.stage('exports', async () => {
 });
 await workflow.stage('reminders', async () => {
 
-    const reminderQuery = await dynamicDb.send(new ScanCommand({
-        TableName: setting("TABLE_REMINDERS"),
-        FilterExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const reminderQuery = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.reminders, userId));
     for (const rem of (reminderQuery.Items || [])) {
         await dynamicDb.send(new DeleteCommand({
-            TableName: setting("TABLE_REMINDERS"),
-            Key: { reminderId: rem.reminderId }
+            TableName: patientRowsTableName(PATIENT_ROWS_TABLES.reminders),
+            Key: rowPrimaryKey(PATIENT_ROWS_TABLES.reminders, rem)
         }));
     }
     safeLog(`[GDPR] Deleted ${(reminderQuery.Items || []).length} reminders for patient ${userId}`);
@@ -1037,17 +1181,15 @@ await workflow.stage('hl7', async () => {
 });
 await workflow.stage('recordings', async () => {
     const storage = getRegionalS3Client(region);
-    const base = setting('RECORDING_BUCKET');
-    const bucket = region === 'EU' && !base.endsWith('-eu') ? `${base}-eu` : base;
+    const bucket = regionalBucket(setting('RECORDING_BUCKET'), region);
     const appointments = await dynamicDb.send(new QueryCommand({ TableName: setting('TABLE_APPOINTMENTS'), IndexName: 'PatientIndex', KeyConditionExpression: 'patientId = :id', ExpressionAttributeValues: { ':id': userId } }));
     for (const appointment of appointments.Items || []) await eraseS3Versions(storage, bucket, `recordings/${appointment.appointmentId}/`, config);
 });
 await workflow.stage('dicom-images', async () => {
     const storage = getRegionalS3Client(region);
-    const base = setting('BUCKET_NAME_DICOM');
-    const bucket = region === 'EU' && !base.endsWith('-eu') ? `${base}-eu` : base;
-    await eraseS3Versions(storage, bucket, `dicom/${userId}/`, config);
-    await eraseS3Versions(storage, bucket, `dicom-de-identified/${userId}/`, config);
+    const bucket = regionalBucket(setting('BUCKET_NAME_DICOM'), region);
+    // patient/: where the imaging service puts scans, previews and reports. The other two are from before it.
+    for (const folder of ['patient', 'dicom', 'dicom-de-identified']) await eraseS3Versions(storage, bucket, `${folder}/${userId}/`, config);
 });
 await workflow.stage('dicom-metadata', async () => {
 
@@ -1068,18 +1210,15 @@ await workflow.stage('dicom-metadata', async () => {
 });
 await workflow.stage('ecr', async () => {
 
-    const ecrScan = await dynamicDb.send(new ScanCommand({
-        TableName: setting("TABLE_ECR"),
-        FilterExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': userId }
-    }));
+    const ecrScan = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.ecrReports, userId));
+    const ecrTable = patientRowsTableName(PATIENT_ROWS_TABLES.ecrReports);
     for (const ecr of (ecrScan.Items || [])) {
-        await dynamicDb.send(new UpdateCommand({
-            TableName: setting("TABLE_ECR"),
-            Key: { reportId: ecr.reportId },
-            UpdateExpression: 'SET patientId = :anon, lastUpdated = :now',
-            ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':now': new Date().toISOString() }
-        }));
+        // patientId is part of this table's key, so the report moves to an anonymized key in one transaction.
+        await dynamicDb.send(new TransactWriteCommand({ TransactItems: [
+            { Put: { TableName: ecrTable, Item: { ...ecr, patientId: ERASED_MARKER, lastUpdated: new Date().toISOString() },
+                ConditionExpression: 'attribute_not_exists(reportId)' } },
+            { Delete: { TableName: ecrTable, Key: rowPrimaryKey(PATIENT_ROWS_TABLES.ecrReports, ecr) } },
+        ] }));
     }
     safeLog(`[GDPR] Anonymized ${(ecrScan.Items || []).length} eCR reports for patient ${userId}`);
 
@@ -1096,7 +1235,7 @@ await workflow.stage('elr', async () => {
             TableName: setting("TABLE_ELR"),
             Key: { reportId: elr.reportId },
             UpdateExpression: 'SET patientId = :anon, patientName = :anon, patientDob = :null, patientGender = :null, lastUpdated = :now',
-            ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':null': null, ':now': new Date().toISOString() }
+            ExpressionAttributeValues: { ':anon': ERASED_MARKER, ':null': null, ':now': new Date().toISOString() }
         }));
     }
     safeLog(`[GDPR] Anonymized ${(elrScan.Items || []).length} ELR reports for patient ${userId}`);
@@ -1141,7 +1280,7 @@ await workflow.stage('transactions', async () => {
             TableName: setting("TABLE_TRANSACTIONS"),
             Key: { billId: tx.billId },
             UpdateExpression: 'SET patientId = :anon, lastUpdated = :now',
-            ExpressionAttributeValues: { ':anon': 'ANONYMIZED_GDPR', ':now': new Date().toISOString() }
+            ExpressionAttributeValues: { ':anon': ERASED_MARKER, ':now': new Date().toISOString() }
         }));
     }
     safeLog(`[GDPR] Anonymized ${(txScan.Items || []).length} transactions for patient ${userId}`);
@@ -1149,10 +1288,17 @@ await workflow.stage('transactions', async () => {
 });
 await workflow.stage('analytics-dlq', async () => {
 
-    const regionalS3 = getRegionalS3Client(region);
+    // The analytics dead-letter store per region: DLQ_BUCKET (US) and DLQ_BUCKET_EU, both required. The value 'none'
+    // states that the region has no such store; it is recorded in the audit trail. A missing setting fails the stage.
+    // The legacy stream-to-BigQuery function (deleted Feb 2026) wrote failed prescription rows to failed-inserts/ in
+    // the US data-lake bucket; nothing writes an EU one (found 2026-12-12, T8-87; the former '<name>-eu' never existed).
     const isEU = region.toUpperCase() === 'EU';
-    const dlqBucket = setting("DLQ_BUCKET");
-    const dlqBucketName = isEU ? `${dlqBucket}-eu` : dlqBucket;
+    const dlqBucketName = setting(isEU ? 'DLQ_BUCKET_EU' : 'DLQ_BUCKET');
+    if (dlqBucketName === 'none') {
+        await writeAuditLog(userId, userId, 'GDPR_DLQ_NOT_PRESENT', 'No analytics dead-letter store configured for this region', { region });
+        return;
+    }
+    const regionalS3 = getRegionalS3Client(region);
     const hashedPatientId = createHash('sha256')
         .update(userId + requiredEnv('HIPAA_SALT')).digest('hex');
     await eraseSubjectDlqVersions(regionalS3, dlqBucketName, 'failed/', [userId, hashedPatientId], config);
@@ -1162,16 +1308,16 @@ await workflow.stage('analytics-dlq', async () => {
 await workflow.stage('biometrics', async () => {
 
     const regionalS3 = getRegionalS3Client(region);
-    const baseBucket = CONFIG.BUCKET_NAME;
-    const isEU = region.toUpperCase() === 'EU';
-    const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : baseBucket;
+    const bucketName = regionalBucket(CONFIG.BUCKET_NAME, region);
     await eraseS3Versions(regionalS3, bucketName, `patient/${userId}/`, config);
 
 });
 await workflow.stage('ehr-objects', async () => {
     const storage = getRegionalS3Client(region);
-    const bucket = setting(region === 'EU' ? 'S3_BUCKET_UPLOADS_EU' : 'S3_BUCKET_UPLOADS');
-    await eraseS3Versions(storage, bucket, `ehr/${userId}/`, config);
+    // Where the doctor service signs uploads to (ehr.controller getUploadUrl). Until 2026-12-23 only the second place was
+    // cleared, which nothing writes to any more, so every uploaded document stayed.
+    await eraseS3Versions(storage, setting(region === 'EU' ? 'EHR_BUCKET_EU' : 'EHR_BUCKET_US'), `${userId}/`, config);
+    await eraseS3Versions(storage, setting(region === 'EU' ? 'S3_BUCKET_UPLOADS_EU' : 'S3_BUCKET_UPLOADS'), `ehr/${userId}/`, config);
 });
         await workflow.stage('completion-audit', async () => {
             await writeAuditLog(userId, userId, 'ERASURE_DATA_STAGES_COMPLETE', 'Approved erasure stages complete; retained records remain subject to the reviewed retention policy', { region, requirePersistence: true });
@@ -1184,21 +1330,28 @@ await workflow.stage('ehr-objects', async () => {
                 if (error.name !== 'UserNotFoundException') throw error;
             }
         });
+        // T8-76: an assistant answer that was being written when the erasure began can be saved after its first sweep.
+        await workflow.stage('connections-after-identity', async () => { await eraseConnectionRows(); await eraseAssistantRows(); });
         await workflow.stage('profile', async () => {
             await rawDb.send(new UpdateCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { patientId: userId },
-                UpdateExpression: 'SET #s = :status, #n = :name, email = :null, avatar = :null, phone = :null, address = :null, dob = :null, #resource = :empty, preferences = :empty, fcmToken = :null, isIdentityVerified = :false',
+                UpdateExpression: 'SET #s = :status, #n = :name, email = :null, avatar = :null, phone = :null, address = :null, dob = :null, #resource = :empty, preferences = :empty, fcmToken = :null, isIdentityVerified = :false REMOVE suspendReason',
                 ConditionExpression: 'erasureOwner = :owner', ExpressionAttributeNames: { '#s': 'status', '#n': 'name', '#resource': 'resource' },
                 ExpressionAttributeValues: { ':status': 'ERASED_WITH_RETENTION', ':name': 'REMOVED', ':null': null, ':empty': {}, ':false': false, ':owner': owner } }));
         });
         await persist({ ...workflow.progress, state: 'COMPLETED' });
-        return res.json({ status: 'ERASED_WITH_RETENTION', requestId });
-    } catch {
-        return res.status(503).json({ status: 'RETRY_REQUIRED', requestId, code: 'ERASURE_INCOMPLETE' });
+        completed = true;
+    } catch (error: any) {
+        // The failed stage is recorded by the workflow; the answer below asks for a retry. Only our own codes are logged as text.
+        safeError('[GDPR] Erasure stopped', { requestId, stage: workflow.progress.failedStage, reason: /^PRIVACY_[A-Z_]+$/.test(error?.message) ? error.message : error?.name });
     } finally {
+        // Released before the answer: an instance can be paused once it has answered, and a claim left behind would
+        // refuse the retry until the lease ends.
         await rawDb.send(new UpdateCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { patientId: userId },
             UpdateExpression: 'REMOVE erasureOwner, erasureLeaseUntil', ConditionExpression: 'erasureOwner = :owner',
             ExpressionAttributeValues: { ':owner': owner } })).catch(() => {});
     }
+    if (!completed) return res.status(503).json({ status: 'RETRY_REQUIRED', requestId, code: 'ERASURE_INCOMPLETE' });
+    return res.json({ status: 'ERASED_WITH_RETENTION', requestId });
 });
 
 const erasureReviewSchema = z.object({
@@ -1210,7 +1363,10 @@ const erasureReviewSchema = z.object({
 
 export const reviewErasure = catchAsync(async (req: Request, res: Response) => {
     const identity = (req as any).user;
-    if (identity?.isAdmin !== true) return res.status(403).json({ error: 'Administrative review required' });
+    if (identity?.isAdmin !== true) {
+        await writeAuditLog(identity?.id || 'UNKNOWN', req.params.patientId || 'UNKNOWN', 'UNAUTHORIZED_ERASURE_REVIEW', 'Blocked non-administrator erasure review attempt', { region: identity?.region, ipAddress: req.ip, auditOutcome: '4' });
+        return res.status(403).json({ error: 'Administrative review required' });
+    }
     const body = erasureReviewSchema.safeParse(req.body);
     if (!body.success || !req.params.patientId) return res.status(400).json({ error: 'Invalid erasure review' });
     const config = getPrivacySettings();
@@ -1218,61 +1374,35 @@ export const reviewErasure = catchAsync(async (req: Request, res: Response) => {
     if (body.data.decision === 'APPROVED' && ['medical', 'financial', 'audit', 'consent'].some(category => !body.data.retainedCategories.includes(category as any))) {
         return res.status(400).json({ error: 'This workflow retains medical, financial, audit and consent records; review must account for every category' });
     }
+    const refused = body.data.decision === 'REFUSED';
     const approval = { ...body.data, reviewedBy: identity.id, reviewedAt: new Date().toISOString() };
     const db = getRegionalClient(identity.region);
+    const decision = { decision: body.data.decision, requestId: body.data.requestId, reasonCode: body.data.reasonCode, policyVersion: body.data.policyVersion };
+    // Write-ahead audit: the decision authorises or refuses erasure, so it is durably recorded before it can take
+    // effect. If this write fails nothing is stored; an audit entry without a stored decision is followed below.
+    await writeAuditLog(identity.id, req.params.patientId, 'ERASURE_REVIEW_SUBMITTED', 'Administrator submitted an erasure review decision', {
+        region: identity.region, ipAddress: req.ip, role: 'admin', requirePersistence: true, ...decision,
+    });
     try {
     await db.send(new UpdateCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { patientId: req.params.patientId },
-        UpdateExpression: 'SET erasureApproval = :approval, erasureReviews = list_append(if_not_exists(erasureReviews, :empty), :review)',
+        // A refusal gives the account back: whatever is booked or subscribed until a later approval must be erased too, so
+        // the next run repeats every step. Each step is safe to repeat, as a crash before its record was stored requires.
+        UpdateExpression: `SET erasureApproval = :approval, erasureReviews = list_append(if_not_exists(erasureReviews, :empty), :review)${refused ? ', erasure.#completed = :empty, erasure.#state = :waiting' : ''}`,
+        ...(refused ? { ExpressionAttributeNames: { '#completed': 'completed', '#state': 'state' } } : {}),
         ConditionExpression: 'erasure.requestId = :request AND attribute_not_exists(erasureOwner) AND (attribute_not_exists(legalHold) OR legalHold = :false)',
-        ExpressionAttributeValues: { ':approval': approval, ':empty': [], ':review': [approval], ':request': body.data.requestId, ':false': false },
+        ExpressionAttributeValues: { ':approval': approval, ':empty': [], ':review': [approval], ':request': body.data.requestId, ':false': false,
+            // An erasure that had stopped half-way would keep the doctors out of the account that was given back.
+            ...(refused ? { ':waiting': 'REVIEW_REQUIRED' } : {}) },
     }));
     } catch (error: any) {
+        await writeAuditLog(identity.id, req.params.patientId, 'ERASURE_REVIEW_NOT_APPLIED', 'Erasure review decision was not stored', {
+            region: identity.region, ipAddress: req.ip, role: 'admin', auditOutcome: '4', ...decision,
+            reason: error.name === 'ConditionalCheckFailedException' ? 'REQUEST_CHANGED_ACTIVE_OR_HELD' : 'STORE_FAILED',
+        });
         if (error.name === 'ConditionalCheckFailedException') return res.status(409).json({ error: 'Erasure request changed, is active, or is subject to a legal hold' });
         throw error;
     }
     return res.json({ status: 'REVIEW_RECORDED', decision: body.data.decision });
-});
-
-/**
- * 6. SEARCH PATIENTS (FHIR Interoperability)
- */
-export const searchPatients = catchAsync(async (req: Request, res: Response) => {
-    const user = (req as any).user;
-    const region = extractRegion(req);
-    const dynamicDb = getRegionalClient(region);
-
-    if (!user?.isDoctor) {
-        return res.status(403).json({ error: "Access Denied: Only medical practitioners can search the directory." });
-    }
-
-    // 🟢 SECURITY FIX: Manual Verification Gate (Replaces Middleware)
-    const docCheck = await dynamicDb.send(new GetCommand({
-        TableName: setting("DYNAMO_TABLE_DOCTORS"),
-        Key: { doctorId: user.id }
-    }));
-
-    if (!docCheck.Item || docCheck.Item.verificationStatus !== 'APPROVED') {
-        await writeAuditLog(user.id, "SYSTEM", "UNVERIFIED_SEARCH_ATTEMPT", "Unapproved doctor attempted to search patients", { region, ipAddress: req.ip });
-        return res.status(403).json({ error: "Compliance Block: You must be a fully verified doctor to search patient records." });
-    }
-
-    const { name } = req.query;
-
-    const command = new ScanCommand({
-        TableName: CONFIG.DYNAMO_TABLE,
-        FilterExpression: "contains(#n, :name)",
-        ExpressionAttributeNames: { "#n": "name" },
-        ExpressionAttributeValues: { ":name": name as string },
-        ProjectionExpression: "patientId, #n, email, avatar, gender, createdAt"
-    });
-
-    const result = await dynamicDb.send(command);
-
-    await writeAuditLog(user.id, "MULTIPLE", "SEARCH_PATIENT", "Database search performed", {
-        region, ipAddress: req.ip, searchCriteria: { name: name || '' }
-    });
-
-    res.json(result.Items ||[]);
 });
 
 /**
@@ -1302,35 +1432,42 @@ export const getDemographics = catchAsync(async (req: Request, res: Response) =>
         }
     }
 
-    const command = new ScanCommand({
+    const items = await allItems(dynamicDb, startKey => new ScanCommand({
         TableName: CONFIG.DYNAMO_TABLE,
         ProjectionExpression: 'dob, #r',
-        ExpressionAttributeNames: { '#r': 'role' }
-    });
-
-    const response = await dynamicDb.send(command);
-    const items = response.Items ||[];
+        ExpressionAttributeNames: { '#r': 'role' },
+        ExclusiveStartKey: startKey,
+    }));
 
     const ageGroups: Record<string, number> = { '18-30': 0, '31-50': 0, '51-70': 0, '70+': 0 };
     let patientCount = 0;
-    const currentYear = new Date().getFullYear();
+    let unreadable = 0;
 
+    // Dates of birth are KMS-encrypted at rest (T8-80): parsing the stored value gave NaN for every encrypted row.
+    // A row whose value cannot be decrypted or is not a valid date is left out of the counts and reported as unreadable.
     for (const item of items) {
-        if (item.role === 'patient' && item.dob) {
-            patientCount++;
-            try {
-                const birthYear = parseInt(item.dob.split('-')[0]);
-                const age = currentYear - birthYear;
-                if (age <= 30) ageGroups['18-30']++;
-                else if (age <= 50) ageGroups['31-50']++;
-                else if (age <= 70) ageGroups['51-70']++;
-                else ageGroups['70+']++;
-            } catch { continue; }
+        if (item.role !== 'patient' || typeof item.dob !== 'string' || !item.dob) continue;
+        let age: number | undefined;
+        try {
+            age = ageInYears((await decryptPHI({ dob: item.dob }, region)).dob);
+        } catch {
+            unreadable++;
+            continue;
         }
+        if (age === undefined) { unreadable++; continue; }
+        patientCount++;
+        if (age <= 30) ageGroups['18-30']++;
+        else if (age <= 50) ageGroups['31-50']++;
+        else if (age <= 70) ageGroups['51-70']++;
+        else ageGroups['70+']++;
+    }
+    // Every encrypted value failing means the data key is unavailable: an empty chart would be a false answer.
+    if (unreadable > 0 && patientCount === 0) {
+        return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'Demographics are temporarily unavailable.' });
     }
 
     const demographicData = Object.entries(ageGroups).map(([k, v]) => ({ name: k, value: v }));
-    res.json({ demographicData, totalPatients: patientCount });
+    res.json({ demographicData, totalPatients: patientCount, unreadablePatients: unreadable });
 });
 
 /**
@@ -1345,48 +1482,19 @@ export const getPatientById = catchAsync(async (req: Request, res: Response) => 
     const requesterId = user?.id;
     const isDoctor = user?.isDoctor;
 
-    // 🟢 SECURITY FIX: Manual Verification Gate
-    if (isDoctor) {
-        const docCheck = await dynamicDb.send(new GetCommand({
-            TableName: setting("DYNAMO_TABLE_DOCTORS"),
-            Key: { doctorId: requesterId }
-        }));
-        if (!docCheck.Item || docCheck.Item.verificationStatus !== 'APPROVED') {
-            return res.status(403).json({ error: "Compliance Block: Doctor not verified." });
-        }
-    } else {
-        const patCheck = await dynamicDb.send(new GetCommand({
-            TableName: CONFIG.DYNAMO_TABLE,
-            Key: { patientId: requesterId }
-        }));
-        if (!patCheck.Item || patCheck.Item.isIdentityVerified !== true) {
-            return res.status(403).json({ error: "Compliance Block: Patient not verified." });
-        }
-    }
-
+    // A patient reads their own record without the identity check (T8-27): a new patient has no row yet (404 lets the
+    // client register them), and an unverified one needs their own profile to reach the check.
     // 🟢 HIPAA ACCESS CONTROL: Only the Owner OR a Doctor with an active relationship
     if (requestedId !== requesterId) {
         if (!isDoctor) {
              return res.status(403).json({ error: "Unauthorized access to patient record." });
         }
 
-        // 🟢 HIPAA "Minimum Necessary" Rule: Check Clinical Relationship
-        const relationshipCheck = await dynamicDb.send(new QueryCommand({
-            TableName: setting("TABLE_APPOINTMENTS"),
-            IndexName: "PatientIndex", 
-            KeyConditionExpression: "patientId = :pid",
-            FilterExpression: "doctorId = :did AND #st <> :cancelled",
-            ExpressionAttributeNames: { "#st": "status" },
-            ExpressionAttributeValues: { 
-                ":pid": requestedId, 
-                ":did": requesterId, 
-                ":cancelled": "CANCELLED" 
-            }
-        }));
-
-        if (!relationshipCheck.Items || relationshipCheck.Items.length === 0) {
-            await writeAuditLog(requesterId, requestedId, "ILLEGAL_ACCESS_ATTEMPT", "Doctor attempted to view unassigned patient.", { region, role: 'doctor', ipAddress: req.ip });
-            return res.status(403).json({ error: "HIPAA Violation: You do not have an active clinical relationship with this patient." });
+        // The rule of the patient's other records: an approved doctor with a care link. Looking for a visit that was not
+        // cancelled let a doctor in whose only visit had been a no-show or was refunded, although the link was gone.
+        if (!await requirePatientClinicalAccess(req as any, res, requestedId)) {
+            await writeAuditLog(requesterId, requestedId, "ILLEGAL_ACCESS_ATTEMPT", "Doctor was refused a patient record.", { region, role: 'doctor', ipAddress: req.ip });
+            return;
         }
     }
 
@@ -1399,20 +1507,14 @@ export const getPatientById = catchAsync(async (req: Request, res: Response) => 
 
     // 🟢 HIPAA: Decrypt PHI fields before returning to client
     try {
-        const decrypted = await decryptPHI(
-            { name: response.Item.name, dob: response.Item.dob, phone: response.Item.phone, email: response.Item.email },
-            region
-        );
-        if (decrypted.name) response.Item.name = decrypted.name;
-        if (decrypted.dob) response.Item.dob = decrypted.dob;
-        if (decrypted.phone) response.Item.phone = decrypted.phone;
-        if (decrypted.email) response.Item.email = decrypted.email;
+        await decryptOwnFields(response.Item, region);
     } catch { return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'Protected data is temporarily unavailable.' }); }
 
-    response.Item.avatar = await signAvatarUrl(response.Item.avatar, region);
+    response.Item.avatar = await signAvatarUrl(response.Item.avatar, region, requestedId);
 
     await writeAuditLog(requesterId, requestedId, "READ_PATIENT_BY_ID", "Authorized medical record accessed", { region, role: isDoctor ? 'doctor' : 'patient' });
-    res.json(response.Item);
+    // Review 3 #1: the same row as getProfile, so the same admin ids stay internal.
+    res.json(forReader(response.Item));
 });
 
 /**
@@ -1438,15 +1540,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     const patientData = patientResponse.Item;
     // 🟢 HIPAA: Decrypt PHI fields before export
     try {
-        const decrypted = await decryptPHI({ name: patientData.name, dob: patientData.dob, phone: patientData.phone, email: patientData.email }, region);
-        if (decrypted.name)
-            patientData.name = decrypted.name;
-        if (decrypted.dob)
-            patientData.dob = decrypted.dob;
-        if (decrypted.phone)
-            patientData.phone = decrypted.phone;
-        if (decrypted.email)
-            patientData.email = decrypted.email;
+        await decryptOwnFields(patientData, region);
     }
     catch {
         throw new Error("PRIVACY_EXPORT_INCOMPLETE");
@@ -1484,7 +1578,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let carePlans: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: setting("TABLE_CARE_PLANS"), KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.carePlans, userId));
         carePlans = r.Items || [];
     }
     catch {
@@ -1492,7 +1586,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let prescriptions: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: 'mediconnect-prescriptions', IndexName: 'PatientIndex', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(new QueryCommand({ TableName: requiredResourceName('TABLE_PRESCRIPTIONS'), IndexName: 'PatientIndex', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
         prescriptions = r.Items || [];
     }
     catch {
@@ -1500,7 +1594,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let labOrders: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: setting("TABLE_LAB_ORDERS"), IndexName: 'PatientIndex', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.labOrders, userId));
         labOrders = r.Items || [];
     }
     catch {
@@ -1508,7 +1602,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let referrals: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: setting("TABLE_REFERRALS"), IndexName: 'PatientIndex', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.referrals, userId));
         referrals = r.Items || [];
     }
     catch {
@@ -1525,14 +1619,42 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     let transactions: any[] = [];
     try {
         const r = await dynamicDb.send(new ScanCommand({ TableName: setting("TABLE_TRANSACTIONS"), FilterExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
-        transactions = r.Items || [];
+        transactions = (r.Items || []).map(portableValue);
+    }
+    catch {
+        throw new Error("PRIVACY_EXPORT_INCOMPLETE");
+    }
+    // Subscriptions are retained as financial records after erasure, so access/portability must include them.
+    let subscriptions: Record<string, unknown>[] = [];
+    try {
+        const r = await dynamicDb.send(new GetCommand({ TableName: setting("TABLE_SUBSCRIPTIONS"), Key: { patientId: userId }, ConsistentRead: true }));
+        subscriptions = r.Item ? [portableValue(withoutSubscriptionAdminId(r.Item)) as Record<string, unknown>] : [];
+    }
+    catch {
+        throw new Error("PRIVACY_EXPORT_INCOMPLETE");
+    }
+    // T4-3: the health assistant's conversations and usage, and the audit history of actions on this patient's data
+    // (what happened, when and by whom; the free-text details stay internal).
+    let chatbotSessions: Record<string, unknown>[] = [], chatbotUsage: Record<string, unknown>[] = [], auditHistory: Record<string, unknown>[] = [];
+    try {
+        chatbotSessions = (await allItems(dynamicDb, startKey => patientRowsCommand(PATIENT_ROWS_TABLES.chatbotSessions, userId, { startKey })))
+            .filter(row => row.patientId === userId).map(row => portableValue(row) as Record<string, unknown>);
+        chatbotUsage = (await allItems(dynamicDb, startKey => patientRowsCommand(PATIENT_ROWS_TABLES.chatbotUsage, userId, { startKey })))
+            .map(row => portableValue(row) as Record<string, unknown>);
+        auditHistory = (await allItems(dynamicDb, startKey => new ScanCommand({ TableName: requiredResourceName('TABLE_AUDIT'),
+            FilterExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId },
+            ProjectionExpression: 'logId, #ts, actorId, #action, #region', ExpressionAttributeNames: { '#ts': 'timestamp', '#action': 'action', '#region': 'region' },
+            ExclusiveStartKey: startKey })))
+            // Phase 4 review #7: who acted is shown as a label (the patient themself, or staff), never a staff id.
+            .map(({ actorId, ...entry }): Record<string, unknown> => ({ ...entry, actor: actorId === userId ? 'SELF' : 'STAFF' }))
+            .sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)));
     }
     catch {
         throw new Error("PRIVACY_EXPORT_INCOMPLETE");
     }
     let reconciliations: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: setting("TABLE_MED_RECON"), IndexName: 'PatientIndex', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.medicationReconciliations, userId));
         reconciliations = r.Items || [];
     }
     catch {
@@ -1548,7 +1670,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let sdohAssessments: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: setting("TABLE_SDOH"), IndexName: 'patientId-index', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.sdohAssessments, userId));
         sdohAssessments = r.Items || [];
     }
     catch {
@@ -1564,7 +1686,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let eligibilityChecks: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: setting("TABLE_ELIGIBILITY"), IndexName: 'patientId-index', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.eligibilityChecks, userId));
         eligibilityChecks = r.Items || [];
     }
     catch {
@@ -1572,7 +1694,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let priorAuths: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: setting("TABLE_PRIOR_AUTH"), IndexName: 'patientId-index', KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.priorAuthorizations, userId));
         priorAuths = r.Items || [];
     }
     catch {
@@ -1622,7 +1744,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let bluebuttonConnections: any[] = [];
     try {
-        const r = await dynamicDb.send(new QueryCommand({ TableName: setting("TABLE_BB_CONNECTIONS"), KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.blueButtonConnections, userId));
         bluebuttonConnections = r.Items || [];
     }
     catch {
@@ -1630,7 +1752,7 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let reminders: any[] = [];
     try {
-        const r = await dynamicDb.send(new ScanCommand({ TableName: setting("TABLE_REMINDERS"), FilterExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.reminders, userId));
         reminders = r.Items || [];
     }
     catch {
@@ -1646,15 +1768,16 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     }
     let mpiLinks: any[] = [];
     try {
-        const r = await dynamicDb.send(new ScanCommand({ TableName: setting("TABLE_MPI"), FilterExpression: 'sourcePatientId = :pid OR targetPatientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
-        mpiLinks = r.Items || [];
+        const r = await dynamicDb.send(new ScanCommand({ TableName: patientRowsTableName(PATIENT_ROWS_TABLES.mpiLinks), FilterExpression: 'sourcePatientId = :pid OR targetPatientId = :pid', ExpressionAttributeValues: { ':pid': userId }, ConsistentRead: true }));
+        // Review 5: a link row names the staff member (doctor or administrator) who made it; not exported.
+        mpiLinks = (r.Items || []).map((link: Record<string, any>) => { const copy = { ...link }; delete copy.linkedBy; return copy; });
     }
     catch {
         throw new Error("PRIVACY_EXPORT_INCOMPLETE");
     }
     let ecrReports: any[] = [];
     try {
-        const r = await dynamicDb.send(new ScanCommand({ TableName: setting("TABLE_ECR"), FilterExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId } }));
+        const r = await dynamicDb.send(patientRowsCommand(PATIENT_ROWS_TABLES.ecrReports, userId));
         ecrReports = r.Items || [];
     }
     catch {
@@ -1682,12 +1805,11 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     // EHR document download URLs
     for (const hr of healthRecords) {
         try {
-            if (hr.s3Key || hr.recordId) {
+            if (hr.s3Key) {
                 const ehrBucket = isEUExport
                     ? (setting("EHR_BUCKET_EU"))
                     : (setting("EHR_BUCKET_US"));
-                const key = hr.s3Key || `ehr/${userId}/${hr.recordId}`;
-                const url = await getSignedUrl(regionalS3Export, new GetObjectCommand({ Bucket: ehrBucket, Key: key }), { expiresIn: 3600 });
+                const url = await getSignedUrl(regionalS3Export, new GetObjectCommand({ Bucket: ehrBucket, Key: hr.s3Key }), { expiresIn: 3600 });
                 hr.downloadUrl = url;
             }
         }
@@ -1698,14 +1820,10 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
     // DICOM study download URLs
     for (const ds of dicomStudies) {
         try {
-            if (ds.s3Key || ds.studyInstanceUID) {
-                const dicomBucket = isEUExport
-                    ? (setting("BUCKET_NAME_DICOM_EU"))
-                    : (setting("BUCKET_NAME_DICOM"));
-                const key = ds.s3Key || `dicom/${userId}/${ds.studyInstanceUID}`;
-                const url = await getSignedUrl(regionalS3Export, new GetObjectCommand({ Bucket: dicomBucket, Key: key }), { expiresIn: 3600 });
-                ds.downloadUrl = url;
-            }
+            // The imaging service lists the files of a study in s3Keys; older rows name one file, or none.
+            const keys: string[] = ds.s3Keys?.length ? ds.s3Keys : ds.s3Key ? [ds.s3Key] : [];
+            const Bucket = regionalBucket(setting('BUCKET_NAME_DICOM'), region);
+            ds.downloadUrls = await Promise.all(keys.map(Key => getSignedUrl(regionalS3Export, new GetObjectCommand({ Bucket, Key }), { expiresIn: 3600 })));
         }
         catch {
             throw new Error("PRIVACY_EXPORT_INCOMPLETE");
@@ -1746,8 +1864,19 @@ export const exportPatientData = catchAsync(async (req: Request, res: Response) 
         throw new Error('PRIVACY_EXPORT_INCOMPLETE');
     }
 
+    // T8-80: appointment and prescription names and the stored FHIR resource are ciphertext at rest.
+    let exportedAppointments: any[], exportedPrescriptions: any[];
+    try {
+        patientData.resource = await decryptFields(patientData.resource, ENCRYPTED_EXPORT_FIELDS.patientResource, region);
+        exportedAppointments = await decryptFields(appointments, ENCRYPTED_EXPORT_FIELDS.appointment, region);
+        exportedPrescriptions = await decryptFields(prescriptions, ENCRYPTED_EXPORT_FIELDS.prescription, region);
+        chatHistory = await decryptFields(chatHistory, ENCRYPTED_EXPORT_FIELDS.chatMessage, region);
+    }
+    catch {
+        throw new Error("PRIVACY_EXPORT_INCOMPLETE");
+    }
     // Build FHIR Bundle for data portability
-    const exportBundle = createPortabilityBundle({ patient: patientData, appointments, vitals, allergies, immunizations, carePlans, prescriptions, labOrders, referrals, consentLedger, transactions, reconciliations, chatHistory, sdohAssessments, healthRecords, eligibilityChecks, priorAuths, emergencyAccessLogs, graphData, videoSessions, bluebuttonConnections, reminders, hl7Messages, mpiLinks, ecrReports, elrReports, dicomStudies, symptomLogs, bigqueryVitals });
+    const exportBundle = createPortabilityBundle({ patient: withoutAdminIds(patientData), appointments: exportedAppointments, vitals, allergies, immunizations, carePlans, prescriptions: exportedPrescriptions, labOrders, referrals, consentLedger, transactions, subscriptions, reconciliations, chatHistory, chatbotSessions, chatbotUsage, auditHistory, sdohAssessments, healthRecords, eligibilityChecks, priorAuths, emergencyAccessLogs, graphData, videoSessions, bluebuttonConnections, reminders, hl7Messages, mpiLinks, ecrReports, elrReports, dicomStudies, symptomLogs, bigqueryVitals });
 await writeAuditLog(userId, userId, "GDPR_DATA_EXPORT", "Patient exported personal data", { region, ipAddress: req.ip, requirePersistence: true });
     // SOC 2 P1: Mark exported data with integrity hash
     const exportHash = createHash('sha256').update(JSON.stringify(exportBundle)).digest('hex');

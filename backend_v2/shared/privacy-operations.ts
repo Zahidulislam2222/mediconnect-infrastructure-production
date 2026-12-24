@@ -108,6 +108,14 @@ export interface ErasureProgress {
 
 export class ErasureWorkflow {
   constructor(public progress: ErasureProgress, private persist: (value: ErasureProgress) => Promise<void>) {}
+  /** Checked on every run, also when an earlier run got further: it is never noted as completed. */
+  async check(name: string, operation: () => Promise<void>) {
+    try { await operation(); } catch (error) {
+      this.progress = { ...this.progress, state: 'RETRY_REQUIRED', failedStage: name };
+      await this.persist(this.progress);
+      throw error;
+    }
+  }
   async stage(name: string, operation: () => Promise<void>) {
     if (this.progress.completed.includes(name)) return;
     try {

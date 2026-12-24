@@ -23,5 +23,21 @@
         "booking-service"
       ]
     }
+  },
+  {
+    "name": "keep-phase3-release-20261012",
+    "action": {
+      "type": "Keep"
+    },
+    "condition": {
+      "tagState": "tagged",
+      "tagPrefixes": [
+        "phase3-release-20261012"
+      ],
+      "packageNamePrefixes": [
+        "booking-service",
+        "doctor-service"
+      ]
+    }
   }
 ]

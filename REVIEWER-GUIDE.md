@@ -1,6 +1,6 @@
 # MediConnect reviewer guide
 
-Reviewed 2026-10-13. Start with the [platform documentation index](docs/README.md) and [release acceptance ledger](docs/RELEASE-STATUS.md).
+Reviewed 2026-12-23. Start with the [platform documentation index](docs/README.md) and [release acceptance ledger](docs/RELEASE-STATUS.md).
 
 The website, CMS, regional backend and knowledge service have independent repositories and release evidence. A scoped deployment or passing source test does not establish end-to-end service activation. The public website is available at [mediconnect.zahidul-islam.com](https://mediconnect.zahidul-islam.com); account, payment and clinical activation remain separate acceptance boundaries.
 

@@ -7,13 +7,17 @@ import { requestJurisdiction } from '../../../../shared/region-context';
 import { Request, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { PutCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
+import { allItems } from '../../../../shared/patient-data-tables';
 import { getRegionalClient } from '../../../../shared/aws-config';
 import { writeAuditLog } from '../../../../shared/audit';
+import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
 import { safeError } from '../../../../shared/logger';
 import { validateUSCore } from '../../../../shared/us-core-profiles';
 import { setting } from '../../../../shared/settings';
 
 const TABLE = setting("TABLE_ELR");
+/** Reports in one list answer. */
+const MAX_LISTED = 50;
 
 const extractRegion = (req: Request): string => requestJurisdiction(req);
 
@@ -159,6 +163,8 @@ export const createELR = async (req: Request, res: Response) => {
         if (!patientId || !testLoinc || !resultValue) {
             return res.status(400).json({ error: 'patientId, testLoinc, and resultValue are required' });
         }
+        // The doctor role alone is not enough: only an approved doctor who treats this patient may file a result.
+        if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
 
         // Look up test info
         const testInfo = REPORTABLE_LAB_TESTS.find(t => t.loinc === testLoinc);
@@ -272,7 +278,6 @@ export const listELRs = async (req: Request, res: Response) => {
 
         const params: any = {
             TableName: TABLE,
-            Limit: 50,
         };
 
         if (filterParts.length > 0) {
@@ -280,11 +285,12 @@ export const listELRs = async (req: Request, res: Response) => {
             params.ExpressionAttributeValues = values;
         }
 
-        const { Items = [] } = await db.send(new ScanCommand(params));
+        // Every page is read: a Limit is applied before the filter and would hide reports. The newest ones are returned.
+        const Items = await allItems(db, ExclusiveStartKey => new ScanCommand({ ...params, ExclusiveStartKey }));
 
         const sorted = Items.sort((a: any, b: any) =>
             new Date(b.reportDate).getTime() - new Date(a.reportDate).getTime()
-        );
+        ).slice(0, MAX_LISTED);
 
         res.json({
             total: sorted.length,

@@ -1,5 +1,6 @@
 // S2 (memory/safe-followups-acceptance-20260925.md): booking-service refuses to start without its cancellation settings,
 // instead of failing every check-in (claim TTL) or silently queueing every refund for manual review (page bound).
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -38,7 +39,7 @@ for (const name of ['CANCELLATION_CLAIM_TTL_SECONDS', 'CANCELLATION_REFUND_MAX_P
   }
 }
 
-for (const name of ['TABLE_PATIENTS', 'TABLE_TRANSACTIONS']) {
+for (const name of ['TABLE_PATIENTS', 'TABLE_TRANSACTIONS', 'TABLE_SUBSCRIPTIONS']) {
   for (const [label, value] of [['missing', undefined], ['blank', ' '], ['invalid resource name', 'test/table']]) {
     test(`startup is refused when ${name} is ${label}`, () => {
       withSetting(name, value, () => assert.throws(() => validateStartupSettings(), error =>

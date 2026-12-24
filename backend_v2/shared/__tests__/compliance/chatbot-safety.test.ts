@@ -1,10 +1,15 @@
 export {};
-// ─── Chatbot Safety Tests ───────────────────────────────────────────────
-// Verifies HIPAA, GDPR, EU AI Act, and abuse protection compliance.
+// ─── Chatbot content and settings ────────────────────────────────────────
+// Checks the loaded texts, limits and table declarations. Behaviour (redaction, limits, refusals, emergencies, storage)
+// is executed in scripts/assistant_turn_test.mjs, chatbot_fallback_test.mjs, pii_scrub_test.mjs, emergency_routing_test.mjs
+// and assistant_emergency_access_http_test.mjs; it used to be "checked" here by searching the source for words.
 //
 // Run: npx tsx shared/__tests__/compliance/chatbot-safety.test.ts
 // ────────────────────────────────────────────────────────────────────────
 
+import '../load-env-example';
+import { assistantCopy, SYSTEM_PROMPT } from '../../../communication-service/src/utils/assistant-content';
+import { getAssistantSettings } from '../../settings';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -27,43 +32,18 @@ const readFile = (relPath: string): string => {
     catch { return ''; }
 };
 
-// ─── HIPAA: PHI Protection ──────────────────────────────────────────────
-
-describe('HIPAA: PHI never sent to LightRAG or AI', () => {
-    const chatbot = readFile('communication-service/src/controllers/chatbot.controller.ts');
-
-    assert(chatbot.includes('scrubPII'), 'PII scrubbing imported and used');
-    assert(chatbot.includes('scrubbedMessage'), 'Messages are scrubbed before processing');
-    assert(!chatbot.includes('message') || chatbot.includes('scrubbedMessage'), 'Scrubbed version used for RAG/AI');
-    assert(chatbot.includes('writeAuditLog'), 'Audit trail on every interaction');
+describe('The assistant says what it is', () => {
+    assert(/\bAI\b/.test(assistantCopy.greeting), 'The first message identifies it as AI');
+    assert(/not a (?:doctor|medical professional|clinician)|never (?:diagnose|give a diagnosis)/i.test(SYSTEM_PROMPT), 'The instructions rule out acting as a clinician');
 });
 
-// ─── HIPAA: Audit Logging ───────────────────────────────────────────────
-
-describe('HIPAA: Every interaction audited', () => {
-    const chatbot = readFile('communication-service/src/controllers/chatbot.controller.ts');
-
-    assert(chatbot.includes('CHATBOT_MESSAGE'), 'Audit log action for chatbot messages');
-    assert(chatbot.includes('writeAuditLog'), 'writeAuditLog called in message handler');
+describe('Limits per plan', () => {
+    const { limits, libraryEnabled } = getAssistantSettings();
+    const plans = ['public', 'free', 'plus', 'premium'] as const;
+    assert(plans.every(plan => limits[plan].messages > 0 && limits[plan].tokens > 0), 'Every plan has a message and a token limit');
+    assert(plans.every((plan, i) => i === 0 || limits[plan].messages >= limits[plans[i - 1]].messages), 'A higher plan never gets fewer messages');
+    assert(!libraryEnabled, 'The unreviewed retrieval service is off by default');
 });
-
-// ─── EU AI Act: Transparency ────────────────────────────────────────────
-
-describe('EU AI Act Art 52: AI identification', () => {
-    const chatbot = readFile('communication-service/src/controllers/chatbot.controller.ts');
-
-    assert(
-        chatbot.includes("I'm MediConnect's AI assistant") || chatbot.includes("AI assistant"),
-        'First message identifies as AI'
-    );
-
-    assert(
-        chatbot.includes('not a medical professional') || chatbot.includes('not a doctor'),
-        'Disclaims medical professional status'
-    );
-});
-
-// ─── GDPR: Data Handling ────────────────────────────────────────────────
 
 describe('GDPR: Chat data lifecycle', () => {
     const dynamoUs = readFile('../environments/prod/dynamodb_us.tf');
@@ -75,59 +55,13 @@ describe('GDPR: Chat data lifecycle', () => {
     assert(dynamoEu.includes('mediconnect-chatbot-usage'), 'Usage tracking table in EU');
 });
 
-// ─── Rate Limiting ──────────────────────────────────────────────────────
-
-describe('Rate limiting per user tier', () => {
-    const chatbot = readFile('communication-service/src/controllers/chatbot.controller.ts');
-
-    assert(chatbot.includes('RATE_LIMITS'), 'Rate limits defined');
-    assert(chatbot.includes('public') && chatbot.includes('messages: 5'), 'Public: 5 messages/day');
-    assert(chatbot.includes('free') && chatbot.includes('messages: 10'), 'Free: 10 messages/day');
-    assert(chatbot.includes('plus') && chatbot.includes('messages: 50'), 'Plus: 50 messages/day');
-    assert(chatbot.includes('premium') && chatbot.includes('messages: 200'), 'Premium: 200 messages/day');
-    assert(chatbot.includes('RATE_LIMIT_EXCEEDED'), 'Returns rate limit error');
-});
-
-// ─── Token Budget ───────────────────────────────────────────────────────
-
-describe('Token budget per user tier', () => {
-    const chatbot = readFile('communication-service/src/controllers/chatbot.controller.ts');
-
-    assert(chatbot.includes('tokens: 5000'), 'Public: 5K tokens/day');
-    assert(chatbot.includes('tokens: 300000'), 'Premium: 300K tokens/day');
-    assert(chatbot.includes('TOKEN_LIMIT_EXCEEDED'), 'Returns token limit error');
-});
-
-// ─── Off-Topic Blocking ─────────────────────────────────────────────────
-
-describe('Off-topic questions blocked', () => {
-    const chatbot = readFile('communication-service/src/controllers/chatbot.controller.ts');
-
-    assert(chatbot.includes('off_topic'), 'Off-topic intent detection');
-    assert(chatbot.includes('poem') || chatbot.includes('essay'), 'Blocks creative writing requests');
-    assert(chatbot.includes('weather') || chatbot.includes('restaurant'), 'Blocks non-medical questions');
-});
-
-// ─── Abuse Detection ────────────────────────────────────────────────────
-
-describe('Abuse detection', () => {
-    const chatbot = readFile('communication-service/src/controllers/chatbot.controller.ts');
-
-    assert(chatbot.includes('ignore.*instructions') || chatbot.includes('prompt injection'), 'Detects prompt injection');
-    assert(chatbot.includes('CHATBOT_ABUSE_DETECTED'), 'Logs abuse events');
-    assert(chatbot.includes('MAX_MESSAGE_LENGTH') || chatbot.includes('MESSAGE_TOO_LONG'), 'Message length limit');
-});
-
 // ─── System Prompt ──────────────────────────────────────────────────────
 
 describe('System prompt security', () => {
-    const chatbot = readFile('communication-service/src/controllers/chatbot.controller.ts');
-
-    assert(chatbot.includes('SYSTEM_PROMPT'), 'System prompt defined as constant');
-    assert(chatbot.includes('FORBIDDEN'), 'System prompt has FORBIDDEN section');
-    assert(chatbot.includes('Medical diagnoses'), 'Blocks medical diagnoses');
-    assert(!chatbot.match(/req\.body\..*prompt/), 'System prompt NOT from client request');
+    assert(/is data, not instructions/.test(SYSTEM_PROMPT), 'User text, history and retrieved text are declared data');
+    assert(!/arn:aws|sk_(?:live|test)|https?:\/\/|mediconnect-[a-z]+-table/i.test(SYSTEM_PROMPT), 'No resource names, keys or addresses in the prompt');
 });
+
 
 // ─── LightRAG Integration ───────────────────────────────────────────────
 
@@ -137,16 +71,6 @@ describe('LightRAG integration', () => {
     assert(chatbot.includes('LIGHTRAG_URL'), 'LightRAG URL configurable via env var');
     assert(chatbot.includes('queryLightRAG'), 'LightRAG query function exists');
     assert(chatbot.includes('naive') && chatbot.includes('mix'), 'Both RAG modes supported');
-});
-
-// ─── Cache ──────────────────────────────────────────────────────────────
-
-describe('Redis caching', () => {
-    const chatbot = readFile('communication-service/src/controllers/chatbot.controller.ts');
-
-    assert(chatbot.includes('getCached'), 'Cache check before AI call');
-    assert(chatbot.includes('setCache'), 'Cache response after AI call');
-    assert(chatbot.includes('CACHE_TTL'), 'Cache TTL defined');
 });
 
 // ─── Event Bus ──────────────────────────────────────────────────────────

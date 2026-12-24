@@ -6,11 +6,12 @@ import { QueryCommand, GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import Stripe from "stripe";
 import { writeAuditLog } from '../../../shared/audit';
 import { logger, safeError } from '../../../shared/logger';
-import { GoogleAuth } from "google-auth-library";
+import { loadAnalyticsRow } from '../../../shared/analytics-sink';
 import { createHash, randomUUID } from 'crypto';
 import { z } from 'zod';
 import { requiredEnv, requiredResourceName, setting, getBillingSettings } from '../../../shared/settings';
-import { PAYABLE_BILL_STATUSES } from '../../../shared/billing-status';
+import { isCollectedFee, PAYABLE_BILL_STATUSES } from '../../../shared/billing-status';
+import { allItems } from '../../../shared/patient-data-tables';
 
 const HIPAA_SALT = requiredEnv('HIPAA_SALT');
 
@@ -22,22 +23,23 @@ interface AuthRequest extends Request {
 // 🟢 GDPR: Extract legal jurisdiction from headers
 export const extractRegion = (req: Request): string => requestJurisdiction(req);
 
+/** Entries in one billing answer. */
+const BILLING_PAGE_SIZE = 50;
+/** Clients send back the lastEvaluatedKey object they were given, as JSON, sometimes encoded twice. */
+function pageCursor(startKey: unknown): string | undefined {
+    try { return JSON.parse(decodeURIComponent(String(startKey))).billId; } catch { return undefined; }
+}
+
 // 1. Fetch Billing History & Balance
 export const getPatientBilling = async (req: Request, res: Response) => {
     try {
         const region = extractRegion(req);
         const regionalDb = getRegionalClient(region);
+        const { minorUnitScale } = getBillingSettings();
 
-        const { patientId, startKey } = req.query;
+        const { patientId, startKey, referenceId } = req.query;
         const authReq = req as AuthRequest;
         const requesterId = authReq.user?.sub || authReq.user?.id;
-
-        let exclusiveStartKey: any = undefined;
-        if (startKey) {
-            try {
-                exclusiveStartKey = JSON.parse(decodeURIComponent(startKey as string));
-            } catch (e) { safeError("Malformed startKey ignored"); }
-        }
 
         // 🟢 IDOR PROTECTION: Only the patient themselves can view these financial records
         if (requesterId && requesterId !== patientId) {
@@ -45,36 +47,39 @@ export const getPatientBilling = async (req: Request, res: Response) => {
             return res.status(403).json({ message: "Unauthorized access to billing records." });
         }
 
-        // 🟢 CORRECT QUERY: Use PatientIndex and properly handle the patientId
-        const command = new QueryCommand({
+        // The index has no sort key, so one page is an arbitrary part of the ledger: the balance and the order need every row.
+        const ledger = (await allItems(regionalDb, ExclusiveStartKey => new QueryCommand({
             TableName: requiredResourceName("TABLE_TRANSACTIONS"),
             IndexName: "PatientIndex",
             KeyConditionExpression: "patientId = :pid",
             ExpressionAttributeValues: { ":pid": patientId },
-            ScanIndexForward: false,
-            Limit: 50, 
-            ExclusiveStartKey: exclusiveStartKey 
-        });
+            ExclusiveStartKey,
+        }))).sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')) || String(a.billId).localeCompare(String(b.billId)));
 
-        const response = await regionalDb.send(command);
-        const transactions = response.Items || [];
+        // What /billing/pay would accept.
+        const outstandingBalance = ledger
+            .filter(t => PAYABLE_BILL_STATUSES.includes(t.status) && t.reviewReason === undefined && Number(t.amount) > 0)
+            .reduce((sum, t) => sum + Math.round(Number(t.amount) * minorUnitScale), 0) / minorUnitScale;
 
-        // 🟢 CORRECT CALCULATION: Summing the transactions returned
-        const outstandingBalance = transactions
-            .filter(t => t.status === 'PENDING' || t.status === 'DUE' || t.status === 'UNPAID')
-            .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+        const listed = referenceId ? ledger.filter(t => t.referenceId === referenceId) : ledger;
+        const from = startKey ? listed.findIndex(t => t.billId === pageCursor(startKey)) + 1 : 0;
+        if (startKey && from === 0) return res.status(400).json({ code: "INVALID_CURSOR", message: "This page of the billing list is no longer available. Please reload the list." });
+        // The bills of one prescription are never cut: a caller must see all of them to know which one is payable.
+        const transactions = referenceId ? listed.slice(from) : listed.slice(from, from + BILLING_PAGE_SIZE);
+        const more = from + transactions.length < listed.length;
 
         await writeAuditLog(requesterId || "SYSTEM", String(patientId), "READ_BILLING", "Viewed billing history", { region, ipAddress: req.ip });
 
-        res.status(200).json({ 
-            transactions, 
-            outstandingBalance, 
+        res.status(200).json({
+            transactions,
+            outstandingBalance,
             currency: "USD",
-            lastEvaluatedKey: response.LastEvaluatedKey 
+            lastEvaluatedKey: more ? { billId: transactions[transactions.length - 1].billId } : undefined,
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: error.message });
+        safeError('[BILLING] Request failed', error);
+        res.status(500).json({ error: 'The billing request failed' });
     }
 };
 
@@ -217,7 +222,7 @@ export const getDoctorAnalytics = async (req: Request, res: Response) => {
             exclusiveStartKey = response.LastEvaluatedKey;
         } while (exclusiveStartKey);
 
-        const doctorSpecificTxs = allTxs.filter(t => t.type === 'BOOKING_FEE' || t.type === 'REFUND');
+        const doctorSpecificTxs = allTxs.filter(t => isCollectedFee(t) || t.type === 'REFUND');
         const netRevenue = doctorSpecificTxs.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
 
         const feesCount = doctorSpecificTxs.filter(t => t.type === 'BOOKING_FEE').length;
@@ -253,90 +258,66 @@ export const getDoctorAnalytics = async (req: Request, res: Response) => {
     }
 };
 
-// 🟢 GDPR FIX: Push revenue data to regional BigQuery
-export const pushRevenueToBigQuery = async (txData: any, region: string) => {
+/** A finite number for a FLOAT column, or undefined (the column is nullable) when the source value is not numeric. */
+const analyticsNumber = (value: unknown): number | undefined => {
+    const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+    return typeof parsed === 'number' && Number.isFinite(parsed) ? parsed : undefined;
+};
+
+const eventTimestamp = (value: unknown): string => {
+    const parsed = typeof value === 'string' ? Date.parse(value) : NaN;
+    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : new Date().toISOString();
+};
+
+// GDPR: revenue analytics go to the caller's regional dataset through a free load job (owner plan M4).
+/**
+ * Load one revenue event. Best-effort by default (a failure is logged); with required: true the call waits until
+ * BigQuery reports the load job done (bounded polls) and rethrows any failure, so a webhook that is the only source of
+ * the row (refunds, T3-4) answers 5xx and Stripe redelivers it.
+ */
+export const pushRevenueToBigQuery = async (txData: any, region: string, options: { required?: boolean } = {}) => {
     try {
-        const auth = new GoogleAuth({
-            scopes:['https://www.googleapis.com/auth/cloud-platform']
-        });
-        
-        const client = await auth.getClient();
-        const accessToken = (await client.getAccessToken()).token;
-        const projectId = await auth.getProjectId();
-
-        const dataset = region.toUpperCase() === 'EU' ? "mediconnect_analytics_eu" : "mediconnect_analytics";
-        
-        const url = `https://bigquery.googleapis.com/bigquery/v2/projects/${projectId}/datasets/${dataset}/tables/analytics_revenue/insertAll`;
-
-        const response = await fetch(url, {
-            method: "POST",
-            headers: { 
-                "Authorization": `Bearer ${accessToken}`,
-                "Content-Type": "application/json" 
-            }, 
-            body: JSON.stringify({
-                kind: "bigquery#tableDataInsertAllRequest",
-                rows:[{
-                    json: {
-                        transaction_id: txData.billId,
-                        patient_id: txData.patientId ? createHash('sha256').update(txData.patientId + HIPAA_SALT).digest('hex') : 'UNKNOWN',
-                        doctor_id: txData.doctorId,
-                        amount: txData.amount,
-                        currency: "USD",
-                        status: txData.status || "PAID",
-                        timestamp: new Date().toISOString()
-                    }
-                }]
-            })
-        });
-        if (!response.ok) {
-            logger.error("[BILLING] BigQuery rejected revenue insert", { statusCode: response.status });
-        } else {
-            logger.info("[BILLING] BigQuery revenue stream insert succeeded");
-        }
+        const status = txData.status || "PAID";
+        const amount = analyticsNumber(txData.amount);
+        // Bill, status, amount and ledger type identify the event. The booking capture (type BOOKING_FEE) and the
+        // payment webhook (no type) report the same payment, so both count as PAYMENT; disputes, their resolution and
+        // refunds keep their own type, so a dispute won (status PAID again) is not mistaken for the original payment.
+        const ledgerType = !txData.type || txData.type === 'BOOKING_FEE' ? 'PAYMENT' : String(txData.type);
+        // eventRef separates repeated events with the same amount (e.g. two equal partial refunds, T3-4 review).
+        const eventKey = JSON.stringify(['revenue', txData.billId, status, amount ?? null, ledgerType, ...(txData.eventRef ? [String(txData.eventRef)] : [])]);
+        const result = await loadAnalyticsRow('analytics_revenue', {
+            transaction_id: txData.billId,
+            patient_id: txData.patientId ? createHash('sha256').update(txData.patientId + HIPAA_SALT).digest('hex') : 'UNKNOWN',
+            doctor_id: txData.doctorId,
+            amount,
+            currency: getBillingSettings().currency.toUpperCase(),
+            status,
+            // A row loaded late (outbox, T3-4 review 3) keeps the time the event was recorded, not the load time.
+            timestamp: eventTimestamp(txData.timestamp),
+        }, region, { eventKey, waitForCompletion: options.required === true });
+        logger.info("[BILLING] BigQuery revenue load", result);
     } catch (e: any) {
-        logger.error("[BILLING] BigQuery revenue sync failed", { error: e.message });
+        logger.error("[BILLING] BigQuery revenue load failed", { error: e.message });
+        if (options.required) throw e;
     }
 };
 
 export const pushAppointmentToBigQuery = async (aptData: any, region: string) => {
     try {
-        const auth = new GoogleAuth({ scopes:['https://www.googleapis.com/auth/cloud-platform'] });
-        const client = await auth.getClient();
-        const accessToken = (await client.getAccessToken()).token;
-        const projectId = await auth.getProjectId();
-
-        const dataset = region.toUpperCase() === 'EU' ? "mediconnect_analytics_eu" : "mediconnect_analytics";
-        const url = `https://bigquery.googleapis.com/bigquery/v2/projects/${projectId}/datasets/${dataset}/tables/appointments_stream/insertAll`;
-
-        const safePatientId = aptData.patientId === "ANONYMIZED_GDPR" 
-            ? "ANONYMIZED_GDPR" 
+        const safePatientId = aptData.patientId === "ANONYMIZED_GDPR"
+            ? "ANONYMIZED_GDPR"
             : createHash('sha256').update(aptData.patientId + HIPAA_SALT).digest('hex');
-
-        const response = await fetch(url, {
-            method: "POST",
-            headers: { "Authorization": `Bearer ${accessToken}`, "Content-Type": "application/json" }, 
-            body: JSON.stringify({
-                kind: "bigquery#tableDataInsertAllRequest",
-                rows:[{
-                    json: {
-                        appointment_id: aptData.appointmentId,
-                        doctor_id: aptData.doctorId,
-                        patient_id: safePatientId,
-                        timestamp: new Date().toISOString(),
-                        specialization: aptData.specialization || "General", 
-                        status: aptData.status || "CONFIRMED",             
-                        notes: aptData.reason || "N/A",                  
-                        cost: aptData.amountPaid || 50.0 
-                    }
-                }]
-            })
-        });
-
-        if (!response.ok) {
-            logger.error("[BILLING] BigQuery rejected appointment insert", { statusCode: response.status });
-        } else {
-            logger.info("[BILLING] BigQuery appointment stream insert succeeded");
-        }
-    } catch (e: any) { logger.error("[BILLING] BigQuery appointment stream failed", { error: e.message }); }
+        const status = aptData.status || "CONFIRMED";
+        const result = await loadAnalyticsRow('appointments_stream', {
+            appointment_id: aptData.appointmentId,
+            doctor_id: aptData.doctorId,
+            patient_id: safePatientId,
+            timestamp: new Date().toISOString(),
+            specialization: aptData.specialization || "General",
+            status,
+            notes: aptData.reason || "N/A",
+            cost: analyticsNumber(aptData.amountPaid),
+        }, region, { eventKey: randomUUID() }); // status changes may repeat; no natural event id, so no dedupe (as before)
+        logger.info("[BILLING] BigQuery appointment load", result);
+    } catch (e: any) { logger.error("[BILLING] BigQuery appointment load failed", { error: e.message }); }
 };

@@ -60,6 +60,15 @@ function grepFile(filePath, pattern) {
     return matches;
 }
 
+// Write-path checks look at service code only: test scripts build synthetic requests and assert on them.
+function sourceFiles(files) {
+    return files.filter(f => !/[\\/](scripts|__tests__)[\\/]/.test(f));
+}
+
+function isCommentLine(text) {
+    return text.startsWith('//') || text.startsWith('*') || text.startsWith('/*');
+}
+
 function grepAll(files, pattern) {
     return files.flatMap(f => grepFile(f, pattern));
 }
@@ -207,8 +216,17 @@ function discoverBigQueryWriters(files) {
         }
     }
 
-    // Also find inline BigQuery insertAll calls (not via push functions)
-    const inlineBQ = grepAll(files, 'bigquery.*insertAll|tableDataInsertAllRequest');
+    // Streaming inserts are billed per byte; analytics must use free load jobs (owner plan M4, 2026-12-04).
+    const streaming = grepAll(sourceFiles(files), 'insertAll|tableDataInsertAllRequest|\\.table\\([^)]*\\)\\.insert\\(')
+        .filter(m => !isCommentLine(m.text));
+    if (streaming.length > 0) {
+        streaming.forEach(m => fail('BigQuery free writes', `streaming insert at ${relativePath(m.file)}:${m.line} (use loadAnalyticsRow)`));
+    } else {
+        pass('BigQuery free writes', 'no streaming inserts; analytics use load jobs');
+    }
+
+    // Also find inline BigQuery writes (not via push functions)
+    const inlineBQ = grepAll(files, 'loadAnalyticsRows?\\(');
     const nonFunctionBQ = inlineBQ.filter(m =>
         !pushFunctions.some(fn => m.text.includes(fn))
     );
@@ -489,7 +507,8 @@ function checkBigQueryHashing(files) {
     console.log('\n━━━ CHECK 6: BigQuery PatientId Hashing Consistency ━━━');
 
     // Find all BigQuery write sites and check if patientId is hashed nearby
-    const bqWrites = grepAll(files, 'tableDataInsertAllRequest|insertAll|bigquery.*rows');
+    const bqWrites = grepAll(sourceFiles(files), 'tableDataInsertAllRequest|insertAll|bigquery.*rows|loadAnalyticsRows?\\(')
+        .filter(m => !isCommentLine(m.text));
     const pushFunctions = grepAll(files, 'push(Revenue|Appointment|Vital|To)BigQuery|logDoctorOnboarding');
 
     // For each BQ write location, check if createHash/sha256/HIPAA_SALT appears in the function
@@ -558,21 +577,20 @@ function checkPhiSymmetry(files) {
         }
     }
 
-    // Check for phi:kms: prefix in API responses (leak check)
-    // Exclude: kms-crypto.ts (definition), test files, and decrypt guard patterns (.startsWith('phi:kms:'))
-    const prefixLeaks = grepAll(files, 'phi:kms:');
+    // Check for hard-coded ciphertext prefixes (leak check). Readers must use isPhiCiphertext() from kms-crypto.ts,
+    // because a guard written for one format silently skips the other (fresh review, 2026-12-04).
+    // Exclude: kms-crypto.ts (definition), test files and this checker.
+    const prefixLeaks = ['phi:kms:', 'phi:aes1:'].flatMap(prefix => grepAll(files, prefix));
     const nonCryptoLeaks = prefixLeaks.filter(m =>
         !m.file.includes('kms-crypto') &&
         !m.file.includes('test') &&
-        !m.file.includes('verify_data_integrity') &&
-        !m.text.includes('startsWith') && // Decrypt guards that check prefix then call decryptPHI
-        !m.text.includes('isEncrypted')
+        !m.file.includes('verify_data_integrity')
     );
     if (nonCryptoLeaks.length > 0) {
-        warn('PHI Prefix Leak', `"phi:kms:" string found in ${nonCryptoLeaks.length} non-crypto/non-guard files — verify not exposed to client`);
+        warn('PHI Prefix Leak', `ciphertext prefix found in ${nonCryptoLeaks.length} non-crypto files — use isPhiCiphertext() and verify nothing is exposed to clients`);
         nonCryptoLeaks.forEach(m => console.log(`    ${relativePath(m.file)}:${m.line}: ${m.text.substring(0, 80)}`));
     } else {
-        pass('PHI Prefix Leak', 'No "phi:kms:" references outside of crypto/guards/tests');
+        pass('PHI Prefix Leak', 'No ciphertext prefix references outside of crypto/tests');
     }
 }
 

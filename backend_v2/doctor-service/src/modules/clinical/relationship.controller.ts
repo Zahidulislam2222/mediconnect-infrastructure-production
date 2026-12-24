@@ -4,10 +4,12 @@ import { QueryCommand } from "@aws-sdk/lib-dynamodb";
 // 🟢 ARCHITECTURE FIX: Use Shared Factory (Prevents Region Lock & Socket Exhaustion)
 import { getRegionalClient } from '../../../../shared/aws-config';
 import { writeAuditLog } from '../../../../shared/audit';
-import { decryptPHI } from '../../../../shared/kms-crypto';
+import { decryptPHI, isPhiCiphertext } from '../../../../shared/kms-crypto';
 import { safeError } from '../../../../shared/logger';
+import { setting } from '../../../../shared/settings';
+import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
 
-const TABLE_GRAPH = "mediconnect-graph-data";
+const TABLE_GRAPH = setting("TABLE_GRAPH");
 
 // 🟢 COMPILER FIX: Safely extract region string
 const extractRegion = (req: Request): string => requestJurisdiction(req);
@@ -29,13 +31,13 @@ export const getRelationships = async (req: Request, res: Response) => {
             entityId = `PATIENT#${authUser.sub}`;
         }
 
-        const isDoctor = authUser['cognito:groups']?.some((g: string) => g.toLowerCase().includes('doctor'));
-
-        // 🟢 SECURITY CHECK: IDOR Prevention
-        const isSearchingOwnSelf = entityId === `PATIENT#${authUser.sub}`;
-        if (!isDoctor && !isSearchingOwnSelf) {
-            await writeAuditLog(authUser.sub, entityId, "UNAUTHORIZED_GRAPH_ACCESS", "Blocked attempt to view care network", { region: userRegion, ipAddress: req.ip });
-            return res.status(403).json({ error: "Access Denied: You can only view your own care network." });
+        // A care network names the patient's doctors and medicines, so it follows the rule of the patient's other records:
+        // the patient, or an approved doctor who treats them. Networks of doctors (their patients) are not served here.
+        const patientId = typeof entityId === 'string' ? /^PATIENT#(.+)$/.exec(entityId)?.[1] : undefined;
+        if (!patientId) return res.status(400).json({ error: "Invalid entityId" });
+        if (!await requirePatientClinicalAccess(req as any, res, patientId)) {
+            await writeAuditLog(authUser.sub, patientId, "UNAUTHORIZED_GRAPH_ACCESS", "Blocked attempt to view care network", { region: userRegion, ipAddress: req.ip });
+            return;
         }
 
         const command = new QueryCommand({
@@ -50,11 +52,11 @@ export const getRelationships = async (req: Request, res: Response) => {
         // Decrypt encrypted PHI names from graph-data
         for (const item of rawItems) {
             try {
-                if (item.doctorName && item.doctorName.startsWith('phi:kms:')) {
+                if (isPhiCiphertext(item.doctorName)) {
                     const decrypted = await decryptPHI({ doctorName: item.doctorName }, userRegion);
                     item.doctorName = decrypted.doctorName || item.doctorName;
                 }
-                if (item.patientName && item.patientName.startsWith('phi:kms:')) {
+                if (isPhiCiphertext(item.patientName)) {
                     const decrypted = await decryptPHI({ patientName: item.patientName }, userRegion);
                     item.patientName = decrypted.patientName || item.patientName;
                 }

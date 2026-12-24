@@ -8,6 +8,7 @@ import {
     getPrescriptions,
     updatePrescription,
     requestRefill,
+    denyRefill,
     generateQR,
     fulfillPrescription,
     cancelPrescription,
@@ -28,7 +29,7 @@ import { createLabOrder, getLabOrders, getLabOrder, submitLabResults, getLabTest
 import { createReferral, getPatientReferrals, getIncomingReferrals, updateReferral, getReferralSpecialties } from "./referral.controller";
 import { performReconciliation, getReconciliationHistory, getReconciliation, getDrugClasses } from "./med-reconciliation.controller";
 import { requestEmergencyAccess, getActiveOverrides, revokeEmergencyAccess, getEmergencyReasons, emergencyAccessMiddleware } from "../../../../shared/emergency-access";
-import { authMiddleware, patientOwnedPharmacyAuthMiddleware } from "../../middleware/auth.middleware";
+import { authMiddleware, patientOwnedPharmacyAuthMiddleware, patientRecordsAuthMiddleware } from "../../middleware/auth.middleware";
 import { writeAuditLog } from "../../../../shared/audit";
 
 const router = Router();
@@ -69,6 +70,11 @@ const RequestRefillBody = z.object({
     patientId: z.string().optional(),
 });
 
+// T3-12: the prescriber declines a refill awaiting payment; the handler checks prescriber, status and bill.
+const DenyRefillBody = z.object({
+    prescriptionId: z.string().trim().min(1, 'Prescription ID is required').max(128),
+});
+
 const GenerateQRBody = z.object({
     prescriptionId: z.string().min(1, 'Prescription ID is required'),
 });
@@ -80,12 +86,23 @@ const FulfillPrescriptionBody = z.object({
     ),
 });
 
+// Every field the handler reads must be listed: validate() replaces req.body with the parsed object, so unlisted keys
+// (s3Key, note, recordIdToDelete...) used to be dropped and those actions silently failed (T8-45 review 2).
 const HandleEhrActionBody = z.object({
-    action: z.string().min(1, 'Action is required'),
-    patientId: z.string().min(1, 'Patient ID is required'),
+    action: z.enum(['list_records', 'add_clinical_note', 'save_record_metadata', 'delete_record', 'request_upload', 'get_view_url']),
+    // Optional only for get_view_url, which takes the patient from the file key; the handler requires it otherwise.
+    patientId: z.string().min(1).max(128).optional(),
+    s3Key: z.string().min(1).max(1024).optional(),
+    description: z.string().max(2000).optional(),
+    note: z.string().max(20000).optional(),
+    title: z.string().max(500).optional(),
+    recordIdToDelete: z.string().min(1).max(128).optional(),
+    icd10Code: z.string().max(32).optional(),
+    icd10Display: z.string().max(500).optional(),
     recordId: z.string().optional(),
     fileName: z.string().optional(),
     fileType: z.string().optional(),
+    fileSize: z.unknown().optional(), // judged in getUploadUrl (413), which was never given it (D-18)
     diagnosis: z.string().optional(),
     notes: z.string().optional(),
     icdCode: z.string().optional(),
@@ -111,11 +128,11 @@ const CreateELRBody = z.object({
 });
 
 const InvokeCDSHookBody = z.object({
-    context: z.record(z.any()).refine(
+    context: z.record(z.string(), z.any()).refine(
         (val) => Object.keys(val).length > 0,
         { message: 'context object is required and must not be empty' }
     ),
-    prefetch: z.record(z.any()).optional(),
+    prefetch: z.record(z.string(), z.any()).optional(),
 });
 
 const CreateLabOrderBody = z.object({
@@ -198,9 +215,9 @@ const RequestEmergencyAccessBody = z.object({
 
 // Frontend Compatibility: Handle BOTH Singular and Plural routes
 router.post("/prescription", authMiddleware, validate({ body: CreatePrescriptionBody }), createPrescription);
-router.get("/prescription", authMiddleware, emergencyAccessMiddleware, getPrescriptions);
+router.get("/prescription", authMiddleware, getPrescriptions);
 router.post("/prescriptions", authMiddleware, validate({ body: CreatePrescriptionBody }), createPrescription);
-router.get("/prescriptions", authMiddleware, emergencyAccessMiddleware, getPrescriptions);
+router.get("/prescriptions", authMiddleware, getPrescriptions);
 
 // Status Updates (Approve/Reject/Cancel)
 router.put("/prescription", authMiddleware, validate({ body: UpdatePrescriptionBody }), updatePrescription);
@@ -214,6 +231,8 @@ router.post("/prescriptions/check-interactions", authMiddleware, validate({ body
 
 // Pharmacy Actions
 router.post("/pharmacy/request-refill", patientOwnedPharmacyAuthMiddleware, validate({ body: RequestRefillBody }), requestRefill);
+// Clinicians only: authMiddleware refuses patient writes; denyRefill then requires the approved prescriber.
+router.post("/pharmacy/deny-refill", authMiddleware, validate({ body: DenyRefillBody }), denyRefill);
 router.post("/pharmacy/generate-qr", patientOwnedPharmacyAuthMiddleware, validate({ body: GenerateQRBody }), generateQR);
 router.post("/pharmacy/fulfill", authMiddleware, validate({ body: FulfillPrescriptionBody }), fulfillPrescription);
 
@@ -244,8 +263,8 @@ router.get("/terminology/snomed/:conceptId/children", authMiddleware, getSNOMEDC
 // 5. EHR & RELATIONSHIPS
 // =============================================================================
 router.get("/ehr/:patientId/scans", authMiddleware, emergencyAccessMiddleware, getPatientScans);
-router.post("/ehr", authMiddleware, validate({ body: HandleEhrActionBody }), handleEhrAction);
-router.get("/relationships", authMiddleware, emergencyAccessMiddleware, getRelationships);
+router.post("/ehr", patientRecordsAuthMiddleware, validate({ body: HandleEhrActionBody }), handleEhrAction);
+router.get("/relationships", authMiddleware, getRelationships);
 
 // =============================================================================
 // 6. DEA NUMBER VALIDATION

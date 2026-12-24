@@ -13,7 +13,7 @@ const packageSource = JSON.parse(fs.readFileSync(path.join(root, 'patient-servic
 let passed = 0;
 function check(condition: unknown, description: string) { assert.ok(condition, description); passed++; }
 
-const stages = ['appointments', 'analytics', 'chat', 'graph', 'reverse-graph', 'prescriptions', 'mpi', 'allergies', 'immunizations', 'care-plans', 'labs', 'referrals', 'medications', 'vitals', 'ehr', 'sdoh', 'eligibility', 'prior-authorization', 'video-sessions', 'blue-button', 'exports', 'reminders', 'hl7', 'recordings', 'dicom-images', 'dicom-metadata', 'ecr', 'elr', 'transactions', 'analytics-dlq', 'biometrics', 'ehr-objects', 'completion-audit', 'identity', 'profile'];
+const stages = ['appointments', 'analytics', 'chat', 'chatbot', 'graph', 'reverse-graph', 'prescriptions', 'mpi', 'allergies', 'immunizations', 'care-plans', 'labs', 'referrals', 'medications', 'vitals', 'ehr', 'sdoh', 'eligibility', 'prior-authorization', 'video-sessions', 'blue-button', 'exports', 'reminders', 'hl7', 'recordings', 'dicom-images', 'dicom-metadata', 'ecr', 'elr', 'transactions', 'analytics-dlq', 'biometrics', 'ehr-objects', 'completion-audit', 'identity', 'profile'];
 for (const stage of stages) check(body.includes(`workflow.stage('${stage}'`), `Missing durable erasure stage: ${stage}`);
 check(body.includes('completePrivacyClient(rawDb, config)'), 'All erasure database reads/writes use complete pagination/batch boundary');
 check(operations.includes('LastEvaluatedKey') && operations.includes('UnprocessedItems'), 'Pagination and unfinished writes must be handled');

@@ -1,6 +1,6 @@
 import { readFhirPatient } from '../../../shared/fhir-patient';
 import { resolveAuthRegion } from '../../../shared/region-context';
-import { Router, Request, Response } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
 import { getRegionalClient } from '../../../shared/aws-config';
 import { ScanCommand, GetCommand } from "@aws-sdk/lib-dynamodb";
 import {
@@ -12,7 +12,6 @@ import {
     deleteProfile,
     reviewErasure,
     getPatientById,
-    searchPatients,
     exportPatientData
 } from '../controllers/patient.controller';
 import { uploadDicom } from '../modules/clinical/imaging.controller';
@@ -20,7 +19,9 @@ import multer from 'multer';
 
 // 🟢 BOTH MIDDLEWARES IMPORTED HERE
 import { authMiddleware, requireMFA } from '../middleware/auth.middleware';
-import { requireIdentityVerification } from '../middleware/verification.middleware';
+import { requireOpenAccount, requireIdentityVerification } from '../middleware/verification.middleware';
+import { createPaidCheckLimiter } from '../../../shared/record-limiter';
+import { ownExportLimiter, requirePatientAccount } from '../middleware/self-service-privacy';
 import { writeAuditLog } from '../../../shared/audit';
 import { getConsent, updateConsent, withdrawConsent } from '../modules/gdpr/consent.controller';
 import { getCoverage } from '../modules/fhir/coverage.controller';
@@ -66,6 +67,7 @@ const StartExportQuery = z.object({ _type: z.string().optional(), _since: z.stri
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024 } });
 
 const router = Router();
+const paidCheckLimiter = createPaidCheckLimiter('patient:paid-check');
 const patientFromPath = patientClinicalAccess(req => req.params.patientId);
 const patientFromBody = patientClinicalAccess(req => req.body?.patientId);
 
@@ -161,9 +163,12 @@ router.post('/privacy/erasure/:patientId/resume', requireMFA, (req, res, next) =
 // ==========================================
 // 🟢 FIX #10: Zod validation on mutation routes
 router.post(['/register-patient', '/'], validate({ body: CreatePatientBody }), createPatient);
-router.post('/patients/:id/verify-identity', validate({ body: VerifyIdentityBody }), verifyIdentity);
+router.post('/patients/:id/verify-identity', paidCheckLimiter, validate({ body: VerifyIdentityBody }), verifyIdentity);
 router.get(['/register-patient', '/me'], getProfile);
-router.get('/me/export', requireIdentityVerification, exportPatientData);
+// T8-28: access, portability and erasure requests (GDPR Art. 15/17/20) need only the authenticated account. Photo-ID
+// verification is a clinical-feature gate; it must not block a person from getting or erasing their own data.
+router.get('/me/export', requirePatientAccount, ownExportLimiter, exportPatientData);
+router.delete('/me', requirePatientAccount, deleteProfile);
 
 // GDPR Consent Management (Art. 7)
 router.get('/me/consent', getConsent);
@@ -181,15 +186,17 @@ router.get(['/patients/:id', '/:id'], getPatientById);
 // ==========================================
 router.post('/upload-scan', requireIdentityVerification, upload.single('dicom'), uploadDicom);
 router.get('/stats/demographics', getDemographics);
-router.get('/search', searchPatients); 
-router.delete('/me', requireIdentityVerification, deleteProfile);
 router.put(['/patients/:id', '/:id'], requireIdentityVerification, validate({ body: UpdateProfileBody }), updateProfile);
 
 // ==========================================
 // 🔗 5. HL7 v2.x INTEGRATION LAYER
 // ==========================================
-router.post('/hl7/receive', validate({ body: ReceiveHL7Body }), receiveHL7Message);
-router.get('/hl7/messages', getHL7Messages);
+// For routes about every patient at once (HL7 interface, population export, patient search): no care relationship can
+// limit them, and the doctor role is given at sign-up, before approval. No page or partner uses them yet.
+const requireAdministrator = (req: Request, res: Response, next: NextFunction) =>
+    (req as any).user?.isAdmin === true ? next() : res.status(403).json({ error: 'Administrative access required' });
+router.post('/hl7/receive', requireAdministrator, validate({ body: ReceiveHL7Body }), receiveHL7Message);
+router.get('/hl7/messages', requireAdministrator, getHL7Messages);
 router.get('/hl7/supported', getSupportedTypes);
 
 // ==========================================
@@ -226,10 +233,10 @@ router.put('/immunizations/:patientId/:immunizationId', patientFromPath, validat
 // ==========================================
 // 📦 10. BULK FHIR $export
 // ==========================================
-router.post('/fhir/\\$export', validate({ query: StartExportQuery }), startBulkExport);
-router.get('/fhir/\\$export-poll/:exportId', pollBulkExport);
-router.get('/fhir/\\$export-download/:exportId/:resourceType', downloadExportFile);
-router.get('/fhir/export-jobs', listExportJobs);
+router.post('/fhir/\\$export', requireAdministrator, validate({ query: StartExportQuery }), startBulkExport);
+router.get('/fhir/\\$export-poll/:exportId', requireAdministrator, pollBulkExport);
+router.get('/fhir/\\$export-download/:exportId/:resourceType', requireAdministrator, downloadExportFile);
+router.get('/fhir/export-jobs', requireAdministrator, listExportJobs);
 
 // ==========================================
 // 🏘️ 11. SDOH (Social Determinants of Health)
@@ -243,10 +250,10 @@ router.get('/sdoh/observations/:patientId', patientFromPath, getSDOHObservations
 // ==========================================
 // 🔗 12. MASTER PATIENT INDEX (MPI)
 // ==========================================
-router.post('/mpi/search', validate({ body: SearchMPIBody }), searchMPI);
-router.post('/mpi/link', validate({ body: LinkPatientsBody }), linkPatients);
+router.post('/mpi/search', requireAdministrator, validate({ body: SearchMPIBody }), searchMPI);
+router.post('/mpi/link', requireAdministrator, validate({ body: LinkPatientsBody }), linkPatients);
 router.get('/mpi/links/:patientId', patientFromPath, getPatientLinks);
-router.get('/mpi/duplicates', scanDuplicates);
+router.get('/mpi/duplicates', requireAdministrator, scanDuplicates);
 
 // ==========================================
 // 📋 13. CARE PLANS (FHIR CarePlan)
@@ -260,8 +267,9 @@ router.put('/care-plans/:carePlanId', validate({ body: UpdateCarePlanBody }), up
 // ==========================================
 // 🔵 14. BLUE BUTTON 2.0 (CMS)
 // ==========================================
-router.get('/bluebutton/authorize', startBlueButtonAuth);
-router.get('/bluebutton/callback', handleBlueButtonCallback);
+// Reads by method, but they link a new account.
+router.get('/bluebutton/authorize', requireOpenAccount, startBlueButtonAuth);
+router.get('/bluebutton/callback', requireOpenAccount, handleBlueButtonCallback);
 router.get('/bluebutton/patient/:patientId', getBlueButtonPatient);
 router.get('/bluebutton/eob/:patientId', getBlueButtonEOB);
 router.get('/bluebutton/coverage/:patientId', getBlueButtonCoverage);

@@ -1,0 +1,57 @@
+{
+  "note": "Words for medicines and illnesses in English, German, French and Spanish, lower case without accents. The scrubber keeps text with them, the answer checks look for them. A word list for safety checks, no formulary and no medical source. `endings` are of generic names (INN stems).",
+  "endings": [
+    "olol", "pril", "sartan", "statin", "statine", "statina", "azole", "azol", "cillin", "cilline", "cilina", "mycin", "mycine", "micina", "floxacin", "floxacine", "floxacino", "azepam", "zolam",
+    "dipine", "dipin", "dipino", "tiapine", "gliptin", "gliptine", "gliptina", "gliflozin", "glutide", "glutid", "parin", "parine", "parina", "xaban", "otidine", "nitidine", "metidine", "setron", "triptan", "prazole",
+    "prazol", "profen", "profene", "profeno", "fenac", "buterol", "meterol", "moterol", "nisolone", "nisolon", "nisolona", "metasone", "metason", "metasona", "cortisone", "cortison", "cortisona", "lukast", "formin", "formine", "formina", "thyroxine", "thyroxin", "tiroxina",
+    "oxetine", "oxetin", "oxetina", "tadine", "tadin", "tadina", "tirizine", "tirizin", "cycline", "cyclin", "ciclina", "thiazide", "tiazida", "semide", "semid", "semida", "glargine", "lispro",
+    "codone", "codeine", "codein", "codeina"
+  ],
+  "salts": [
+    "succinate", "tartrate", "besylate", "besilate", "maleate", "mesylate", "fumarate", "hydrochloride", "hydrobromide", "propionate", "furoate", "citrate", "sulfate", "sulphate", "phosphate",
+    "acetate", "bisulfate", "gluconate", "succinat", "tartrat", "besilat", "maleat", "hydrochlorid", "propionat", "clavulanate", "potassium", "sodium", "magnesium", "calcium"
+  ],
+  "forms": [
+    "turbohaler", "turbuhaler", "evohaler", "accuhaler", "diskus", "diskhaler", "respimat", "handihaler", "nexthaler", "autohaler", "easyhaler", "ellipta", "novolizer", "inhaler", "solostar",
+    "flexpen", "kwikpen", "flextouch"
+  ],
+  "names": [
+    "co-codamol", "ibuprofen", "ibuprofene", "ibuprofeno", "paracetamol", "acetaminophen", "aspirin", "aspirins", "aspirine", "aspirina", "aspirinas", "naproxen", "diclofenac", "nurofen", "advil", "tylenol",
+    "doliprane", "dafalgan", "efferalgan", "antibiotic", "antibiotics", "antibiotika", "antibiotikum", "antibiotique", "antibiotiques", "antibiotico", "antibioticos", "amoxicillin", "penicillin",
+    "insulin", "insuline", "insulina", "metformin", "warfarin", "marcumar", "statins", "statin", "sertraline", "fluoxetine", "citalopram", "escitalopram", "venlafaxine", "mirtazapine", "xanax",
+    "valium", "prozac", "zoloft", "ativan", "ritalin", "adderall", "antihistamine", "antihistamines", "antihistaminika", "antihistaminique", "antihistaminiques", "antihistaminico",
+    "antihistaminicos", "painkiller", "painkillers", "schmerzmittel", "antidouleur", "antidouleurs", "analgesico", "analgesicos", "antidepressant", "antidepressants", "antidepressiva",
+    "antidepresseurs", "antidepresivos", "beta blocker", "beta blockers", "betablocker", "blood thinner", "blood thinners", "blutverdunner", "anticoagulants", "anticoagulantes", "cortisone",
+    "cortison", "cortisona", "steroids", "prednisone", "prednisolone", "hydrocortisone", "melatonin", "morphine", "morphin", "morfina", "tramadol", "oxycodone", "codeine", "gabapentin",
+    "pregabalin", "lithium", "digoxin", "amlodipine", "lisinopril", "metoprolol", "losartan", "omeprazole", "levothyroxine", "cetirizine", "loratadine", "benadryl", "salbutamol", "albuterol",
+    "ventolin", "symbicort", "seretide", "advair", "flovent", "pulmicort", "spiriva", "lantus", "humalog", "novorapid", "ozempic", "wegovy", "mounjaro", "trulicity", "jardiance", "januvia",
+    "eliquis", "xarelto", "plavix", "lipitor", "crestor", "nexium", "synthroid", "viagra", "cialis", "clopidogrel", "clonazepam", "lorazepam", "diazepam", "fluticasone", "budesonide",
+    "montelukast", "azithromycin", "doxycycline"
+  ],
+  "illnesses": [
+    "flu", "influenza", "grippe", "gripe", "cold", "erkaltung", "rhume", "resfriado", "covid", "coronavirus", "infection", "infections", "infektion", "entzundung", "infeccion", "inflammation",
+    "inflamacion", "pneumonia", "lungenentzundung", "pneumonie", "neumonia", "bronchitis", "bronchite", "asthma", "asthme", "asma", "migraine", "migraines", "migrane", "migrana", "cancer", "krebs",
+    "tumor", "tumour", "tumeur", "diabetes", "diabete", "hypertension", "bluthochdruck", "hipertension", "eczema", "ekzem", "eccema", "psoriasis", "shingles", "gurtelrose", "zona", "herpes",
+    "appendicitis", "blinddarmentzundung", "appendicite", "apendicitis", "fracture", "fractures", "broken bone", "bruch", "knochenbruch", "fraktur", "fractura", "sprain", "verstauchung", "entorse",
+    "esguince", "allergy", "allergie", "alergia", "allergic reaction", "anxiety", "anxiety disorder", "panic attack", "panikattacke", "crise d'angoisse", "crisis de ansiedad", "depression",
+    "depresion", "heart attack", "herzinfarkt", "crise cardiaque", "infarctus", "infarto", "stroke", "schlaganfall", "avc", "ictus", "sepsis", "meningitis", "meningite", "gastritis", "gastro",
+    "gastroenteritis", "food poisoning", "lebensmittelvergiftung", "reflux", "ulcer", "geschwur", "ulcere", "ulcera", "hernia", "hernie", "angina", "arthritis", "arthrose", "arthrite", "artritis",
+    "arthrosis", "gout", "gicht", "goutte", "gota", "anaemia", "anemia", "anamie", "anemie", "blood clot", "thrombosis", "thrombose", "trombosis", "embolism", "kidney stones", "kidney stone",
+    "nierensteine", "calculs renaux", "gallstones", "gallensteine", "uti", "urinary tract infection", "blasenentzundung", "cystite", "cistitis", "tonsillitis", "mandelentzundung", "angine",
+    "amigdalitis", "sinusitis", "sinusite", "conjunctivitis", "bindehautentzundung", "conjonctivite", "conjuntivitis", "chickenpox", "windpocken", "varicelle", "varicela", "measles", "masern",
+    "rougeole", "sarampion", "dementia", "demenz", "epilepsy", "epilepsie", "epilepsia", "concussion", "gehirnerschutterung", "commotion", "conmocion", "fungal infection", "pilzinfektion",
+    "mycose", "hongos", "virus", "viral infection", "bacterial infection", "tuberculosis", "tuberkulose", "tuberculose", "edema", "oedema", "effusion", "nodule", "lesion", "mass", "melanoma",
+    "melanom", "carcinoma", "karzinom", "lymphoma", "cirrhosis", "hepatitis", "pancreatitis", "burnout", "adhd", "adhs", "autism", "bipolar disorder", "pulled muscle", "muscle strain", "hives", "nesselsucht", "urticaire", "urticaria", "muskelkater", "courbature", "contractura", "otite", "gastrite", "bronquitis", "tendinite", "arthritide", "laryngite", "pharyngite", "sciatica", "ischias", "sciatique", "ciatica", "tendonitis", "arrhythmia", "vertigo", "ibs"
+  ],
+  "complaints": [
+    "pain", "pains", "ache", "aches", "hurt", "hurts", "sore", "rash", "cough", "fever", "headache", "headaches", "nausea", "dizzy", "dizziness", "itchy", "itching", "swelling", "swollen", "wound",
+    "injury", "symptom", "symptoms", "illness", "disease", "sick", "allergies", "skin problems", "skin problem", "blood pressure", "blood sugar", "pregnant", "pregnancy", "mental health",
+    "medicine", "medicines", "medication", "medications", "tablet", "tablets", "pills", "vaccine", "vaccines", "schmerz", "schmerzen", "ruckenschmerzen", "kopfschmerzen", "bauchschmerzen",
+    "halsschmerzen", "brustschmerzen", "husten", "fieber", "ausschlag", "ubelkeit", "schwindel", "schwindelig", "juckreiz", "wunde", "verletzung", "beschwerden", "krankheit", "krank", "blutdruck",
+    "blutzucker", "schwanger", "schwangerschaft", "medikament", "medikamente", "tabletten", "impfung", "douleur", "douleurs", "toux", "fievre", "eruption", "nausees", "vertige", "vertiges",
+    "demangeaisons", "plaie", "blessure", "symptome", "symptomes", "maladie", "malade", "mal de tete", "mal de dos", "mal au dos", "mal a la tete", "mal au ventre", "tension arterielle",
+    "glycemie", "enceinte", "grossesse", "medicament", "medicaments", "vaccin", "dolor", "dolores", "duele", "tos", "fiebre", "erupcion", "nauseas", "mareo", "mareos", "picazon", "comezon",
+    "herida", "lesion", "sintoma", "sintomas", "enfermedad", "enfermo", "enferma", "presion arterial", "azucar en sangre", "embarazada", "embarazo", "medicamento", "medicamentos", "pastillas",
+    "vacuna"
+  ]
+}

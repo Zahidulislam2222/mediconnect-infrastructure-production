@@ -1,6 +1,6 @@
 # Platform architecture
 
-Reviewed 2026-10-13. Delivery state is recorded in [release status](RELEASE-STATUS.md); the cell architecture in [scalability](SCALABILITY.md) is a future deployment design.
+Reviewed 2026-12-23. Delivery state is recorded in [release status](RELEASE-STATUS.md); the cell architecture in [scalability](SCALABILITY.md) is a future deployment design.
 
 ## Product and roles
 

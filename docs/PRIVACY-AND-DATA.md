@@ -1,6 +1,6 @@
 # Privacy and data lifecycle
 
-Reviewed 2026-10-13. [Release status](RELEASE-STATUS.md) defines the accepted public scope. This is the platform data-handling specification; the operator's public privacy notice must reflect the services actually activated.
+Reviewed 2026-12-23. [Release status](RELEASE-STATUS.md) defines the accepted public scope. This is the platform data-handling specification; the operator's public privacy notice must reflect the services actually activated.
 
 ## Data boundaries
 
@@ -34,11 +34,13 @@ Before live personal-data processing, approve a schedule per data class and juri
 
 Rights handling must verify identity with proportionate checks, locate data across stores/processors, enforce scope, provide accessible responses, log the decision safely and meet applicable deadlines. Exports need ownership checks, encryption/access expiry and integrity verification. Deletion must cover derived indexes, embeddings, caches and downstream processors, with backup handling and legal holds documented. Test the entire flow and processor acknowledgements before claiming completion.
 
+An approved erasure of a patient starts at the earliest `PRIVACY_UPLOAD_SETTLE_SECONDS` after the approval, so that a file whose upload began before it cannot stay behind; from the approval on, no new upload link is given out. The treating doctors can read the records until the erasure starts; it does not start by itself, the person asks for it again. It also stops while a failed refund is still owed to the person; as long as nothing but the membership has ended, the doctors can still read. The export links the stored scans themselves; the small previews made from them are left out, because they hold nothing else.
+
 ## Cookies and browser requests
 
 Inventory scripts, requests, storage and cookies for each public and authenticated route. Permit only approved essential behavior by default; obtain and honor other choices where required. Test initial navigation, reload, withdrawal and region/device variants. Content security policy is a control, not proof that no injection or attempted tracking occurs.
 
-The current live external-request acceptance remains open because browser responses still produced analytics requests after a host-specific configuration change was reported. Keep that acceptance open until a fresh browser network trace demonstrates the intended policy. See [release status](RELEASE-STATUS.md).
+The live public pages passed a browser network trace on 2026-12-04: no analytics request was sent. Repeat the trace after each website release and after changes at the delivery network.
 
 ## Verification and ownership
 

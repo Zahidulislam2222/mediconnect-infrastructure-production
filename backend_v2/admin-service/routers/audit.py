@@ -5,22 +5,55 @@ HIPAA compliance: Provides read-only access to audit logs.
 Only admin users can view audit trails.
 """
 
+import heapq
+import json
 import logging
 from typing import Dict, Any, Optional
 from fastapi import APIRouter, Depends, Query, HTTPException
 from boto3.dynamodb.conditions import Attr
 
-from middleware.auth import require_admin
+from middleware.auth import admin_region, require_admin
 from utils.dynamo import get_table, TABLE_AUDIT
 from utils.audit import write_audit_log
 
 logger = logging.getLogger("admin-audit")
 router = APIRouter()
 
+# The table has a random key and no index by time, so the newest entries are found by reading it. One page is up to 1 MB.
+# Beyond this many pages the answer says it is incomplete; before that an index by time is needed (TASKS.md).
+MAX_PAGES = 300
+
+
+def _position(item: Dict[str, Any]) -> tuple[str, str]:
+    return str(item.get("timestamp", "")), str(item.get("logId", ""))
+
+
+def _newest(table, limit: int, condition=None, before: Optional[tuple[str, str]] = None) -> tuple[list[Dict[str, Any]], bool, bool]:
+    """The newest matching entries, whether older ones exist, and whether the whole table was read."""
+    query = {"FilterExpression": condition} if condition is not None else {}
+    newest: list[Dict[str, Any]] = []
+    for _ in range(MAX_PAGES):
+        page = table.scan(**query)
+        found = (item for item in page.get("Items", []) if before is None or _position(item) < before)
+        newest = heapq.nlargest(limit + 1, [*newest, *found], key=_position)
+        if not page.get("LastEvaluatedKey"):
+            return newest[:limit], len(newest) > limit, True
+        query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+    logger.error("[AUDIT] The audit table is larger than %s pages; the newest entries may be missing", MAX_PAGES)
+    return newest[:limit], len(newest) > limit, False
+
+
+def _cursor(start_key: str) -> tuple[str, str]:
+    try:
+        key = json.loads(start_key)
+        return str(key["timestamp"]), str(key["logId"])
+    except (ValueError, KeyError, TypeError) as error:
+        raise HTTPException(status_code=400, detail="This page of the audit log is not available. Please reload the list.") from error
+
 
 @router.get("/logs")
 async def get_audit_logs(
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     actor_id: Optional[str] = Query(None, description="Filter by actor ID"),
     action: Optional[str] = Query(None, description="Filter by action type"),
     limit: int = Query(50, ge=1, le=200),
@@ -33,33 +66,11 @@ async def get_audit_logs(
     """
     table = get_table(TABLE_AUDIT, region)
 
-    scan_kwargs = {"Limit": limit}
-
-    # Build filter expression
-    filter_parts = []
-    if actor_id:
-        filter_parts.append(Attr("actorId").eq(actor_id))
+    condition = Attr("actorId").eq(actor_id) if actor_id else None
     if action:
-        filter_parts.append(Attr("action").eq(action))
+        condition = Attr("action").eq(action) if condition is None else condition & Attr("action").eq(action)
 
-    if filter_parts:
-        combined = filter_parts[0]
-        for fp in filter_parts[1:]:
-            combined = combined & fp
-        scan_kwargs["FilterExpression"] = combined
-
-    if start_key:
-        import json
-        try:
-            scan_kwargs["ExclusiveStartKey"] = json.loads(start_key)
-        except Exception:
-            pass
-
-    response = table.scan(**scan_kwargs)
-
-    # Sort by timestamp descending (DynamoDB scan doesn't guarantee order)
-    items = response.get("Items", [])
-    items.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
+    items, more, complete = _newest(table, limit, condition, _cursor(start_key) if start_key else None)
 
     await write_audit_log(
         admin["id"], "SYSTEM", "ADMIN_VIEW_AUDIT_LOGS",
@@ -70,7 +81,8 @@ async def get_audit_logs(
     return {
         "logs": items,
         "count": len(items),
-        "lastEvaluatedKey": response.get("LastEvaluatedKey"),
+        "lastEvaluatedKey": {"timestamp": items[-1].get("timestamp"), "logId": items[-1].get("logId")} if more else None,
+        "complete": complete,
     }
 
 
@@ -103,7 +115,7 @@ async def get_audit_action_types(
 @router.get("/logs/user/{user_id}")
 async def get_user_audit_trail(
     user_id: str,
-    region: str = Query("us-east-1"),
+    region: str = Depends(admin_region),
     limit: int = Query(100, ge=1, le=500),
     admin: Dict[str, Any] = Depends(require_admin),
 ):
@@ -113,14 +125,9 @@ async def get_user_audit_trail(
     """
     table = get_table(TABLE_AUDIT, region)
 
-    # Search both actorId and targetId
-    response = table.scan(
-        FilterExpression=Attr("actorId").eq(user_id) | Attr("targetId").eq(user_id),
-        Limit=limit,
-    )
-
-    items = response.get("Items", [])
-    items.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
+    # This service names the person in targetId, the other services in patientId.
+    about = Attr("actorId").eq(user_id) | Attr("targetId").eq(user_id) | Attr("patientId").eq(user_id)
+    items, more, complete = _newest(table, limit, about)
 
     await write_audit_log(
         admin["id"], user_id, "ADMIN_VIEW_USER_AUDIT_TRAIL",
@@ -132,4 +139,5 @@ async def get_user_audit_trail(
         "userId": user_id,
         "logs": items,
         "count": len(items),
+        "complete": complete and not more,
     }

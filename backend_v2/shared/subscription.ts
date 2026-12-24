@@ -15,7 +15,7 @@
  */
 
 import { z } from 'zod';
-import { setting } from './settings';
+import { requiredResourceName } from './settings';
 import policySource from './content/subscription.json';
 
 // ─── SUBSCRIPTION PLANS ─────────────────────────────────────────────────
@@ -80,12 +80,12 @@ const policySchema = z.object({
     GP_SPECIALTIES: z.array(z.string().min(1)).nonempty(),
 }).strict().superRefine((value, context) => {
     for (const id of Object.values(PlanId)) {
-        if (value.PLANS[id]?.planId !== id) context.addIssue({ code: z.ZodIssueCode.custom, message: 'Missing or mismatched plan' });
+        if (value.PLANS[id]?.planId !== id) context.addIssue({ code: 'custom', message: 'Missing or mismatched plan' });
     }
     for (const tier of Object.values(DoctorTier)) {
         const entry = value.DOCTOR_TIERS[tier];
         if (!entry || entry.tier !== tier || entry.doctorPercentage + entry.platformPercentage !== 100) {
-            context.addIssue({ code: z.ZodIssueCode.custom, message: 'Missing or invalid tier shares' });
+            context.addIssue({ code: 'custom', message: 'Missing or invalid tier shares' });
         }
     }
 });
@@ -122,8 +122,10 @@ export const GP_SPECIALTIES = policy.GP_SPECIALTIES;
 
 // ─── DynamoDB TABLE NAMES ───────────────────────────────────────────────
 
-export const TABLE_SUBSCRIPTIONS = setting("TABLE_SUBSCRIPTIONS");
-export const TABLE_DOCTOR_PAYOUTS = setting("TABLE_DOCTOR_PAYOUTS");
+// Read on use, never at import: a service that imports this module for its policy (the doctor service) must not exit
+// because it has no subscription tables configured (T3-11, 2026-12-12).
+export const subscriptionsTable = (): string => requiredResourceName('TABLE_SUBSCRIPTIONS');
+export const doctorPayoutsTable = (): string => requiredResourceName('TABLE_DOCTOR_PAYOUTS');
 
 // ─── TYPES — DynamoDB Records ───────────────────────────────────────────
 
@@ -179,11 +181,14 @@ export interface DoctorRateChange {
  *
  * @param doctorRate - Doctor's full rate (from DB, not client)
  * @param planId - Patient's plan (from DB, not JWT)
+ * @param grantedPercent - Discount stored on the subscription row, which only a paid invoice raises; it never exceeds
+ *   the plan's value here. Omitted for a price list, where the plan's own value applies.
  * @returns { originalPrice, discountedPrice, discountPercent, savings }
  */
 export function calculateDiscountedPrice(
     doctorRate: number,
     planId: PlanId,
+    grantedPercent?: number,
 ): {
     originalPrice: number;
     discountedPrice: number;
@@ -195,7 +200,8 @@ export function calculateDiscountedPrice(
         return { originalPrice: doctorRate, discountedPrice: doctorRate, discountPercent: 0, savings: 0 };
     }
 
-    const discountPercent = plan.discountPercent;
+    const discountPercent = grantedPercent === undefined ? plan.discountPercent
+        : Number.isFinite(grantedPercent) ? Math.max(0, Math.min(grantedPercent, plan.discountPercent)) : 0;
     const discountedPrice = Math.round(doctorRate * (1 - discountPercent / 100) * 100) / 100;
     const savings = Math.round((doctorRate - discountedPrice) * 100) / 100;
 
@@ -281,8 +287,20 @@ export function isDoctorRateIncreaseAllowed(
 /**
  * Check if a doctor is a GP (eligible for free Premium visit).
  */
-export function isGpSpecialty(specialty: string): boolean {
-    return GP_SPECIALTIES.includes(specialty?.toLowerCase?.() || '');
+export function isGpSpecialty(specialty: unknown): boolean {
+    return GP_SPECIALTIES.includes(normalizeSpecialty(specialty));
+}
+
+/** Other names doctors use for a specialty in the GP list. */
+const SPECIALTY_ALIASES: ReadonlyMap<string, string> = new Map([
+    ['gp', 'general_practice'], ['g_p', 'general_practice'], ['general_practitioner', 'general_practice'],
+]);
+
+/** Doctor profiles store display names ('General Practice', 'GP', 'Family Medicine'); the GP list uses snake_case ids. */
+export function normalizeSpecialty(specialty: unknown): string {
+    if (typeof specialty !== 'string') return '';
+    const id = specialty.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+    return SPECIALTY_ALIASES.get(id) ?? id;
 }
 
 /**
@@ -335,7 +353,8 @@ export const RemoveFamilyMemberSchema = z.object({
 });
 
 export const UpdateDoctorRateSchema = z.object({
-    newRate: z.number().positive().max(10000),
+    // Whole cents, at least one dollar: a visit is charged with this value (review 2026-12-22 #10).
+    newRate: z.number().min(1).max(10000).refine(rate => Number.isInteger(Math.round(rate * 1e6) / 1e4), 'The rate must be in whole cents'),
 });
 
 export const SetDoctorTierSchema = z.object({

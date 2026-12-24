@@ -1,9 +1,6 @@
 # ============================================================================
-# Patient runtime candidate2026-10-12: existing EU/US patient services only.
-# No resource created or deployed. New shared/runtime modules own five required
-# FEDERATION_* environment settings; AWS_WEB_IDENTITY_TOKEN_FILE remains SDK configuration.
-# Locked Node22/nonroot source image is local; original revisions remain live.
-# Exact provider drift/config/parity and native privacy acceptance are still open.
+# shared/runtime (a start script with five FEDERATION_* settings, 2026-10-12) is tested but used by no image and set on no
+# service. The live patient service starts from its own Dockerfile. What runs now: docs/RELEASE-STATUS.md.
 # Resource Registry — Single Source of Truth
 # ============================================================================
 # Maps every cloud resource the app code references to its Terraform file
@@ -22,7 +19,7 @@
 # native inventory proves them live.
 # ============================================================================
 
-last_updated: "2026-10-12"
+last_updated: "2026-12-24"
 last_verified_by: "Four backend revisions active:258 provider hashes/24candidate+8active HTTP PASS; two confirmation hooks exact ZIP/configuration and6no-op/denial PASS; full phase exits remain open"
 
 operations_continuation_20260928:
@@ -100,9 +97,11 @@ dynamodb:
   # -- Tables with env var overrides --
   - name: mediconnect-patients
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
-    app_files: [backend_v2/patient-service, legacy_lambdas/mediconnect-get-patients]
+    app_files: [backend_v2/patient-service, backend_v2/dicom-service/services/metadata_store.py, legacy_lambdas/mediconnect-get-patients]
+    note: "dicom-service needs TABLE_PATIENTS and GetItem from the next release (account state before an upload); its role is not checked yet"
     env_var: DYNAMO_TABLE
     env_aliases: [TABLE_PATIENTS, DYNAMO_TABLE_PATIENTS]
+    runtime_access: "comm-role inline phase4-care-link-reads: GetItem (T8-52 clinical AI care-link check, 2026-12-06)"
     status: OK
 
   - name: mediconnect-doctors
@@ -110,6 +109,7 @@ dynamodb:
     app_files: [backend_v2/doctor-service, legacy_lambdas/mediconnect-get-doctors, legacy_lambdas/mediconnect-create-doctor]
     env_var: DYNAMO_TABLE_DOCTORS
     env_aliases: [TABLE_DOCTORS]
+    runtime_access: "comm-role inline phase4-care-link-reads: GetItem (T8-52 clinical AI care-link check, 2026-12-06)"
     status: OK
 
   - name: mediconnect-appointments
@@ -122,6 +122,7 @@ dynamodb:
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
     app_files: [backend_v2/booking-service, backend_v2/doctor-service, backend_v2/k8s/booking-service.yaml, backend_v2/k8s/doctor-service.yaml, .github/workflows/deploy.yml]
     env_var: TABLE_TRANSACTIONS
+    runtime_access: "doctor-role inline t310-doctor-runtime-table-access: Query on indexes PatientIndex (refill and cancel billing look-up) and DoctorIndex (doctor erasure sweep) (environments/prod/service-runtime-access.tf; applied live 2026-12-11, owner-approved)"
     status: OK
 
   - name: mediconnect-video-sessions
@@ -218,12 +219,14 @@ dynamodb:
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
     app_files: [backend_v2/doctor-service, backend_v2/patient-service/src/modules/clinical/cda.controller.ts, legacy_lambdas/mediconnect-prescription-service, backend_v2/k8s/doctor-service.yaml, .github/workflows/deploy.yml]
     env_var: TABLE_PRESCRIPTIONS
+    runtime_access: "doctor-role inline t310-doctor-runtime-table-access: Query on indexes PatientIndex and DoctorIndex (prescription lists T3-10, issue-time reconciliation, doctor erasure sweep) (environments/prod/service-runtime-access.tf; applied live 2026-12-11, owner-approved)"
     status: OK
 
   - name: mediconnect-graph-data
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
     app_files: [backend_v2/patient-service, legacy_lambdas/mediconnect-graph-service, backend_v2/doctor-service, backend_v2/k8s/doctor-service.yaml, .github/workflows/deploy.yml]
     env_var: TABLE_GRAPH
+    runtime_access: "doctor-role inline t310-doctor-runtime-table-access: BatchWriteItem (doctor erasure sweep of the doctor's own rows) (environments/prod/service-runtime-access.tf; applied live 2026-12-11, owner-approved)"
     status: OK
 
   - name: mediconnect-sdoh-assessments
@@ -291,8 +294,9 @@ dynamodb:
 
   - name: mediconnect-chat-connections
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
-    app_files: [backend_v2/communication-service (WebSocket connections)]
+    app_files: [backend_v2/communication-service (WebSocket connections), backend_v2/patient-service (erasure: own connection rows), backend_v2/ws-authorizer (connection tickets)]
     env_var: TABLE_CHAT_CONNECTIONS
+    runtime_access: "comm-role inline t726-comm-chat-connection-index: Query on index UserIdIndex (chat delivery, T7-26) (environments/prod/service-runtime-access.tf; applied live 2026-12-11, owner-approved). patient-role inline t887-patient-erasure-access: Query on index UserIdIndex + DeleteItem with LeadingKeys not ticket#*, explicit Deny of ticket# writes/deletes (erasure of the subject's own connection rows, T8-87; applied live 2026-12-12, owner-approved). TTL on ticketExpiresAt enabled live in both regions 2026-12-12 (drift with Terraform closed)"
     hardcoded: false
     status: OK
 
@@ -343,12 +347,14 @@ dynamodb:
     app_files: [backend_v2/booking-service/src/controllers/webhook.controller.ts, backend_v2/booking-service/src/webhook-event.ts, backend_v2/k8s/booking-service.yaml, .github/workflows/deploy.yml]
     env_var: TABLE_WEBHOOK_EVENTS
     status: ACTIVE_REGIONAL
+    runtime_access: "booking-role inline phase2-booking-regional-table-access: GetItem/PutItem/UpdateItem/DeleteItem/ConditionCheckItem (T3-7; Terraform and live policy widened 2026-12-11, owner-approved)"
     live_verification: "Owner-authorized creation completed in both regions; all120 native table-contract checks passed; follow-up targeted plan zero changes"
 
   - name: mediconnect-subscriptions
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
-    app_files: [backend_v2/shared/subscription.ts, backend_v2/booking-service]
+    app_files: [backend_v2/shared/subscription.ts, backend_v2/booking-service, backend_v2/admin-service/routers/subscriptions.py]
     env_var: TABLE_SUBSCRIPTIONS
+    runtime_access: "admin-role inline phase4-admin-subscriptions: Scan/GetItem/UpdateItem (T4-5, Phase 4 release 2026-12-06); booking role needs GetItem (status, create, upgrade, portal, booking, cancellation return), UpdateItem (cancel flag, free-visit spend/return in TransactWriteItems), PutItem (webhook) - live policy not re-verified 2026-12-12"
     status: ACTIVE_REGIONAL
     live_verification: "Owner-authorized creation completed in both regions; all120 native table-contract checks passed; follow-up targeted plan zero changes"
 
@@ -361,15 +367,17 @@ dynamodb:
 
   - name: mediconnect-chat-sessions
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
-    app_files: [backend_v2/communication-service]
+    app_files: [backend_v2/communication-service, backend_v2/shared/patient-data-tables.ts, backend_v2/patient-service/src/controllers/patient.controller.ts]
     env_var: TABLE_CHAT_SESSIONS
+    runtime_access: "comm-role inline assistant-chatbot-tables; patient-role inline phase4-assistant-data-rights: Query (table + PatientIndex)/DeleteItem for export and erasure (T4-3)"
     status: ACTIVE_REGIONAL
     live_verification: "Owner-authorized creation completed in both regions; all120 native table-contract checks passed; follow-up targeted plan zero changes"
 
   - name: mediconnect-chatbot-usage
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
-    app_files: [backend_v2/communication-service]
+    app_files: [backend_v2/communication-service, backend_v2/shared/patient-data-tables.ts, backend_v2/patient-service/src/controllers/patient.controller.ts]
     env_var: TABLE_CHATBOT_USAGE
+    runtime_access: "comm-role inline assistant-chatbot-tables; patient-role inline phase4-assistant-data-rights: Query/DeleteItem for export and erasure (T4-3)"
     status: ACTIVE_REGIONAL
     live_verification: "Owner-authorized creation completed in both regions; all120 native table-contract checks passed; follow-up targeted plan zero changes"
 
@@ -450,7 +458,8 @@ s3:
 
   - name: mediconnect-consultation-recordings-eu
     tf_file: environments/prod/s3_eu.tf
-    app_files: [backend_v2/communication-service]
+    app_files: [backend_v2/communication-service, backend_v2/patient-service (erasure of recordings/<appointment>/)]
+    runtime_access: "patient-role inline t887-patient-erasure-access: s3:ListBucketVersions (s3:prefix recordings/*) + s3:DeleteObjectVersion on recordings/* (T8-87; applied live 2026-12-12, owner-approved)"
     status: OK
 
   - name: mediconnect-consultation-files
@@ -486,7 +495,8 @@ s3:
 
   - name: mediconnect-datalake-950110266426
     tf_file: environments/prod/s3_us.tf
-    app_files: [legacy_lambdas/mediconnect-stream-to-bigquery]
+    app_files: [legacy_lambdas/mediconnect-stream-to-bigquery (deleted live by 2026-02; wrote failed rows to failed-inserts/), backend_v2/patient-service (erasure searches failed/ and failed-inserts/; env DLQ_BUCKET)]
+    runtime_access: "patient-role inline t887-patient-erasure-access: s3:ListBucketVersions (s3:prefix failed/*, failed-inserts/*) + s3:GetObjectVersion/DeleteObjectVersion on those prefixes (T8-87; applied live 2026-12-12, owner-approved). A disabled event-source mapping (prescriptions stream) still points at the deleted function"
     status: OK
 
   - name: mediconnect-audit-logs-950110266426
@@ -724,16 +734,44 @@ cognito:
 # --------------------------------------------------------------------------
 # KMS Keys
 # --------------------------------------------------------------------------
+# Retired 2026-12-04 (owner free-only decision D1): removed from Terraform. The live keys remain only until
+# the new key parameters are deployed and verified, then are scheduled for deletion (30-day window).
+# Legacy `phi:kms:` values and old prescription signatures still need them until then; see crypto below.
 kms:
   - name: mediconnect-phi-encryption
-    tf_file: environments/prod/kms.tf
+    tf_file: none (removed from environments/prod/kms.tf)
+    app_files: [backend_v2/shared/kms-crypto.ts (legacy decrypt only)]
+    regions: [us-east-1, eu-central-1]
+    status: RETIRING
+
+  - name: mediconnect-prescription-signer
+    tf_file: none (removed from environments/prod/kms.tf)
+    app_files: [none; its public key is kept in prescription_verify_keys]
+    regions: [us-east-1, eu-central-1]
+    status: RETIRING
+
+# Free application key parameters (SSM standard tier), created outside Terraform so values never enter state.
+crypto:
+  - path: /mediconnect/prod/crypto/phi_data_key
+    type: SecureString (aws/ssm)
+    tf_file: environments/prod/crypto-keys.tf (read scope only)
     app_files: [backend_v2/shared/kms-crypto.ts]
+    readers: [mediconnect-patient-role, mediconnect-doctor-role, mediconnect-booking-role, mediconnect-comm-role]
     regions: [us-east-1, eu-central-1]
     status: OK
 
-  - name: mediconnect-prescription-signer
-    tf_file: environments/prod/kms.tf
-    app_files: [backend_v2/doctor-service]
+  - path: /mediconnect/prod/crypto/prescription_signing_key
+    type: SecureString (aws/ssm)
+    tf_file: environments/prod/crypto-keys.tf (read scope only)
+    app_files: [backend_v2/shared/prescription-signing.ts]
+    readers: [mediconnect-doctor-role]
+    regions: [us-east-1, eu-central-1]
+    status: OK
+
+  - path: /mediconnect/prod/crypto/prescription_verify_keys
+    type: String (public keys, JSON list)
+    tf_file: none (public data)
+    app_files: [backend_v2/shared/prescription-signing.ts]
     regions: [us-east-1, eu-central-1]
     status: OK
 
@@ -752,15 +790,21 @@ ssm:
     status: OK
 
   - path: /mediconnect/stripe/*
-    configuration: "BILLING_STRIPE_PARAMETER_PATH references the preserved parameter path; no resource created or imported. Billing currency/scale are centrally validated; runtime activation and payment-provider reconciliation remain unverified."
+    configuration: "BILLING_STRIPE_PARAMETER_PATH references the preserved parameter path; no resource created or imported. Billing currency/scale are centrally validated; runtime activation and payment-provider reconciliation remain unverified. 2026-12-23: the booking webhook also handles payment_intent.canceled; the two test-mode endpoints must subscribe to it (owner)."
     tf_file: environments/prod/ssm_us.tf + ssm_eu.tf
     app_files: [backend_v2/booking-service/src/index.ts, backend_v2/booking-service/src/controllers/billing.controller.ts, backend_v2/shared/settings.ts]
     status: OK
 
+  - path: /mediconnect/prod/stripe/*
+    configuration: "T3-9 subscriptions (2026-12-12): SUBSCRIPTION_STRIPE_PARAMETER_PATH (secret_key; refused unless sk_test_ while STRIPE_LIVE_MODE_ALLOWED is not true), SUBSCRIPTION_PLUS_PRICE_PARAMETER_PATH / SUBSCRIPTION_PREMIUM_PRICE_PARAMETER_PATH (one price id, or several separated by commas: the first is sold to new subscribers, all are recognised by the webhook as price -> plan), SUBSCRIPTION_PORTAL_CONFIGURATION_PARAMETER_PATH (portal_configuration_id; MediConnect-only Customer Portal configuration, never the shared default). Booking startup settings; deploy vars BOOKING_<NAME>_US/EU. Price and portal parameter values not yet verified live."
+    tf_file: environments/prod/ssm_us.tf + ssm_eu.tf
+    app_files: [backend_v2/booking-service/src/controllers/subscription.controller.ts, backend_v2/booking-service/src/subscription-prices.ts, backend_v2/booking-service/src/controllers/webhook.controller.ts, backend_v2/shared/settings.ts]
+    status: OK
+
   - path: /mediconnect/prod/kms/*
     tf_file: environments/prod/ssm_us.tf + ssm_eu.tf
-    app_files: [backend_v2/shared/kms-crypto.ts]
-    status: OK
+    app_files: []  # no reader since 2026-12-04; free; remove with the KMS keys
+    status: UNUSED
 
   - path: /mediconnect/prod/sns/*
     tf_file: environments/prod/ssm_us.tf + ssm_eu.tf
@@ -833,7 +877,7 @@ gcp_bigquery:
 
   - name: mediconnect_ai (dataset, US)
     tf_file: environments/prod/gcp_bigquery.tf
-    app_files: [legacy_lambdas/mediconnect-symptom-checker]
+    app_files: [backend_v2/communication-service (symptom_logs)]
     status: OK
 
   - name: mediconnect_ai_eu (dataset, EU)
@@ -849,6 +893,32 @@ gcp_bigquery:
   - name: iot_eu (dataset, EU)
     tf_file: environments/prod/gcp_bigquery.tf
     app_files: [backend_v2/patient-service]
+    status: OK
+
+# Tables (2026-12-04, owner free-only plan M4): all writes are load jobs through backend_v2/shared/analytics-sink.ts.
+# Schemas: environments/prod/bigquery-schemas/<table>.json (= ANALYTICS_TABLES, test-enforced); deletion_protection on.
+# The 3 US tables and the EU appointments columns were missing live and were created/added 2026-12-04 outside
+# Terraform; US analytics_revenue is adopted by an import block on the next owner-run apply.
+bigquery_tables:
+  - name: analytics_revenue (mediconnect_analytics, mediconnect_analytics_eu)
+    tf_file: environments/prod/gcp_bigquery.tf
+    app_files: [backend_v2/booking-service billing.controller.ts]
+    status: OK
+  - name: appointments_stream (mediconnect_analytics, mediconnect_analytics_eu)
+    tf_file: environments/prod/gcp_bigquery.tf
+    app_files: [booking-service billing.controller.ts, communication-service video.controller.ts, doctor-service doctor.controller.ts]
+    status: OK
+  - name: doctor_onboarding_logs (mediconnect_analytics, mediconnect_analytics_eu)
+    tf_file: environments/prod/gcp_bigquery.tf
+    app_files: [doctor-service doctor.controller.ts]
+    status: OK
+  - name: symptom_logs (mediconnect_ai, mediconnect_ai_eu)
+    tf_file: environments/prod/gcp_bigquery.tf
+    app_files: [communication-service symptom.controller.ts]
+    status: OK
+  - name: vitals_raw (iot, iot_eu; IOT_ANALYTICS_TABLE)
+    tf_file: environments/prod/gcp_bigquery.tf
+    app_files: [patient-service modules/iot/vitals.ts (batched per IOT_ANALYTICS_BATCH_WINDOW_MS)]
     status: OK
 
 # --------------------------------------------------------------------------
@@ -902,7 +972,14 @@ gcp_pubsub:
 gcp_iam:
   - name: data-logger (service account)
     tf_file: environments/prod/gcp_iam.tf
-    app_files: [all Cloud Run services use this SA]
+    app_files: [all Cloud Run services use this SA, .github/workflows/deploy.yml (GCP_RUNTIME_SA)]
+    note: "Runtime only since 2026-12-04 (T8-13): bigquery.dataEditor, bigquery.jobUser, aiplatform.user"
+    status: OK
+
+  - name: mediconnect-deployer (service account)
+    tf_file: environments/prod/gcp_iam.tf
+    app_files: [.github/workflows/deploy.yml (secrets.GCP_SERVICE_ACCOUNT_EMAIL)]
+    note: "Created live 2026-12-04: run.admin, artifactregistry.writer, actAs data-logger; github-pool repository binding. Terraform import pending (owner)"
     status: OK
 
   - name: github-pool (Workload Identity)
@@ -937,7 +1014,12 @@ gcp_artifact_registry:
   - name: mediconnect-repo
     tf_file: environments/prod/gcp_services.tf
     app_files: [.github/workflows/deploy.yml]
-    note: "Requires gcp_billing_enabled=true"
+    note: "Requires gcp_billing_enabled=true. Live in us-central1 but outside Terraform state (flag false); keep rule keep-phase3-release-20261012 reconciled from live 2026-12-04."
+    status: CODE_READY
+  - name: mediconnect-repo-eu
+    tf_file: environments/prod/gcp_services.tf
+    app_files: [.github/workflows/deploy.yml]
+    note: "europe-west3 images for the *-eu-backup services (same-location pulls are free). Created 2026-12-04 for release 20261204-free-01; outside Terraform state while gcp_billing_enabled=false."
     status: CODE_READY
 
 # --------------------------------------------------------------------------
@@ -1237,3 +1319,21 @@ phase4_cognito_confirmation_20261012:
   infrastructure_changes: false
   deployment_performed: true
   broader_privacy_complete: false
+
+phases_3_8_access_20261223:
+  status: APPLIED_LIVE_20261224
+  resources_added: false
+  resource_references: [TABLE_SUBSCRIPTIONS, TABLE_EMERGENCY_ACCESS, TABLE_CHATBOT_USAGE, TABLE_CHAT_SESSIONS, TABLE_DOCTORS, TABLE_APPOINTMENTS]
+  proof: IAM policy simulation 2026-12-23 in both regions (read-only)
+  already_allowed: patient (subscriptions, both Stripe key parameters, emergency-access), doctor (doctors, emergency-access), booking (subscriptions, Stripe key), communication (appointments, chatbot-usage, chat-sessions, doctors)
+  review_fixes: doctor Scan/UpdateItem/DeleteItem on emergency-access and booking DeleteItem on transactions and graph-data are allowed in both regions (same simulation method)
+  new_settings: {communication: [ASSISTANT_MAX_DAILY_SHARE, TABLE_APPOINTMENTS]}
+  applied: "2026-12-24, put-role-policy, live documents equal the prepared ones; simulation 40 of 40 (22 needed calls allowed, 18 others still refused)"
+  needed_before_release:
+    - {role: mediconnect-comm-role, action: "dynamodb:GetItem", resource: mediconnect-subscriptions, reason: plan of the assistant user; without it every member gets the free limit}
+    - {role: mediconnect-admin-role, action: "ssm:GetParameter", resource: /mediconnect/prod/crypto/phi_data_key, reason: readable names on admin pages}
+    - {role: mediconnect-patient-role, action: "dynamodb:ConditionCheckItem", resource: mediconnect-patients, reason: a consent and a Blue Button link are stored with a check of the account state; without it storing either fails}
+    - {role: mediconnect-dicom-role, action: "dynamodb:GetItem", resource: mediconnect-patients, reason: account state before an image upload; without it every upload is refused}
+    - {role: mediconnect-dicom-role, action: "dynamodb:PutItem, GetItem, Query, UpdateItem, DeleteItem", resource: mediconnect-dicom-studies, reason: list of the stored studies; without it every image upload fails}
+    - {role: mediconnect-dicom-role, action: "s3:GetObject, s3:DeleteObject", resource: "mediconnect-medical-images/patient/*, mediconnect-medical-images-eu/patient/*", reason: open and delete a stored scan}
+  kubernetes: Node services read mediconnect-<service>-settings ConfigMaps (envFrom); AKS and EKS deployment stays off

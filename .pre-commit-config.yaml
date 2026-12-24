@@ -20,6 +20,7 @@ repos:
         language: system
         types: [python]
 
+      # Optional, and tied to the maintainer's computer; CI runs the same rules (security workflow).
       - id: semgrep-wsl
         name: semgrep p/security-audit (via WSL)
         entry: python C:/Users/muham/.security-hooks/semgrep_wsl.py

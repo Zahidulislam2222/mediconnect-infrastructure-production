@@ -4,17 +4,20 @@ import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import dotenv from 'dotenv';
-import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
+import rateLimit from 'express-rate-limit';
 import { GetParametersCommand } from "@aws-sdk/client-ssm";
 
 import bookingRoutes from './routes/booking.routes';
+import subscriptionRoutes from './routes/subscription.routes';
+import { createBookingLimiter, createPaymentLimiter, createTransactionalLimiter } from './middleware/rate-limits';
 import { handleStripeWebhook } from './controllers/webhook.controller';
 import { authMiddleware } from './middleware/auth.middleware';
 import { getRegionalSSMClient } from '../../shared/aws-config'; // 🟢 REGIONAL FACTORY
 import { createRateLimitStore } from '../../shared/rate-limit-store'; // 🟢 FIX #9: Redis distributed rate limiting
 import { safeLog, safeError } from '../../shared/logger';
 
-import { getBookingStartupSettings, setting } from '../../shared/settings';
+import { getBookingStartupSettings, getCryptoStartupSettings, setting } from '../../shared/settings';
+import { assertDataKeysReadable } from '../../shared/kms-crypto';
 
 dotenv.config();
 
@@ -43,21 +46,11 @@ const globalLimiter = rateLimit({
 });
 app.use(globalLimiter);
 
-const bookingLimiter = rateLimit({
-    windowMs: 1 * 60 * 1000,
-    max: 5,
-    keyGenerator: (req: any, res: any) => {
-        if (req.user?.id) {
-            return req.user.id;
-        }
-
-        return ipKeyGenerator(req.ip);
-    },
-    message: { error: "Fraud Prevention: Too many transactional attempts." },
-    standardHeaders: true,
-    legacyHeaders: false,
-    store: createRateLimitStore('booking:txn'),
-});
+// T8-85: transactional and payment limits key on the signed-in account, so authMiddleware runs before them (it
+// verifies each token once; the routes' own authMiddleware then passes straight through).
+const transactionalLimiter = createTransactionalLimiter(createRateLimitStore('booking:txn'));
+const bookingLimiter = createBookingLimiter(createRateLimitStore('booking:create'));
+const paymentLimiter = createPaymentLimiter(createRateLimitStore('booking:pay'));
 
 const PORT = process.env.PORT || 8083;
 let isAppReady = false;
@@ -90,35 +83,19 @@ app.use(morgan((tokens, req, res) => {
     ].join(' ');
 }, { skip: (req) => req.url === '/health' || req.method === 'OPTIONS' }));
 
-app.use('/appointments', bookingLimiter);
-app.use('/billing', bookingLimiter);
-app.use('/prior-auth', bookingLimiter);
-app.use('/eligibility', bookingLimiter);
+for (const path of ['/appointments', '/billing', '/prior-auth', '/eligibility', '/subscriptions/cancel', '/subscriptions/portal']) {
+    app.use(path, authMiddleware, transactionalLimiter);
+}
+// A new booking authorises a card: its own lower limit stacks with the transactional one. Other /appointments requests
+// (lists, check-in, cancellation) keep only the general limit.
+app.post('/appointments', authMiddleware, bookingLimiter);
+// Card-testing protection on every payment attempt; stacks with the transactional limiter, the stricter wins.
+for (const path of ['/billing/pay', '/subscriptions/create', '/subscriptions/upgrade']) {
+    app.use(path, authMiddleware, paymentLimiter);
+}
 
-// ─── RATE LIMIT FIX: Stricter limiter for payment endpoint ──────────────
-// ORIGINAL: /billing/pay was only covered by bookingLimiter (5 req/min).
-// RISK: Brute-force payment attempts, card testing attacks.
-// FIX: Dedicated 2 req/min limiter on /billing/pay per authenticated user.
-// This stacks with bookingLimiter — the stricter limit wins.
-// ─────────────────────────────────────────────────────────────────────────
-const paymentLimiter = rateLimit({
-    windowMs: 1 * 60 * 1000, // 1 minute
-    max: 2,
-    keyGenerator: (req: any, res: any) => {
-        // Key by authenticated user ID (prevents shared IP issues in hospitals)
-        if (req.user?.id || req.user?.sub) {
-            return `pay:${req.user.id || req.user.sub}`;
-        }
-        return `pay:${ipKeyGenerator(req.ip)}`;
-    },
-    message: { error: "Payment rate limit exceeded. Maximum 2 payment attempts per minute." },
-    standardHeaders: true,
-    legacyHeaders: false,
-    store: createRateLimitStore('booking:pay'),
-});
-// Auth runs first so paymentLimiter can key by req.user.id (not just IP)
-app.use('/billing/pay', authMiddleware, paymentLimiter);
-
+// T3-9: status is read on every page, so it has only the global limiter.
+app.use('/subscriptions', subscriptionRoutes);
 app.use('/', bookingRoutes);
 
 // --- 4. 100% COMPLIANT VAULT SYNC ---
@@ -172,12 +149,16 @@ async function loadSecrets() {
         process.env.COGNITO_USER_POOL_ID = process.env.COGNITO_USER_POOL_ID_US;
         process.env.COGNITO_CLIENT_ID = process.env.COGNITO_CLIENT_ID_US_PATIENT;
         safeLog('Booking Vault Complete.');
-    } catch (e: any) { process.exit(1); }
+    } catch (e: any) {
+        safeError('FATAL: Parameter Store could not be read', { error: e?.name });
+        process.exit(1);
+    }
 }
 
 /** Settings whose absence would otherwise surface only mid-request (a 500 on check-in, or refunds silently queued). */
 export function validateStartupSettings(): void {
     getBookingStartupSettings();
+    getCryptoStartupSettings();
 }
 
 export async function initializeBookingSettings(): Promise<void> {
@@ -188,12 +169,13 @@ export async function initializeBookingSettings(): Promise<void> {
 const startServer = async () => {
     try {
         await initializeBookingSettings();
+        await assertDataKeysReadable(); // reads the key: a missing parameter or IAM Deny fails here, not per request
         app.listen(Number(PORT), '0.0.0.0', () => {
             isAppReady = true;
             safeLog(`Booking Service Production Ready on port ${PORT}`);
         });
     } catch (error) {
-        safeError('FATAL: Failed to start Booking Service:', { error });
+        safeError('FATAL: Failed to start Booking Service', { error: (error as Error)?.message });
         process.exit(1);
     }
 };

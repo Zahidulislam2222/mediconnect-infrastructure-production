@@ -1,5 +1,6 @@
 import { resolveAuthRegion } from '../../../shared/region-context';
 import { Request, Response, NextFunction } from 'express';
+import { hasRole } from '../../../shared/roles';
 import { CognitoJwtVerifier } from "aws-jwt-verify";
 import { COGNITO_CONFIG } from '../../../shared/aws-config';
 import { writeAuditLog } from "../../../shared/audit";
@@ -34,7 +35,12 @@ const getVerifier = async (region: string) => {
     return verifiers[region];
 };
 
+/** Set only by this middleware once the token verified, so a route mounted behind an app-level authMiddleware (which
+ * runs first so rate limits key on the account, T8-85) does not verify the same token twice. */
+const VERIFIED = Symbol('booking-auth-verified');
+
 export const authMiddleware = async (req: Request, res: Response, next: NextFunction) => {
+    if ((req as any)[VERIFIED] === true && (req as any).user?.id) return next();
     try {
         const authHeader = req.headers.authorization;
         if (!authHeader?.startsWith('Bearer ')) {
@@ -52,7 +58,7 @@ export const authMiddleware = async (req: Request, res: Response, next: NextFunc
 
         // 🟢 UNIFORMITY FIX: Align roles and IDs with all other microservices
         const groups = (payload['cognito:groups'] as string[]) || [];
-        const isDoctor = groups.some(g => g.toLowerCase() === 'doctor' || g.toLowerCase() === 'doctors');
+        const isDoctor = hasRole(groups, 'doctor');
 
         (req as any).user = {
             id: payload.sub,
@@ -63,6 +69,7 @@ export const authMiddleware = async (req: Request, res: Response, next: NextFunc
             isDoctor,
             isPatient: !isDoctor
         };
+        (req as any)[VERIFIED] = true;
 
         next();
     } catch (err: any) {

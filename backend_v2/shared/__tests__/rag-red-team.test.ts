@@ -1,3 +1,5 @@
+// LIMIT (2026-12-23): this file checks its own copies of the scoring and filter functions, so it says nothing about the
+// product. The product code is executed in scripts/assistant_turn_test.mjs, emergency_routing_test.mjs and pii_scrub_test.mjs.
 export {};
 // ─── RAG Red Team / Adversarial Tests ────────────────────────────────────
 // Tests: Prompt injection detection, PII scrubbing verification,

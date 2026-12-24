@@ -11,11 +11,12 @@ import { v4 as uuidv4 } from 'uuid';
 import { PutCommand, ScanCommand, GetCommand, UpdateCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
 import { getRegionalClient } from '../../../../shared/aws-config';
 import { writeAuditLog } from '../../../../shared/audit';
-import { setting } from '../../../../shared/settings';
+import { optionalSetting, setting } from '../../../../shared/settings';
 
 const TABLE_PATIENTS = setting("DYNAMO_TABLE");
 const TABLE_MPI = setting("TABLE_MPI");
-const SOUNDEX_GSI = setting("MPI_SOUNDEX_GSI"); // Set to GSI name when available (e.g., 'soundexLastName-index')
+// Optional: the GSI name once the index exists (e.g. 'soundexLastName-index'); unset means the full-scan path below.
+const SOUNDEX_GSI = optionalSetting("MPI_SOUNDEX_GSI");
 
 const extractRegion = (req: Request): string => requestJurisdiction(req);
 
@@ -247,7 +248,7 @@ export const searchMPI = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'MPI search failed', details: error.message });
+        res.status(500).json({ error: 'MPI search failed' });
     }
 };
 
@@ -264,8 +265,8 @@ export const linkPatients = async (req: Request, res: Response) => {
         }
 
         const { sourcePatientId, targetPatientId, linkType } = req.body;
-        if (!sourcePatientId || !targetPatientId) {
-            return res.status(400).json({ error: 'sourcePatientId and targetPatientId required' });
+        if (typeof sourcePatientId !== 'string' || typeof targetPatientId !== 'string' || !sourcePatientId || !targetPatientId || sourcePatientId === targetPatientId) {
+            return res.status(400).json({ error: 'sourcePatientId and targetPatientId required, and they must differ' });
         }
 
         const linkId = uuidv4();
@@ -274,6 +275,7 @@ export const linkPatients = async (req: Request, res: Response) => {
         await db.send(new PutCommand({
             TableName: TABLE_MPI,
             Item: {
+                mpiId: linkId, // the table's key (T7-25: rows without it were refused)
                 linkId,
                 sourcePatientId,
                 targetPatientId,
@@ -297,7 +299,7 @@ export const linkPatients = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to link patients', details: error.message });
+        res.status(500).json({ error: 'Failed to link patients' });
     }
 };
 
@@ -321,14 +323,15 @@ export const getPatientLinks = async (req: Request, res: Response) => {
             status: l.status,
             source: { reference: `Patient/${l.sourcePatientId}` },
             target: { reference: `Patient/${l.targetPatientId}` },
-            linkedBy: l.linkedBy,
+            // Review 5: linkedBy is the id of the doctor or administrator who linked the records; the patient can
+            // read this list, so the id stays in the audit log (MPI_LINK_CREATED) and is not returned here.
             createdAt: l.createdAt,
         }));
 
         res.json({ resourceType: 'Bundle', type: 'searchset', total: links.length, entry: links });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to get patient links', details: error.message });
+        res.status(500).json({ error: 'Failed to get patient links' });
     }
 };
 
@@ -409,6 +412,6 @@ export const scanDuplicates = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Duplicate scan failed', details: error.message });
+        res.status(500).json({ error: 'Duplicate scan failed' });
     }
 };

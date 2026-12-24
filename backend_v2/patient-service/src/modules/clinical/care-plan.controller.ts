@@ -9,15 +9,31 @@ import { requirePatientClinicalAccess } from '../../../../shared/patient-access-
 
 import { Request, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
-import { PutCommand, QueryCommand, GetCommand, UpdateCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
+import { PutCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { getRegionalClient } from '../../../../shared/aws-config';
 import { writeAuditLog } from '../../../../shared/audit';
 import { validateUSCore } from '../../../../shared/us-core-profiles';
 import { setting } from '../../../../shared/settings';
+import { PATIENT_ROWS_TABLES, allItems, patientRowsCommand } from '../../../../shared/patient-data-tables';
 
 const TABLE_CAREPLANS = setting("TABLE_CAREPLANS");
 
 const extractRegion = (req: Request): string => requestJurisdiction(req);
+
+/**
+ * One care plan by its id. The live key is carePlanId + patientId, and a caller knows only the id, so this is a Query on
+ * the hash key; a GetItem with half the key is refused by DynamoDB. Ids are random UUIDs: more than one row is a fault.
+ */
+async function carePlanById(db: ReturnType<typeof getRegionalClient>, carePlanId: string): Promise<Record<string, any> | undefined> {
+    const { Items = [] } = await db.send(new QueryCommand({
+        TableName: TABLE_CAREPLANS,
+        KeyConditionExpression: 'carePlanId = :id',
+        ExpressionAttributeValues: { ':id': carePlanId },
+        ConsistentRead: true,
+    }));
+    if (Items.length > 1) throw new Error('CARE_PLAN_ID_NOT_UNIQUE');
+    return Items[0];
+}
 
 // ─── CarePlan Categories ────────────────────────────────────────────────────
 
@@ -190,14 +206,9 @@ export const getPatientCarePlans = async (req: Request, res: Response) => {
         const region = extractRegion(req);
         const db = getRegionalClient(region);
 
-        const { Items } = await db.send(new QueryCommand({
-            TableName: TABLE_CAREPLANS,
-            IndexName: 'patientId-index',
-            KeyConditionExpression: 'patientId = :pid',
-            ExpressionAttributeValues: { ':pid': patientId },
-        }));
-
-        let plans = (Items || []);
+        // The live table has no patient index; the shared module reads one patient's rows the way its schema allows.
+        let plans: any[] = await allItems(db as any, startKey =>
+            patientRowsCommand(PATIENT_ROWS_TABLES.carePlans, patientId, { consistent: false, startKey }));
         if (plans.some(plan => plan.patientId !== patientId)) {
             return res.status(503).json({ error: 'Care-plan subject verification failed' });
         }
@@ -229,11 +240,7 @@ export const getCarePlan = async (req: Request, res: Response) => {
         const region = extractRegion(req);
         const db = getRegionalClient(region);
 
-        const { Item } = await db.send(new GetCommand({
-            TableName: TABLE_CAREPLANS,
-            Key: { carePlanId },
-            ConsistentRead: true,
-        }));
+        const Item = await carePlanById(db, carePlanId);
 
         if (!Item) return res.status(404).json({ error: 'Care plan not found' });
         if (!await requirePatientClinicalAccess(req, res, Item.patientId)) return;
@@ -256,11 +263,7 @@ export const updateCarePlan = async (req: Request, res: Response) => {
         const region = extractRegion(req);
         const db = getRegionalClient(region);
 
-        const { Item: existing } = await db.send(new GetCommand({
-            TableName: TABLE_CAREPLANS,
-            Key: { carePlanId },
-            ConsistentRead: true,
-        }));
+        const existing = await carePlanById(db, carePlanId);
 
         if (!existing) return res.status(404).json({ error: 'Care plan not found' });
         if (!await requirePatientClinicalAccess(req, res, existing.patientId)) return;
@@ -301,7 +304,7 @@ export const updateCarePlan = async (req: Request, res: Response) => {
 
         await db.send(new UpdateCommand({
             TableName: TABLE_CAREPLANS,
-            Key: { carePlanId },
+            Key: { carePlanId, patientId: existing.patientId },
             UpdateExpression: `SET ${updates.join(', ')}`,
             ConditionExpression: 'patientId = :authorizedPatient',
             ExpressionAttributeValues: { ...values, ':authorizedPatient': existing.patientId },
@@ -310,7 +313,7 @@ export const updateCarePlan = async (req: Request, res: Response) => {
 
         await writeAuditLog(user.id, existing.patientId, 'CAREPLAN_UPDATED', 'Care plan updated', { region, carePlanId });
 
-        const { Item: updated } = await db.send(new GetCommand({ TableName: TABLE_CAREPLANS, Key: { carePlanId }, ConsistentRead: true }));
+        const updated = await carePlanById(db, carePlanId);
         if (!updated || updated.patientId !== existing.patientId) {
             return res.status(503).json({ error: 'Care-plan update could not be confirmed' });
         }

@@ -42,7 +42,7 @@ WORKDIR /app/patient-service
 
 RUN command -v curl
 
-# 6. Run the application as a non-root user
+# 6. SECURITY: Non-root user for HIPAA/GDPR compliance
 RUN chown -R node:node /app
 USER node
 
@@ -54,6 +54,16 @@ COPY --from=production-dependencies --chown=node:node /app/patient-service/dist 
 COPY --from=production-dependencies --chown=node:node /app/patient-service/package*.json ./
 
 ENV NODE_ENV=production
+ENV PORT=8081
+EXPOSE 8081
 
-COPY --chown=node:node backend_v2/shared/runtime ./runtime
-CMD ["node", "runtime/federation-entrypoint.mjs", "dist/patient-service/src/index.js"]
+CMD sh -c 'if [ -n "$K_SERVICE" ]; then \
+      echo "☁️ Cloud Run Detected: Bridging OIDC Identity..."; \
+      # 1. SYNCHRONOUS FETCH: Wait until token is 100% downloaded \
+      curl -s -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity?audience=sts.amazonaws.com" > /tmp/aws-token; \
+      export AWS_WEB_IDENTITY_TOKEN_FILE=/tmp/aws-token; \
+      # 2. BACKGROUND REFRESH: Start the auto-renewal loop \
+      (while true; do sleep 3000; curl -s -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity?audience=sts.amazonaws.com" > /tmp/aws-token; done) & \
+      echo "✅ Token bridged & background auto-refresh started!"; \
+    fi; \
+    node dist/patient-service/src/index.js'

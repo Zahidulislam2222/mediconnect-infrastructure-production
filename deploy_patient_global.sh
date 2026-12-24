@@ -1,4 +1,5 @@
 #!/bin/bash
+echo "Retired: this script releases to targets that are no longer used. See docs/OPERATIONS.md."; exit 1
 set -e
 
 # Configuration
@@ -11,8 +12,8 @@ echo "🚀 STARTING GLOBAL DEPLOYMENT: PATIENT SERVICE"
 
 # 1. Build the Docker Image (Multi-Stage handles the 'shared' folder)
 echo "🔨 Building Docker Image..."
-# Run from backend_v2 root so it sees 'shared' folder
-docker build -t "$IMAGE_NAME:$TAG" -f patient-service/Dockerfile .
+# Run from backend_v2/; the build context is the repository root because the Dockerfile copies backend_v2/ paths.
+docker build --build-arg "NODE_VERSION=$(cat .node-version)" -t "$IMAGE_NAME:$TAG" -f patient-service/Dockerfile ..
 
 # 2. Push Image to Container Registry
 echo "☁️  Pushing Image to GCR..."

@@ -1,5 +1,6 @@
 // Drives the real Stripe webhook handler with genuinely signed test events and an in-memory DynamoDB
 // double. No provider requests: signatures are generated locally with Stripe's test-header helper.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -147,7 +148,7 @@ function harness({ rx = {}, bill = {}, appointment, failTransactions = 0, failBi
   const stripe = new Stripe('sk_test_key');
   let sequence = 0;
   async function deliver(metadata = { billId: 'test-bill', patientId: 'test-patient', type: 'PHARMACY', region: 'us-east-1' }, eventId = `evt_test_${++sequence}`) {
-    const payload = JSON.stringify({ id: eventId, object: 'event', type: 'payment_intent.succeeded',
+    const payload = JSON.stringify({ id: eventId, object: 'event', api_version: '2023-10-16', type: 'payment_intent.succeeded',
       data: { object: { id: 'pi_test', object: 'payment_intent', amount: 1200, currency: 'usd', status: 'succeeded', metadata } } });
     const signature = stripe.webhooks.generateTestHeaderString({ payload, secret: WEBHOOK_SECRET });
     const result = { status: 200 };
@@ -281,6 +282,31 @@ test('payment captured while the prescription was being cancelled is recorded fo
     assert.equal(h.bill().reviewReason, 'PRESCRIPTION_NOT_PAYABLE');
     assert.equal(h.rx().status, 'CANCELLED');
   } finally { mock.restoreAll(); }
+});
+
+// T3-12: a refill the prescriber declined is back on its dispensed fill and its refill bill is CANCELLED. A payment that
+// still arrives for that bill (a checkout opened before the decline) is recorded and flagged for refund review; it never
+// reopens the fill, never moves stock and is never treated as an old debt (the bill is newer than the hand-over).
+test('a late payment for a declined refill is recorded for refund review and never reopens the fill', async () => {
+  for (const [label, bill] of [
+    ['dated refill bill', { status: 'CANCELLED', cancelReason: 'REFILL_DENIED', createdAt: '2026-02-01T00:00:00Z' }],
+    ['undated refill bill', { status: 'CANCELLED', cancelReason: 'REFILL_DENIED' }],
+  ]) {
+    try {
+      const h = harness({
+        rx: { status: 'DISPENSED', paymentStatus: 'UNPAID', dispensedAt: '2026-01-05T00:00:00Z', refillsRemaining: 1,
+          refillDeniedAt: '2026-02-02T00:00:00Z', refillDeniedBy: 'test-doctor' },
+        bill,
+      });
+      const before = structuredClone(h.rx());
+      assert.equal((await h.deliver()).status, 200, label);
+      assert.equal(h.bill().status, 'PAID', `${label}: captured money is still recorded`);
+      assert.equal(h.bill().paymentIntentId, 'pi_test', label);
+      assert.equal(h.bill().reviewReason, 'PRESCRIPTION_NOT_PAYABLE', `${label}: flagged for refund review`);
+      assert.deepEqual(h.rx(), before, `${label}: the declined refill is not reopened`);
+      assert.equal(h.stock(), 5, `${label}: nothing is dispensed`);
+    } finally { mock.restoreAll(); }
+  }
 });
 
 test('a ledger reference to a missing prescription is flagged, never created', async () => {
@@ -534,7 +560,7 @@ test('late non-pharmacy success cannot reopen a refunded CPT ledger row', async 
 test('late booking capture records refund review without reopening a cancelled appointment', async () => {
   try {
     const h = harness({ bill: { type: 'BOOKING_FEE', referenceId: 'test-apt', status: 'CANCELLED' }, appointment: { status: 'CANCELLED', paymentStatus: 'unpaid' } });
-    const metadata = { billId: 'test-bill', type: 'BOOKING_FEE', region: 'EU' };
+    const metadata = { billId: 'test-bill', type: 'BOOKING_FEE', region: 'US' };
     assert.equal((await h.deliver(metadata)).status, 200);
     assert.equal(h.bill().status, 'PAID');
     assert.equal(h.bill().reviewReason, 'APPOINTMENT_NOT_PAYABLE');
@@ -547,7 +573,7 @@ test('late booking capture records refund review without reopening a cancelled a
 test('booking settlement derives the appointment from its authoritative ledger', async () => {
   try {
     const h = harness({ bill: { type: 'BOOKING_FEE', referenceId: 'test-apt' }, appointment: { status: 'PENDING_PAYMENT' } });
-    assert.equal((await h.deliver({ billId: 'test-bill', type: 'BOOKING_FEE', region: 'EU' })).status, 200);
+    assert.equal((await h.deliver({ billId: 'test-bill', type: 'BOOKING_FEE', region: 'US' })).status, 200);
     assert.equal(h.bill().status, 'PAID');
     assert.equal(h.appointment().status, 'CONFIRMED');
   } finally { mock.restoreAll(); }

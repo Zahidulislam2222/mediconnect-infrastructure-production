@@ -1,3 +1,4 @@
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -40,13 +41,13 @@ for (const region of ['US', 'EU']) {
       assert.equal(selected, region);
       return { send: async command => {
         const input = command.input;
-        if ([process.env.DYNAMO_TABLE_DOCTORS, process.env.TABLE_GRAPH, process.env.DYNAMO_TABLE].includes(input.TableName)) {
+        if ([process.env.DYNAMO_TABLE_DOCTORS, process.env.TABLE_GRAPH, process.env.DYNAMO_TABLE, process.env.TABLE_PATIENTS].includes(input.TableName)) {
           accessCalls++;
           if (accessFails) throw new Error('Test access store unavailable');
         }
         if (input.TableName === process.env.DYNAMO_TABLE_DOCTORS) return { Item: { verificationStatus: approved ? 'APPROVED' : 'REVOKED' } };
         if (input.TableName === process.env.TABLE_GRAPH) return { Item: linked ? { relationship: 'isTreatedBy' } : undefined };
-        if (input.TableName === process.env.DYNAMO_TABLE) return { Item: profileMissing ? undefined : { patientId: 'test-patient', name: 'Test Patient', isIdentityVerified: identityVerified, erasure: { state: erasureState } } };
+        if (input.TableName === process.env.DYNAMO_TABLE || input.TableName === process.env.TABLE_PATIENTS) return { Item: profileMissing ? undefined : { patientId: 'test-patient', name: 'Test Patient', isIdentityVerified: identityVerified, erasure: { state: erasureState } } };
         clinicalCalls++;
         if (input.TableName === process.env.TABLE_ALLERGIES && command.constructor.name === 'GetCommand') {
           assert.deepEqual(input.Key, { patientId: 'test-patient', allergyId: 'test-allergy' });
@@ -58,7 +59,10 @@ for (const region of ['US', 'EU']) {
         }
         assert.ok([process.env.TABLE_ALLERGIES, process.env.TABLE_IMMUNIZATIONS, process.env.TABLE_SDOH,
           process.env.TABLE_MPI, process.env.TABLE_EHR, process.env.TABLE_PRESCRIPTIONS, process.env.DYNAMO_TABLE_VITALS].includes(input.TableName), 'No unexpected clinical/provider work');
-        assert.equal(command.constructor.name, input.TableName === process.env.TABLE_MPI ? 'ScanCommand' : 'QueryCommand');
+        // These two live tables have no patient index: they are read by a filtered Scan, never by an index that does not exist.
+        const scanned = [process.env.TABLE_MPI, process.env.TABLE_SDOH].includes(input.TableName);
+        assert.equal(command.constructor.name, scanned ? 'ScanCommand' : 'QueryCommand');
+        if (input.TableName === process.env.TABLE_SDOH) { assert.equal(input.FilterExpression, 'patientId = :pid'); assert.equal(input.IndexName, undefined); }
         assert.equal(input.ExpressionAttributeValues[':pid'], 'test-patient');
         return { Items: [] };
       } };

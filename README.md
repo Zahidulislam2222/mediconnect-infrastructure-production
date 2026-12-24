@@ -2,13 +2,13 @@
 
 MediConnect connects patient, practitioner, clinic staff and administrator workflows across a React website, regional APIs, editorial content and an AI knowledge service. This repository owns the backend and the platform documentation.
 
-**Public website:** https://mediconnect.zahidul-islam.com · **Maintainer:** [Zahidul Islam](https://github.com/Zahidulislam2222) · **Documentation reviewed:** 2026-10-13
+**Public website:** https://mediconnect.zahidul-islam.com · **Maintainer:** [Zahidul Islam](https://github.com/Zahidulislam2222) · **Documentation reviewed:** 2026-12-23
 
 ## Current delivery
 
-The public website and its CMS-backed article journeys are deployed. Scoped doctor and booking application revisions have been verified in both configured regions. Clinical service activation, patient-data deployment, identity-provider journeys, payment-provider acceptance and operational recovery have additional release gates. The public website explains which services are currently unavailable.
+MediConnect is a demonstration with synthetic data; it does not serve patients. The public website, its CMS-backed articles and the regional services run in a US and an EU region. Payments use the provider's test mode. Newer versions of the services, the website and the content system are built and wait for release.
 
-The knowledge service has reviewed document-processing and isolated local-model runtime implementations. Local authentication, workspace isolation, request privacy and container-replacement checks pass; live models, retrieval quality and operational acceptance are tracked separately. See [release status](docs/RELEASE-STATUS.md) for the evidence boundary.
+The separate knowledge service runs locally only. [Release status](docs/RELEASE-STATUS.md) lists the version of every live component, what is still open in each phase and the limits of the evidence.
 
 ## Repository responsibilities
 
@@ -44,12 +44,12 @@ cd backend_v2
 npm ci
 npm test
 npm run lint
-npm run typecheck:federation
 npm run typecheck:cognito
+npm run typecheck --workspaces --if-present
 npm run build --workspaces --if-present
 ```
 
-From the infrastructure root, run `bash verify_app_vs_iac.sh`. Infrastructure/state work also requires `bash verify_migration.sh` and a reviewed native cloud inventory. Configuration comes from typed settings and documented environment variables; a client-supplied role or region never replaces server authorization.
+From the infrastructure root, run `bash verify_app_vs_iac.sh`. Infrastructure/state work also requires `bash verify_migration.sh` (it reads the live accounts; operator only) and a reviewed native cloud inventory. Configuration comes from typed settings and documented environment variables; a client-supplied role or region never replaces server authorization.
 
 ## Release and operation
 

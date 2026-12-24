@@ -75,7 +75,7 @@ export const searchSNOMED = async (req: Request, res: Response) => {
         });
     } catch (error: any) {
         safeError("SNOMED search failed", error.message);
-        res.status(502).json({ error: "SNOMED API unavailable", details: error.message });
+        res.status(502).json({ error: "SNOMED API unavailable" });
     }
 };
 
@@ -127,7 +127,7 @@ export const getSNOMEDConcept = async (req: Request, res: Response) => {
         res.json(result);
     } catch (error: any) {
         safeError("SNOMED concept fetch failed", error.message);
-        res.status(502).json({ error: "SNOMED API unavailable", details: error.message });
+        res.status(502).json({ error: "SNOMED API unavailable" });
     }
 };
 
@@ -158,7 +158,7 @@ export const getSNOMEDChildren = async (req: Request, res: Response) => {
         });
     } catch (error: any) {
         safeError("SNOMED children fetch failed", error.message);
-        res.status(502).json({ error: "SNOMED API unavailable", details: error.message });
+        res.status(502).json({ error: "SNOMED API unavailable" });
     }
 };
 

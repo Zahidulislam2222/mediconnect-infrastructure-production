@@ -11,7 +11,7 @@ locals {
     "mediconnect-prior-auth"         = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query"]
     "mediconnect-subscriptions"      = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"]
     "mediconnect-doctor-payouts"     = ["dynamodb:PutItem", "dynamodb:Scan"]
-    "mediconnect-webhook-events"     = ["dynamodb:PutItem", "dynamodb:DeleteItem"]
+    "mediconnect-webhook-events"     = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:ConditionCheckItem"]
   }
   booking_runtime_table_arns = {
     for name in keys(local.booking_runtime_additional_table_actions) : name => [

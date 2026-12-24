@@ -1,0 +1,20 @@
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Effect": "Allow",
+            "Principal": {
+                "Federated": "arn:aws:iam::950110266426:oidc-provider/oidc.eks.eu-central-1.amazonaws.com/id/10DD5939B2195EF92160F940FA905703"
+            },
+            "Action": "sts:AssumeRoleWithWebIdentity",
+            "Condition": {
+                "StringEquals": {
+                    "oidc.eks.eu-central-1.amazonaws.com/id/10DD5939B2195EF92160F940FA905703:aud": "sts.amazonaws.com"
+                },
+                "StringLike": {
+                    "oidc.eks.eu-central-1.amazonaws.com/id/10DD5939B2195EF92160F940FA905703:sub": "system:serviceaccount:mediconnect-*:mediconnect-sa"
+                }
+            }
+        }
+    ]
+}

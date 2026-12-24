@@ -6,6 +6,7 @@ import { generateCCD } from '../../../../shared/cda-generator';
 import { writeAuditLog } from '../../../../shared/audit';
 import { safeError } from '../../../../shared/logger';
 import { TABLE_NAMES, setting } from '../../../../shared/settings';
+import { decryptPHI, isPhiCiphertext } from '../../../../shared/kms-crypto';
 
 const TABLE_PATIENTS = setting("DYNAMO_TABLE");
 const TABLE_EHR = TABLE_NAMES.ehr;
@@ -37,6 +38,23 @@ export const generatePatientCDA = async (req: Request, res: Response) => {
         }));
         const patient = patientRes.Item;
         if (!patient) return res.status(404).json({ error: "Patient not found" });
+
+        // Name, date of birth, phone and email are KMS-encrypted at rest, and the stored FHIR name/birthDate hold the same
+        // ciphertext (T8-80). A document is never built from ciphertext: if decryption fails, nothing is generated.
+        let demographics: Record<string, string>;
+        try {
+            demographics = await decryptPHI({
+                name: typeof patient.name === 'string' ? patient.name : '',
+                dob: typeof patient.dob === 'string' ? patient.dob : '',
+                phone: typeof patient.phone === 'string' ? patient.phone : '',
+                email: typeof patient.email === 'string' ? patient.email : '',
+            }, region);
+        } catch {
+            return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'The record could not be read. Please retry later.' });
+        }
+        const plain = (value: unknown) => (typeof value === 'string' && value && !isPhiCiphertext(value) ? value : undefined);
+        const fullName = plain(demographics.name);
+        const nameParts = (fullName ?? '').trim().split(/\s+/).filter(Boolean);
 
         // 2. Get EHR records (clinical notes / problems)
         const ehrRes = await db.send(new QueryCommand({
@@ -76,13 +94,13 @@ export const generatePatientCDA = async (req: Request, res: Response) => {
         const cda = generateCCD({
             patient: {
                 id: patientId,
-                name: patient.name || "Unknown",
-                givenName: patient.resource?.name?.[0]?.given?.[0],
-                familyName: patient.resource?.name?.[0]?.family,
+                name: fullName ?? "Unknown",
+                givenName: nameParts.length > 1 ? nameParts.slice(0, -1).join(' ') : nameParts[0],
+                familyName: nameParts.length > 1 ? nameParts.at(-1) : undefined,
                 gender: patient.gender || patient.resource?.gender,
-                birthDate: patient.dob || patient.resource?.birthDate,
-                phone: patient.phone,
-                email: patient.email,
+                birthDate: plain(demographics.dob) ?? plain(patient.resource?.birthDate),
+                phone: plain(demographics.phone),
+                email: plain(demographics.email),
                 address: patient.resource?.address?.[0]
             },
             author: isDoctor ? { name: authUser.email || "Doctor", npi: authUser.npi } : undefined,
@@ -143,6 +161,6 @@ export const generatePatientCDA = async (req: Request, res: Response) => {
         res.send(cda);
     } catch (error: any) {
         safeError("CDA generation failed", error.message);
-        res.status(500).json({ error: "CDA generation failed", details: error.message });
+        res.status(500).json({ error: "CDA generation failed" });
     }
 };

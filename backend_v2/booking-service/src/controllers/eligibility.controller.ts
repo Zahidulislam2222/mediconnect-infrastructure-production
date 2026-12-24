@@ -8,10 +8,13 @@ import { requestJurisdiction } from '../../../shared/region-context';
 
 import { Request, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
-import { PutCommand, QueryCommand, GetCommand } from '@aws-sdk/lib-dynamodb';
+import { PutCommand } from '@aws-sdk/lib-dynamodb';
 import { getRegionalClient } from '../../../shared/aws-config';
 import { writeAuditLog } from '../../../shared/audit';
 import { setting } from '../../../shared/settings';
+import { PATIENT_ROWS_TABLES, allItems, patientRowsCommand } from '../../../shared/patient-data-tables';
+import { requirePatientClinicalAccess } from '../../../shared/patient-access-http';
+import { safeError } from '../../../shared/logger';
 
 const TABLE_ELIGIBILITY = setting("TABLE_ELIGIBILITY");
 
@@ -141,6 +144,7 @@ export const checkEligibility = async (req: Request, res: Response) => {
         if (!patientId || !payerId || !memberId) {
             return res.status(400).json({ error: 'patientId, payerId, and memberId are required' });
         }
+        if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
 
         const plan = INSURANCE_PLANS.find(p => p.payerId === payerId);
         if (!plan) {
@@ -175,7 +179,8 @@ export const checkEligibility = async (req: Request, res: Response) => {
         res.json(toFHIRResponse(check));
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Eligibility check failed', details: error.message });
+        safeError('Eligibility check failed', error);
+        res.status(500).json({ error: 'Eligibility check failed' });
     }
 };
 
@@ -184,24 +189,23 @@ export const checkEligibility = async (req: Request, res: Response) => {
 export const getEligibilityHistory = async (req: Request, res: Response) => {
     try {
         const { patientId } = req.params;
+        if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
         const region = extractRegion(req);
         const db = getRegionalClient(region);
 
-        const { Items } = await db.send(new QueryCommand({
-            TableName: TABLE_ELIGIBILITY,
-            IndexName: 'patientId-index',
-            KeyConditionExpression: 'patientId = :pid',
-            ExpressionAttributeValues: { ':pid': patientId },
-        }));
+        // The live table is keyed by checkId with no patient index (T8-45): a paginated, filtered Scan.
+        const Items: any[] = await allItems(db as any, startKey =>
+            patientRowsCommand(PATIENT_ROWS_TABLES.eligibilityChecks, patientId, { consistent: false, startKey }));
 
-        const checks = (Items || [])
+        const checks = Items
             .sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
             .map((c: any) => toFHIRResponse(c));
 
         res.json({ resourceType: 'Bundle', type: 'searchset', total: checks.length, entry: checks });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to get eligibility history', details: error.message });
+        safeError('Failed to get eligibility history', error);
+        res.status(500).json({ error: 'Failed to get eligibility history' });
     }
 };
 
@@ -231,6 +235,7 @@ export const batchEligibilityCheck = async (req: Request, res: Response) => {
         if (!patientId || !payerId || !memberId || !serviceCategories || !Array.isArray(serviceCategories)) {
             return res.status(400).json({ error: 'patientId, payerId, memberId, and serviceCategories[] required' });
         }
+        if (!await requirePatientClinicalAccess(req as any, res, patientId)) return;
 
         const plan = INSURANCE_PLANS.find(p => p.payerId === payerId);
         if (!plan) {
@@ -271,6 +276,7 @@ export const batchEligibilityCheck = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Batch eligibility check failed', details: error.message });
+        safeError('Batch eligibility check failed', error);
+        res.status(500).json({ error: 'Batch eligibility check failed' });
     }
 };

@@ -1,19 +1,26 @@
 import { Router } from 'express';
 import * as DoctorController from '../controllers/doctor.controller';
+import * as TierController from '../controllers/tier.controller';
+import { decideCredentialReview, getCredentialReview, listCredentialReviews } from '../controllers/credential-review.controller';
 
 // 🟢 BOTH MIDDLEWARES IMPORTED HERE
 import { authMiddleware } from '../middleware/auth.middleware';
-import { requireDoctorVerification } from '../middleware/verification.middleware';
+import { listIncompleteErasures, retryDoctorErasure } from '../controllers/erasure-retry.controller';
+import { requireCredentialOfficer } from '../middleware/officer.middleware';
+import { requireDoctorRole, requireDoctorVerification } from '../middleware/verification.middleware';
 import multer from 'multer';
 import { uploadDicom } from '../modules/clinical/imaging.controller';
 
 // 🟢 FIX #10: Zod schema validation
 import { validate, CreateDoctorBody, UpdateDoctorBody } from '../../../shared/validation';
+import { UpdateDoctorRateSchema } from '../../../shared/subscription';
 import { z } from 'zod';
+import { createPaidCheckLimiter } from '../../../shared/record-limiter';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024 } });
 
 const router = Router();
+const paidCheckLimiter = createPaidCheckLimiter('doctor:paid-check');
 
 // ─── Zod schemas for verification & closure routes ──────────────────────
 const DoctorIdParams = z.object({
@@ -23,7 +30,8 @@ const DoctorIdParams = z.object({
 const VerifyDiplomaBody = z.object({
     s3Key: z.string().min(1, 'S3 key is required'),
     bucketName: z.string().min(1, 'Bucket name is required'),
-    expectedName: z.string().min(1, 'Expected name is required'),
+    // Sent by older clients and ignored: the stored profile name counts.
+    expectedName: z.string().optional(),
 });
 
 const VerifyIdentityBody = z.object({
@@ -31,6 +39,12 @@ const VerifyIdentityBody = z.object({
     idImage: z.string().optional(),
     gender: z.string().optional(),
 });
+
+const CredentialDecisionBody = z.object({
+    decision: z.enum(['APPROVE', 'REJECT']),
+    note: z.string().trim().min(10, 'A reason of at least 10 characters is required').max(500),
+    reviewVersion: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict();
 
 const RequestClosureBody = z.object({
     reason: z.string().optional(),
@@ -47,6 +61,21 @@ router.post('/register-doctor', authMiddleware, validate({ body: CreateDoctorBod
 // Profile Loading for Dashboards
 router.get('/register-doctor', authMiddleware, DoctorController.getDoctor);
 
+// T3-11: the signed-in doctor's own tier, earnings and consultation rate. Registered before /doctors/:id routes.
+const ownDoctorAccount = [authMiddleware, requireDoctorRole, requireDoctorVerification];
+router.get('/doctors/me/tier', ...ownDoctorAccount, TierController.getDoctorTier);
+router.get('/doctors/me/earnings', ...ownDoctorAccount, TierController.getDoctorEarnings);
+router.put('/doctors/me/rate', ...ownDoctorAccount, validate({ body: UpdateDoctorRateSchema }), TierController.updateDoctorRate);
+
+// Credential review by an administrator (admin portal sign-in only). Registered before /doctors/:id.
+router.get('/doctors/credential-reviews', requireCredentialOfficer, listCredentialReviews);
+router.get('/doctors/credential-reviews/:id', requireCredentialOfficer, validate({ params: DoctorIdParams }), getCredentialReview);
+router.post('/doctors/credential-reviews/:id', requireCredentialOfficer, validate({ params: DoctorIdParams, body: CredentialDecisionBody }), decideCredentialReview);
+
+// Failed erasure steps, repeated by an administrator (T8-47).
+router.get('/doctors/erasures/incomplete', requireCredentialOfficer, listIncompleteErasures);
+router.post('/doctors/erasures/:id/retry', requireCredentialOfficer, validate({ params: DoctorIdParams }), retryDoctorErasure);
+
 // Get Specific Doctor (Patients viewing a doctor's profile)
 router.get('/doctors/:id', authMiddleware, DoctorController.getDoctor);
 
@@ -54,8 +83,8 @@ router.get('/doctors/:id', authMiddleware, DoctorController.getDoctor);
 // 2. VERIFICATION ROUTES (AI-Driven)
 // Obviously, they need access to these to become verified!
 // =============================================================================
-router.post('/doctors/:id/verify-diploma', authMiddleware, validate({ params: DoctorIdParams, body: VerifyDiplomaBody }), DoctorController.verifyDiploma);
-router.post('/doctors/:id/verify-identity', authMiddleware, validate({ params: DoctorIdParams, body: VerifyIdentityBody }), DoctorController.verifyDoctorIdentity);
+router.post('/doctors/:id/verify-diploma', authMiddleware, paidCheckLimiter, validate({ params: DoctorIdParams, body: VerifyDiplomaBody }), DoctorController.verifyDiploma);
+router.post('/doctors/:id/verify-identity', authMiddleware, paidCheckLimiter, validate({ params: DoctorIdParams, body: VerifyIdentityBody }), DoctorController.verifyDoctorIdentity);
 
 
 // =============================================================================

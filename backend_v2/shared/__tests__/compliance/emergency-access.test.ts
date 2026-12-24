@@ -75,13 +75,13 @@ describe('Emergency Access — Time limits', () => {
     );
 
     assert(
-        emergencyAccess.includes('expiresAt > Date.now()'),
+        emergencyAccess.includes('expiresAtMs > Date.now()'),
         'Middleware checks expiry before granting access'
     );
 
     assert(
-        emergencyAccess.includes('activeOverrides.delete'),
-        'Expired overrides are cleaned up from memory'
+        emergencyAccess.includes('ttl: Math.ceil(expiresAt / 1000)') && !/new Map\b/.test(emergencyAccess),
+        'Active overrides live in the table with a TTL, not in one instance'
     );
 });
 

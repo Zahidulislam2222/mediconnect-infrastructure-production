@@ -8,15 +8,21 @@ import { requestJurisdiction } from '../../../../shared/region-context';
 
 import { Request, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
-import { PutCommand, QueryCommand, GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { PutCommand } from '@aws-sdk/lib-dynamodb';
 import { getRegionalClient } from '../../../../shared/aws-config';
 import { writeAuditLog } from '../../../../shared/audit';
+import { safeError } from '../../../../shared/logger';
 import { validateUSCore } from '../../../../shared/us-core-profiles';
 import { setting } from '../../../../shared/settings';
+import { PATIENT_ROWS_TABLES, allItems, patientRowsCommand } from '../../../../shared/patient-data-tables';
 
 const TABLE_SDOH = setting("TABLE_SDOH");
 
 const extractRegion = (req: Request): string => requestJurisdiction(req);
+
+/** One patient's assessments. The live table has no patient index, so the shared module picks the read its schema allows. */
+const patientAssessments = (db: ReturnType<typeof getRegionalClient>, patientId: string): Promise<Record<string, any>[]> =>
+    allItems(db as any, startKey => patientRowsCommand(PATIENT_ROWS_TABLES.sdohAssessments, patientId, { consistent: false, startKey }));
 
 // ─── Z-Codes (ICD-10-CM Social Determinant Codes) ──────────────────────────
 
@@ -337,7 +343,8 @@ export const submitSDOHAssessment = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to submit SDOH assessment', details: error.message });
+        safeError('SDOH assessment submission failed', error);
+        res.status(500).json({ error: 'Failed to submit SDOH assessment' });
     }
 };
 
@@ -349,12 +356,7 @@ export const getPatientSDOHAssessments = async (req: Request, res: Response) => 
         const region = extractRegion(req);
         const db = getRegionalClient(region);
 
-        const { Items } = await db.send(new QueryCommand({
-            TableName: TABLE_SDOH,
-            IndexName: 'patientId-index',
-            KeyConditionExpression: 'patientId = :pid',
-            ExpressionAttributeValues: { ':pid': patientId },
-        }));
+        const Items = await patientAssessments(db, patientId);
 
         const assessments = (Items || [])
             .sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
@@ -372,7 +374,8 @@ export const getPatientSDOHAssessments = async (req: Request, res: Response) => 
         res.json({ resourceType: 'Bundle', type: 'searchset', total: assessments.length, entry: assessments });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to get SDOH assessments', details: error.message });
+        safeError('SDOH assessments read failed', error);
+        res.status(500).json({ error: 'Failed to get SDOH assessments' });
     }
 };
 
@@ -384,12 +387,7 @@ export const getSDOHObservations = async (req: Request, res: Response) => {
         const region = extractRegion(req);
         const db = getRegionalClient(region);
 
-        const { Items } = await db.send(new QueryCommand({
-            TableName: TABLE_SDOH,
-            IndexName: 'patientId-index',
-            KeyConditionExpression: 'patientId = :pid',
-            ExpressionAttributeValues: { ':pid': patientId },
-        }));
+        const Items = await patientAssessments(db, patientId);
 
         // Convert identified risks to FHIR Observations
         const observations: any[] = [];
@@ -419,6 +417,7 @@ export const getSDOHObservations = async (req: Request, res: Response) => {
         res.json({ resourceType: 'Bundle', type: 'searchset', total: observations.length, entry: observations });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to get SDOH observations', details: error.message });
+        safeError('SDOH observations read failed', error);
+        res.status(500).json({ error: 'Failed to get SDOH observations' });
     }
 };

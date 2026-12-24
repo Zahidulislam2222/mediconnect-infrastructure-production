@@ -1,6 +1,6 @@
 # MediConnect platform documentation
 
-Reviewed 2026-10-13 · Maintainer: Zahidul Islam · Public website: https://mediconnect.zahidul-islam.com
+Reviewed 2026-12-23 · Maintainer: Zahidul Islam · Public website: https://mediconnect.zahidul-islam.com
 
 This is the shared documentation for the website, regional backend, CMS and knowledge service. Read the current delivery status before using operational instructions. Feature source, a local test, a deployed artifact and a clinically accepted service are separate milestones.
 

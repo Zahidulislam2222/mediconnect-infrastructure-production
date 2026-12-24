@@ -1,15 +1,18 @@
+import { createHash, randomUUID } from 'crypto';
 import { requestJurisdiction } from '../../../shared/region-context';
 import { Request, Response, NextFunction } from "express";
 import {
     ApiGatewayManagementApi,
     PostToConnectionCommand
 } from "@aws-sdk/client-apigatewaymanagementapi";
-import { PutCommand, QueryCommand, GetCommand, DeleteCommand } from "@aws-sdk/lib-dynamodb";
+import { PutCommand, QueryCommand, GetCommand, DeleteCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
 import { getRegionalClient } from '../../../shared/aws-config';
-import { mapToFHIRCommunication, scrubPII } from "../utils/fhir-mapper";
+import { mapToFHIRCommunication } from "../utils/fhir-mapper";
+import { scrubChatText } from "../utils/pii-scrubber";
 import { writeAuditLog } from "../../../shared/audit";
+import { ACCOUNT_SUSPENDED, isPatientSuspended } from "../../../shared/account-status";
 import { safeLog, safeError } from "../../../shared/logger";
-import { encryptPHI, decryptPHI } from '../../../shared/kms-crypto';
+import { encryptPHI, decryptPHI, isEncrypted, isPhiCiphertext } from '../../../shared/kms-crypto';
 import { TABLE_NAMES, setting } from '../../../shared/settings';
 
 const catchAsync = (fn: any) => (req: Request, res: Response, next: NextFunction) => {
@@ -19,8 +22,46 @@ const catchAsync = (fn: any) => (req: Request, res: Response, next: NextFunction
 const DB_TABLES = {
     get HISTORY() { return TABLE_NAMES.chatHistory; },
     get CONNECTIONS() { return TABLE_NAMES.chatConnections; },
-    GRAPH: "mediconnect-graph-data"
+    get GRAPH() { return setting('TABLE_GRAPH'); },
 };
+
+/**
+ * T8-54: a history item carries the message twice - text and the FHIR Communication copy
+ * (resource.payload[].contentString) - both encrypted at rest. Every copy is answered decrypted. A value that cannot be
+ * decrypted is withheld (text null, payload entry dropped), never answered as ciphertext, and the item says so.
+ */
+async function readableHistoryItem(item: any, region: string) {
+    let withheld = false;
+    const opened = new Map<string, string | null>(); // both copies normally hold the same ciphertext: decrypt it once
+    const readable = async (value: unknown): Promise<unknown> => {
+        if (typeof value !== 'string' || !value) return value;
+        let plain = opened.get(value);
+        if (plain === undefined) {
+            plain = await decryptPHI({ text: value }, region).then(fields => fields.text, () => null);
+            // Still encrypted (stored under two layers), or a key failure on an encrypted value.
+            if (plain === null || isPhiCiphertext(plain) || isEncrypted(plain)) plain = null;
+            opened.set(value, plain);
+        }
+        if (plain === null) withheld = true;
+        return plain;
+    };
+
+    const answer = { ...item };
+    if (item.text !== undefined) answer.text = await readable(item.text);
+    if (Array.isArray(item.resource?.payload)) {
+        const payload = [];
+        for (const entry of item.resource.payload) {
+            const contentString = await readable(entry?.contentString);
+            if (contentString !== null) payload.push(contentString === undefined ? entry : { ...entry, contentString });
+        }
+        answer.resource = { ...item.resource, payload };
+    }
+    if (withheld) {
+        safeError("[CHAT] A history message could not be decrypted; withheld", { region });
+        answer.textUnavailable = true;
+    }
+    return answer;
+}
 
 const generateConversationId = (userA: string, userB: string): string => {
     const sorted = [userA, userB].sort();
@@ -30,6 +71,18 @@ const generateConversationId = (userA: string, userB: string): string => {
 // Use only the authenticated regional context.
 export const extractRegion = (req: Request): string => requestJurisdiction(req);
 
+// An answer to "anything new?" reaches back this far: a line gets its time before it is written, and a write that is tried
+// again can take over ten seconds. It also covers small clock differences between two running copies of this service.
+const NEW_LINES_OVERLAP_MS = 30000;
+const HISTORY_PAGE = 50;
+
+/**
+ * GET /chat/history?recipientId=...            the last 50 messages, as a list
+ * GET /chat/history?recipientId=...&since=...  only what was stored since then, as { messages, checkedAt }; the caller sends
+ *   checkedAt back the next time and may get a line twice; when there are more than one answer holds, checkedAt continues after
+ *   the last line sent. Used beside a video call, which asks every few seconds: an answer
+ *   without messages shows nothing of the record, so it is not written to the audit log as a reading of it.
+ */
 export const getChatHistory = catchAsync(async (req: Request, res: Response) => {
     try {
         const region = extractRegion(req);
@@ -39,9 +92,14 @@ export const getChatHistory = catchAsync(async (req: Request, res: Response) => 
         const requesterId = (req as any).user?.sub;
 
         if (!requesterId || !recipientId) return res.status(400).json({ error: "Missing recipientId or authentication." });
+        const { since } = req.query;
+        const sinceMs = since === undefined ? undefined : Date.parse(String(since));
+        if (sinceMs !== undefined && Number.isNaN(sinceMs)) return res.status(400).json({ error: "since must be a date and time." });
+        const askedAt = new Date().toISOString();
 
         const conversationId = generateConversationId(requesterId, String(recipientId));
-        const isDoctor = (req as any).user?.role === 'doctor';
+        // T8-54 fix: the auth middleware sets isDoctor (there is no role field), so doctors used the patient edge and got 403.
+        const isDoctor = (req as any).user?.isDoctor === true;
         
         const pk = isDoctor ? `DOCTOR#${requesterId}` : `PATIENT#${requesterId}`;
         const sk = isDoctor ? `PATIENT#${recipientId}` : `DOCTOR#${recipientId}`;
@@ -58,36 +116,113 @@ export const getChatHistory = catchAsync(async (req: Request, res: Response) => 
 
         const history = await regionalDb.send(new QueryCommand({
             TableName: DB_TABLES.HISTORY,
-            KeyConditionExpression: "conversationId = :cid",
-            ExpressionAttributeValues: { ":cid": conversationId },
-            Limit: 50,
-            ScanIndexForward: false
+            ...(sinceMs === undefined ? { KeyConditionExpression: "conversationId = :cid", ExpressionAttributeValues: { ":cid": conversationId } } : {
+                KeyConditionExpression: "conversationId = :cid AND #at > :since", ExpressionAttributeNames: { "#at": "timestamp" }, ConsistentRead: true,
+                ExpressionAttributeValues: { ":cid": conversationId, ":since": new Date(sinceMs - NEW_LINES_OVERLAP_MS).toISOString() } }),
+            Limit: HISTORY_PAGE,
+            ScanIndexForward: sinceMs !== undefined
         }));
 
-        await writeAuditLog(requesterId, String(recipientId), "READ_CHAT_HISTORY", "History accessed", { region, ipAddress: req.ip });
+        if (sinceMs === undefined || history.Items?.length) {
+            await writeAuditLog(requesterId, String(recipientId), "READ_CHAT_HISTORY", "History accessed", { region, ipAddress: req.ip });
+        }
 
         // Decrypt PHI-encrypted message text (migration-safe: plaintext passes through)
-        const items = (history.Items || []).reverse();
-        const decryptedItems = await Promise.all(items.map(async (item: any) => {
-            if (item.text) {
-                try {
-                    const decrypted = await decryptPHI({ text: item.text }, region);
-                    return { ...item, text: decrypted.text };
-                } catch {
-                    // Migration safety: return plaintext if decryption fails
-                    return item;
-                }
-            }
-            return item;
-        }));
+        const items = sinceMs === undefined ? (history.Items || []).reverse() : history.Items || [];
+        const decryptedItems = await Promise.all(items.map((item: any) => readableHistoryItem(item, region)));
 
-        res.json(decryptedItems);
+        if (sinceMs === undefined) return res.json(decryptedItems);
+        const more = history.LastEvaluatedKey && items.length;
+        res.json({ messages: decryptedItems, checkedAt: more ? new Date(Date.parse(items[items.length - 1].timestamp) + NEW_LINES_OVERLAP_MS).toISOString() : askedAt });
 
     } catch (error: any) {
         safeError("[CHAT] Failed to fetch chat history", { error: error.message });
         res.status(500).json({ error: "Failed to fetch history" });
     }
 });
+
+// A write is retried only when the key was taken by another message in the same millisecond, or a concurrent resend held it.
+const STORE_ATTEMPTS = 5;
+
+/**
+ * T8-56: the record that makes a client message id usable once. The table key is conversationId + timestamp and the
+ * timestamp is the server's, so a condition on the message row alone never recognises a resend. This row has a key made
+ * only from the sender, the conversation and the id, in its own partition: chat history never returns it, another
+ * sender's id cannot collide with it, and it names no participant (a digest, so export and erasure have nothing to find).
+ */
+const messageIdKey = (senderId: string, conversationId: string, messageId: string) => ({
+    conversationId: `MSGID#${createHash('sha256').update(JSON.stringify([senderId, conversationId, messageId])).digest('hex')}`,
+    timestamp: 'MSGID',
+});
+
+/**
+ * Stores a message and, when the client sent an id, its id record in one transaction, both conditional on the live key.
+ * Returns the message's timestamp, or the first message's timestamp when this id was already stored.
+ */
+async function storeMessage(db: any, message: any, clientMessageId?: string): Promise<{ timestamp: string; duplicate: boolean }> {
+    const TableName = DB_TABLES.HISTORY;
+    const unusedKey = 'attribute_not_exists(conversationId)';
+    const idKey = clientMessageId ? messageIdKey(message.senderId, message.conversationId, clientMessageId) : undefined;
+    const startedAt = Date.now();
+    for (let attempt = 0; ; attempt++) {
+        const timestamp = new Date(startedAt + attempt).toISOString();
+        try {
+            await db.send(new TransactWriteCommand({ TransactItems: [
+                { Put: { TableName, Item: { ...message, timestamp }, ConditionExpression: unusedKey } },
+                ...(idKey ? [{ Put: { TableName, Item: { ...idKey, messageTimestamp: timestamp }, ConditionExpression: unusedKey } }] : []),
+            ] }));
+            return { timestamp, duplicate: false };
+        } catch (error: any) {
+            if (error?.name !== 'TransactionCanceledException') throw error;
+            const [messageReason, idReason] = (error.CancellationReasons ?? []).map((reason: any) => reason?.Code);
+            if (idKey && idReason === 'ConditionalCheckFailed') {
+                const { Item } = await db.send(new GetCommand({ TableName, Key: idKey, ConsistentRead: true }));
+                return { timestamp: Item.messageTimestamp, duplicate: true };
+            }
+            const retryable = [messageReason, idReason].some(code => code === 'ConditionalCheckFailed' || code === 'TransactionConflict');
+            if (!retryable || attempt + 1 >= STORE_ATTEMPTS) throw error;
+        }
+    }
+}
+
+/** False only when the stored message is readable and says something else: then the client reused an id. */
+async function isSameMessage(db: any, conversationId: string, timestamp: string, text: string, region: string): Promise<boolean> {
+    const { Item } = await db.send(new GetCommand({ TableName: DB_TABLES.HISTORY, Key: { conversationId, timestamp }, ConsistentRead: true }));
+    if (!Item?.text) return true;
+    return decryptPHI({ text: Item.text }, region).then(stored => stored.text === text, () => true);
+}
+
+/**
+ * T7-26: live push is a courtesy after the message is stored; the recipient also reads it from history. Nothing here may
+ * fail the send, including a missing gateway endpoint (no WebSocket gateway is configured today).
+ */
+async function pushToRecipient(db: any, region: string, recipientId: string, data: object): Promise<void> {
+    const isEU = region.toUpperCase() === 'EU' || region === 'eu-central-1';
+    const endpoint = isEU ? process.env.AWS_WS_GATEWAY_ENDPOINT_EU : process.env.AWS_WS_GATEWAY_ENDPOINT_US;
+    if (!endpoint) return safeLog("[CHAT] Live push is not configured; message stored without push", { region });
+    const failed = (error: any) => safeError("[CHAT] Live push failed; the message is stored", { region, reason: error?.name });
+    try {
+        // One attempt over the database client's HTTP handler, whose timeouts bound how long the sender waits.
+        const apigw = new ApiGatewayManagementApi({ endpoint, region: isEU ? 'eu-central-1' : 'us-east-1', maxAttempts: 1,
+            ...(db.config?.requestHandler ? { requestHandler: db.config.requestHandler } : {}) });
+        const connections = await db.send(new QueryCommand({
+            TableName: DB_TABLES.CONNECTIONS,
+            IndexName: "UserIdIndex",
+            KeyConditionExpression: "userId = :uid",
+            ExpressionAttributeValues: { ":uid": recipientId }
+        }));
+        await Promise.all((connections.Items || []).map(async (conn: any) => {
+            try {
+                await apigw.send(new PostToConnectionCommand({ ConnectionId: conn.connectionId, Data: JSON.stringify(data) }));
+            } catch (error: any) {
+                if (error?.name !== 'GoneException' && error?.statusCode !== 410) return failed(error);
+                await db.send(new DeleteCommand({ TableName: DB_TABLES.CONNECTIONS, Key: { connectionId: conn.connectionId } }));
+            }
+        }));
+    } catch (error: any) {
+        failed(error);
+    }
+}
 
 export const handleWsEventHttp = catchAsync(async (req: Request, res: Response) => {
     try {
@@ -98,9 +233,9 @@ export const handleWsEventHttp = catchAsync(async (req: Request, res: Response) 
             return res.status(501).json({ code: 'CHAT_ACTION_NOT_IMPLEMENTED' });
         }
         const result = await handleWebSocketEvent({
-            routeKey: 'sendMessage', userId: user.sub, userRole: user.role,
+            routeKey: 'sendMessage', userId: user.sub, userRole: user.isDoctor ? 'doctor' : 'patient',
             region: requestJurisdiction(req),
-            body: { recipientId: req.body.recipientId, text: req.body.content },
+            body: { recipientId: req.body.recipientId, text: req.body.content, messageId: req.body.messageId },
         });
         res.status(result.statusCode).json(result.body);
     } catch (error: any) {
@@ -112,19 +247,6 @@ export const handleWsEventHttp = catchAsync(async (req: Request, res: Response) 
 export const handleWebSocketEvent = async (event: any) => {
     const { routeKey, connectionId, userId, userRole, body, region } = event;
     const regionalDb = getRegionalClient(region);
-
-    const isEU = region.toUpperCase() === 'EU' || region === 'eu-central-1';
-    const awsRegionTarget = isEU ? 'eu-central-1' : 'us-east-1';
-
-    const endpoint = isEU 
-        ? process.env.AWS_WS_GATEWAY_ENDPOINT_EU 
-        : process.env.AWS_WS_GATEWAY_ENDPOINT_US;
-
-    if (!endpoint) {
-        safeError("[CHAT] CRITICAL: WebSocket Gateway Endpoint missing for region", { region: awsRegionTarget });
-    }
-
-    const apigw = new ApiGatewayManagementApi({ endpoint, region: awsRegionTarget });
 
     switch (routeKey) {
         case "$connect":
@@ -165,14 +287,19 @@ export const handleWebSocketEvent = async (event: any) => {
                 return { statusCode: 403, body: { error: "Blocked: No established care relationship." } };
             }
 
+            if (userRole !== 'doctor') {
+                const sender = await regionalDb.send(new GetCommand({ TableName: setting("TABLE_PATIENTS"), Key: { patientId: userId },
+                    ProjectionExpression: "#status", ExpressionAttributeNames: { "#status": "status" } }));
+                if (isPatientSuspended(sender.Item)) return { statusCode: 403, body: ACCOUNT_SUSPENDED };
+            }
+
             const senderType = userRole === 'doctor' ? "Practitioner" : "Patient";
             const recipientType = userRole === 'doctor' ? "Patient" : "Practitioner";
 
             const fhirResource = mapToFHIRCommunication(userId, senderType, recipientId, recipientType, text);
-            const timestamp = new Date().toISOString();
 
             // Encrypt message text as PHI before storage
-            const scrubbedText = scrubPII(text);
+            const scrubbedText = scrubChatText(text);
             let encryptedText: string;
             try {
                 const encrypted = await encryptPHI({ text: scrubbedText }, region);
@@ -181,51 +308,25 @@ export const handleWebSocketEvent = async (event: any) => {
                 return { statusCode: 503, body: { code: 'PHI_ENCRYPTION_UNAVAILABLE' } };
             }
 
-            // Idempotency: use client-provided messageId to prevent duplicate storage
-            const messageId = data.messageId || `${conversationId}:${timestamp}`;
-            try {
-                await regionalDb.send(new PutCommand({
-                    TableName: DB_TABLES.HISTORY,
-                    Item: {
-                        conversationId, timestamp, senderId: userId, recipientId,
-                        text: encryptedText, resource: { ...fhirResource, payload: [{ contentString: encryptedText }] }, isRead: false,
-                        messageId
-                    },
-                    ConditionExpression: "attribute_not_exists(conversationId) AND attribute_not_exists(#ts)",
-                    ExpressionAttributeNames: { "#ts": "timestamp" }
-                }));
-            } catch (dedup: any) {
-                if (dedup.name === 'ConditionalCheckFailedException') {
-                    return { statusCode: 200, body: { status: "Already sent", conversationId, deduplicated: true } };
+            // T8-56: with a client message id a resend is answered with the first message instead of stored again.
+            const messageId = data.messageId || randomUUID();
+            const { timestamp, duplicate } = await storeMessage(regionalDb, {
+                conversationId, senderId: userId, recipientId,
+                text: encryptedText, resource: { ...fhirResource, payload: [{ contentString: encryptedText }] }, isRead: false,
+                messageId
+            }, data.messageId);
+            if (duplicate) {
+                if (!await isSameMessage(regionalDb, conversationId, timestamp, scrubbedText, region)) {
+                    return { statusCode: 409, body: { code: 'MESSAGE_ID_REUSED', error: "This message id was already used for a different message." } };
                 }
-                throw dedup;
+                return { statusCode: 200, body: { status: "Already sent", conversationId, messageId, timestamp, deduplicated: true } };
             }
 
             // Audit log for message creation
             writeAuditLog(userId, recipientId, "CREATE_MESSAGE", "Chat message sent", { region }).catch(() => {});
 
-            const connections = await regionalDb.send(new QueryCommand({
-                TableName: DB_TABLES.CONNECTIONS,
-                IndexName: "UserIdIndex",
-                KeyConditionExpression: "userId = :uid",
-                ExpressionAttributeValues: { ":uid": recipientId }
-            }));
-
-            const deliveryPromises = (connections.Items || []).map(async (conn) => {
-                try {
-                    await apigw.send(new PostToConnectionCommand({
-                        ConnectionId: conn.connectionId,
-                        Data: JSON.stringify({ type: "message", senderId: userId, text: scrubPII(text), conversationId, timestamp })
-                    }));
-                } catch (e: any) {
-                    if (e.name === 'GoneException' || e.statusCode === 410) {
-                        await regionalDb.send(new DeleteCommand({ TableName: DB_TABLES.CONNECTIONS, Key: { connectionId: conn.connectionId } }));
-                    }
-                }
-            });
-
-            await Promise.all(deliveryPromises);
-            return { statusCode: 200, body: { status: "Sent", conversationId } };
+            await pushToRecipient(regionalDb, region, recipientId, { type: "message", senderId: userId, text: scrubbedText, conversationId, timestamp, messageId });
+            return { statusCode: 200, body: { status: "Sent", conversationId, messageId, timestamp } };
 }
 
         case "$disconnect":

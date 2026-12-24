@@ -1,10 +1,10 @@
 import { requestJurisdiction } from '../../../shared/region-context';
 import { Request, Response } from 'express';
 import { getRegionalClient } from '../../../shared/aws-config';
-import { PutCommand, QueryCommand, GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { TransactWriteCommand, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { writeAuditLog } from '../../../shared/audit';
 import { safeError } from '../../../shared/logger';
-import { v4 as uuidv4 } from 'uuid';
+import { isApprovedDoctor } from '../../../shared/emergency-access';
 import { requiredResourceName, setting } from '../../../shared/settings';
 
 const TABLE_APPOINTMENTS = setting("TABLE_APPOINTMENTS");
@@ -193,7 +193,12 @@ export const assignCPTToAppointment = async (req: Request, res: Response) => {
             TableName: TABLE_APPOINTMENTS,
             Key: { appointmentId }
         }));
-        if (!aptRes.Item) return res.status(404).json({ error: "Appointment not found" });
+        const appointment = aptRes.Item;
+        // The codes become a bill for the patient: only the doctor of this visit may set them, and only while approved.
+        if (!appointment || authUser?.isDoctor !== true || appointment.doctorId !== authUser.id || !await isApprovedDoctor(region, authUser.id)) {
+            return res.status(404).json({ error: "Appointment not found" });
+        }
+        if (appointment.status !== 'COMPLETED') return res.status(409).json({ error: "Billing codes are set after the visit is completed" });
 
         // Validate all CPT codes
         const validCodes: CPTCode[] = [];
@@ -210,44 +215,55 @@ export const assignCPTToAppointment = async (req: Request, res: Response) => {
         // Calculate total fee
         const totalFee = validCodes.reduce((sum, c) => sum + c.feeRangeLow, 0);
 
-        // Update appointment with CPT codes
-        await db.send(new UpdateCommand({
-            TableName: TABLE_APPOINTMENTS,
-            Key: { appointmentId },
-            UpdateExpression: "SET cptCodes = :codes, cptFee = :fee, billingUpdatedAt = :now",
-            ExpressionAttributeValues: {
-                ":codes": validCodes.map(c => ({
-                    code: c.code,
-                    description: c.description,
-                    category: c.category,
-                    fee: c.feeRangeLow,
-                    coding: { system: c.system, code: c.code, display: c.description }
-                })),
-                ":fee": totalFee,
-                ":now": new Date().toISOString()
+        // The codes and the bill are saved together and once per visit, so a repeated request cannot bill the patient twice.
+        const now = new Date().toISOString();
+        try {
+            await db.send(new TransactWriteCommand({ TransactItems: [
+                { Update: {
+                    TableName: TABLE_APPOINTMENTS,
+                    Key: { appointmentId },
+                    UpdateExpression: "SET cptCodes = :codes, cptFee = :fee, billingUpdatedAt = :now",
+                    ConditionExpression: "attribute_not_exists(cptCodes) AND doctorId = :doctor AND #s = :completed",
+                    ExpressionAttributeNames: { "#s": "status" },
+                    ExpressionAttributeValues: {
+                        ":codes": validCodes.map(c => ({
+                            code: c.code,
+                            description: c.description,
+                            category: c.category,
+                            fee: c.feeRangeLow,
+                            coding: { system: c.system, code: c.code, display: c.description }
+                        })),
+                        ":fee": totalFee,
+                        ":now": now,
+                        ":doctor": authUser.id,
+                        ":completed": "COMPLETED"
+                    }
+                } },
+                ...(totalFee > 0 ? [{ Put: {
+                    TableName: requiredResourceName("TABLE_TRANSACTIONS"),
+                    ConditionExpression: "attribute_not_exists(billId)",
+                    Item: {
+                        billId: `cpt-${appointmentId}`,
+                        referenceId: appointmentId,
+                        patientId: appointment.patientId,
+                        doctorId: appointment.doctorId,
+                        amount: totalFee,
+                        status: "PENDING",
+                        type: "CPT_CHARGE",
+                        cptCodes: validCodes.map(c => c.code),
+                        createdAt: now
+                    }
+                } }] : []),
+            ] }));
+        } catch (error: any) {
+            if (error?.name === 'TransactionCanceledException' && error.CancellationReasons?.some((reason: any) => reason?.Code === 'ConditionalCheckFailed')) {
+                return res.status(409).json({ error: "Billing codes were already set for this visit" });
             }
-        }));
-
-        // Create billing transaction if fee > 0
-        if (totalFee > 0) {
-            await db.send(new PutCommand({
-                TableName: requiredResourceName("TABLE_TRANSACTIONS"),
-                Item: {
-                    billId: uuidv4(),
-                    referenceId: appointmentId,
-                    patientId: aptRes.Item.patientId,
-                    doctorId: aptRes.Item.doctorId,
-                    amount: totalFee,
-                    status: "PENDING",
-                    type: "CPT_CHARGE",
-                    cptCodes: validCodes.map(c => c.code),
-                    createdAt: new Date().toISOString()
-                }
-            }));
+            throw error;
         }
 
         await writeAuditLog(
-            authUser.sub, aptRes.Item.patientId,
+            authUser.id, appointment.patientId,
             "ASSIGN_CPT_CODES",
             `Codes: ${validCodes.map(c => c.code).join(", ")}, Fee: $${totalFee}`,
             { region, ipAddress: req.ip }
@@ -262,6 +278,7 @@ export const assignCPTToAppointment = async (req: Request, res: Response) => {
         });
     } catch (error: any) {
         safeError("CPT assignment failed", error.message);
-        res.status(500).json({ error: error.message });
+        safeError('[CPT] Request failed', error);
+        res.status(500).json({ error: 'The billing code request failed' });
     }
 };

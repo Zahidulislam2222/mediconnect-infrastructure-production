@@ -10,11 +10,13 @@ import { requestJurisdiction } from '../../../shared/region-context';
 
 import { Request, Response, NextFunction } from 'express';
 import { getRegionalClient } from '../../../shared/aws-config';
+import { allItems } from '../../../shared/patient-data-tables';
 import { PutCommand, QueryCommand, GetCommand, UpdateCommand, ScanCommand, DeleteCommand } from "@aws-sdk/lib-dynamodb";
 import { writeAuditLog } from '../../../shared/audit';
 import { sendNotification } from '../../../shared/notifications';
 import { randomUUID } from 'crypto';
 import { setting } from '../../../shared/settings';
+import { isPhiCiphertext } from '../../../shared/kms-crypto';
 
 // ─── Configuration ──────────────────────────────────────────────────────
 const TABLE_SHIFTS = setting("TABLE_SHIFTS");
@@ -83,6 +85,25 @@ export const createShift = catchAsync(async (req: Request, res: Response) => {
     res.status(201).json({ message: "Shift created", shiftId });
 });
 
+const byNewest = <T extends { createdAt?: string }>(rows: T[]): T[] => rows.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+
+/**
+ * The newest rows with these values. Every page is read before the list is cut: a Limit on the scan would pick arbitrary
+ * rows before the filter, and the live tables have no index for these fields (found 2026-12-23).
+ */
+async function newestRows(docClient: Parameters<typeof allItems>[0], TableName: string, filter: Record<string, unknown>, limit: number) {
+    const wanted = Object.entries(filter).filter(([, value]) => value);
+    const rows = await allItems(docClient, ExclusiveStartKey => new ScanCommand({
+        TableName, ExclusiveStartKey,
+        ...(wanted.length && {
+            FilterExpression: wanted.map((_, i) => `#f${i} = :f${i}`).join(' AND '),
+            ExpressionAttributeNames: Object.fromEntries(wanted.map(([name], i) => [`#f${i}`, name])),
+            ExpressionAttributeValues: Object.fromEntries(wanted.map(([, value], i) => [`:f${i}`, value])),
+        }),
+    }));
+    return byNewest(rows).slice(0, limit);
+}
+
 export const getShifts = catchAsync(async (req: Request, res: Response) => {
     const region = extractRegion(req);
     const docClient = getRegionalClient(region);
@@ -91,27 +112,19 @@ export const getShifts = catchAsync(async (req: Request, res: Response) => {
     const { staffId, department } = req.query;
 
     if (staffId) {
-        const response = await docClient.send(new QueryCommand({
+        // The index has no sort key, so a Limit would pick arbitrary shifts: every page is read, then the newest 50 are kept.
+        const shifts = await allItems(docClient, ExclusiveStartKey => new QueryCommand({
             TableName: TABLE_SHIFTS,
             IndexName: "StaffIndex",
             KeyConditionExpression: "staffId = :sid",
             ExpressionAttributeValues: { ":sid": staffId },
-            ScanIndexForward: false,
-            Limit: 50,
+            ExclusiveStartKey,
         }));
 
-        return res.json({ shifts: response.Items || [] });
+        return res.json({ shifts: byNewest(shifts).slice(0, 50) });
     }
 
-    // Scan with optional department filter
-    const scanParams: any = { TableName: TABLE_SHIFTS, Limit: 100 };
-    if (department) {
-        scanParams.FilterExpression = "department = :dept";
-        scanParams.ExpressionAttributeValues = { ":dept": department };
-    }
-
-    const response = await docClient.send(new ScanCommand(scanParams));
-    res.json({ shifts: response.Items || [] });
+    res.json({ shifts: await newestRows(docClient, TABLE_SHIFTS, { department }, 100) });
 });
 
 export const updateShift = catchAsync(async (req: Request, res: Response) => {
@@ -258,28 +271,7 @@ export const getTasks = catchAsync(async (req: Request, res: Response) => {
 
     const { assignedTo, status } = req.query;
 
-    if (assignedTo) {
-        const response = await docClient.send(new QueryCommand({
-            TableName: TABLE_TASKS,
-            IndexName: "AssigneeIndex",
-            KeyConditionExpression: "assignedTo = :aid",
-            ExpressionAttributeValues: { ":aid": assignedTo },
-            ScanIndexForward: false,
-            Limit: 50,
-        }));
-
-        return res.json({ tasks: response.Items || [] });
-    }
-
-    const scanParams: any = { TableName: TABLE_TASKS, Limit: 100 };
-    if (status) {
-        scanParams.FilterExpression = "#s = :s";
-        scanParams.ExpressionAttributeNames = { "#s": "status" };
-        scanParams.ExpressionAttributeValues = { ":s": status };
-    }
-
-    const response = await docClient.send(new ScanCommand(scanParams));
-    res.json({ tasks: response.Items || [] });
+    res.json({ tasks: await newestRows(docClient, TABLE_TASKS, { assignedTo, status }, 100) });
 });
 
 export const updateTask = catchAsync(async (req: Request, res: Response) => {
@@ -369,16 +361,17 @@ export const getAnnouncements = catchAsync(async (req: Request, res: Response) =
     const region = extractRegion(req);
     const docClient = getRegionalClient(region);
 
-    const response = await docClient.send(new ScanCommand({
-        TableName: TABLE_ANNOUNCEMENTS,
-        FilterExpression: "isActive = :active",
-        ExpressionAttributeValues: { ":active": true },
-        Limit: 50,
-    }));
-
-    const items = (response.Items || []).sort((a: any, b: any) =>
-        (b.createdAt || "").localeCompare(a.createdAt || "")
-    );
+    // The newest 50 active ones. A Limit on the scan would pick 50 arbitrary rows before the filter.
+    const active: Record<string, any>[] = [];
+    let ExclusiveStartKey: Record<string, unknown> | undefined;
+    do {
+        const page: any = await docClient.send(new ScanCommand({
+            TableName: TABLE_ANNOUNCEMENTS, FilterExpression: "isActive = :active", ExpressionAttributeValues: { ":active": true }, ExclusiveStartKey,
+        }));
+        active.push(...(page.Items ?? []));
+        ExclusiveStartKey = page.LastEvaluatedKey;
+    } while (ExclusiveStartKey);
+    const items = active.sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || "")).slice(0, 50);
 
     res.json({ announcements: items });
 });
@@ -490,7 +483,9 @@ export const getStaffDirectory = catchAsync(async (req: Request, res: Response) 
 
     const staff = (response.Items || []).map((doc: any) => ({
         id: doc.doctorId,
-        name: doc.name,
+        // Doctor names are KMS-encrypted at rest and the staff service holds no data key (T8-80): ciphertext is shown as
+        // no name rather than as a string of encrypted text.
+        name: isPhiCiphertext(doc.name) ? null : doc.name,
         department: doc.specialization || "General",
         status: doc.verificationStatus,
     }));

@@ -5,6 +5,8 @@ services:
     build:
       context: .
       dockerfile: backend_v2/patient-service/Dockerfile
+      args:
+        - NODE_VERSION
     ports:
       - "8081:8081"
     environment:
@@ -19,6 +21,8 @@ services:
     build:
       context: .
       dockerfile: backend_v2/doctor-service/Dockerfile
+      args:
+        - NODE_VERSION
     ports:
       - "8082:8082"
     environment:
@@ -33,6 +37,8 @@ services:
     build:
       context: .
       dockerfile: backend_v2/booking-service/Dockerfile
+      args:
+        - NODE_VERSION
     ports:
       - "8083:8083"
     environment:
@@ -47,6 +53,8 @@ services:
     build:
       context: .
       dockerfile: backend_v2/communication-service/Dockerfile
+      args:
+        - NODE_VERSION
     ports:
       - "8084:8084"
     environment:
@@ -71,6 +79,8 @@ services:
     build:
       context: .
       dockerfile: backend_v2/staff-service/Dockerfile
+      args:
+        - NODE_VERSION
     ports:
       - "8086:8086"
     environment:

@@ -1,5 +1,5 @@
 import { v4 as uuidv4 } from 'uuid';
-import { z } from 'zod';
+import { deviceTime } from './vital-data';
 
 // Stable terminology and unit identifiers, not provider endpoints or adjustable thresholds.
 const OBSERVATION_CATEGORY = 'http://terminology.hl7.org/CodeSystem/observation-category';
@@ -13,7 +13,7 @@ const MEASUREMENTS = [
 
 export function mapVitalObservations(patientId: string, items: Record<string, unknown>[]) {
   return items.flatMap(item => {
-    const time = z.string().datetime({ offset: true }).safeParse(item.timestamp ?? item.createdAt);
+    const time = deviceTime.safeParse(item.timestamp ?? item.createdAt);
     return MEASUREMENTS.flatMap(measurement => {
       const value = item[measurement.field];
       if (typeof value !== 'number' || !Number.isFinite(value)) return [];

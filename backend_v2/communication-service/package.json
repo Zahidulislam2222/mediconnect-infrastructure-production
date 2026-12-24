@@ -7,15 +7,14 @@
         "start": "node dist/communication-service/src/index.js",
         "dev": "nodemon src/index.ts",
         "build": "tsc",
-        "test": "npm run build && node ../scripts/service_health_test.mjs communication-service && node --test ../scripts/clinical_unavailable_test.mjs",
+        "test": "npm run build && node ../scripts/service_health_test.mjs communication-service && node --test ../scripts/clinical_unavailable_test.mjs && node ../scripts/comm_ai_patient_access_test.mjs && node ../scripts/chat_send_http_test.mjs && node ../scripts/video_check_in_http_test.mjs",
         "typecheck": "tsc --noEmit"
     },
     "dependencies": {
+        "@anthropic-ai/sdk": "^1.17.0",
         "@aws-sdk/client-apigatewaymanagementapi": "^3.995.0",
-        "@aws-sdk/client-bedrock-runtime": "^3.995.0",
         "@aws-sdk/client-chime-sdk-media-pipelines": "^3.995.0",
         "@aws-sdk/client-chime-sdk-meetings": "^3.995.0",
-        "@aws-sdk/client-comprehendmedical": "^3.995.0",
         "@aws-sdk/client-dynamodb": "^3.500.0",
         "@aws-sdk/client-kms": "^3.995.0",
         "@aws-sdk/client-rekognition": "^3.995.0",
@@ -24,8 +23,6 @@
         "@aws-sdk/client-sqs": "^3.1014.0",
         "@aws-sdk/client-ssm": "^3.983.0",
         "@aws-sdk/lib-dynamodb": "^3.500.0",
-        "@azure/cosmos": "^4.9.1",
-        "@google-cloud/firestore": "^8.3.0",
         "@smithy/node-http-handler": "^4.4.10",
         "aws-jwt-verify": "^5.1.1",
         "axios": "^1.13.4",
@@ -38,10 +35,9 @@
         "jspdf": "^4.2.1",
         "jspdf-autotable": "^5.0.7",
         "morgan": "^1.10.1",
-        "openai": "^4.104.0",
         "uuid": "^8.3.2",
         "winston": "^3.11.0",
-        "ws": "^8.19.0"
+        "ws": "^8.23.1"
     },
     "devDependencies": {
         "@types/cors": "^2.8.19",

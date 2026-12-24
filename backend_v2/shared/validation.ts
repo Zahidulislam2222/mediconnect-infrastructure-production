@@ -52,7 +52,7 @@ export function validate(schemas: ValidationSchemas) {
             if (!result.success) {
                 errors.push(...formatZodErrors(result.error, 'params'));
             } else {
-                req.params = result.data;
+                req.params = result.data as Request['params'];
             }
         }
 
@@ -68,7 +68,7 @@ export function validate(schemas: ValidationSchemas) {
 }
 
 function formatZodErrors(error: ZodError, location: string) {
-    return error.errors.map(e => ({
+    return error.issues.map(e => ({
         location,
         field: e.path.join('.'),
         message: e.message
@@ -96,6 +96,7 @@ export const CancelBookingBody = z.object({
 
 export const UpdateAppointmentBody = z.object({
     appointmentId: z.string().uuid('Invalid appointment ID format'),
+    // The controller accepts only true, only from the patient and only near the start; false is refused there with a reason.
     patientArrived: z.boolean().optional(),
     status: z.enum([
         'CONFIRMED', 'IN_PROGRESS', 'COMPLETED',
@@ -123,6 +124,8 @@ export const PayBillBody = z.object({
 });
 
 export const GetBillingQuery = z.object({
+    /** Only the bills of this prescription or visit. */
+    referenceId: z.string().trim().min(1).max(200).optional(),
     patientId: z.string().min(1, 'Patient ID is required'),
     startKey: z.string().optional(),
 });
@@ -149,7 +152,7 @@ export const CreatePatientBody = z.object({
     phone: z.string().optional(),
     consentDetails: z.object({
         agreedToTerms: z.literal(true, {
-            errorMap: () => ({ message: 'You must agree to the Terms and Privacy Policy' })
+            error: 'You must agree to the Terms and Privacy Policy'
         }),
         policyVersion: z.string().optional(),
     }),
@@ -159,7 +162,7 @@ export const UpdateProfileBody = z.object({
     name: z.string().min(1).max(200).optional(),
     avatar: z.string().optional(),
     phone: z.string().optional(),
-    address: z.any().optional(),
+    address: z.string().max(500).optional(),
     preferences: z.any().optional(),
     dob: z.string().optional().refine(
         (val) => {
@@ -190,11 +193,12 @@ export const VerifyIdentityBody = z.object({
 export const CreateDoctorBody = z.object({
     email: z.string().email('Invalid email format'),
     name: z.string().min(1, 'Name is required').max(200),
-    specialization: z.string().min(1, 'Specialization is required'),
+    // Optional (T8-31): the hub's first sign-in sends no specialty and createDoctor defaults it; when sent it must not be empty.
+    specialization: z.string().trim().min(1, 'Specialization must not be empty').optional(),
     consultationFee: z.number().min(0, 'Consultation fee must be non-negative').optional(),
     consentDetails: z.object({
         agreedToTerms: z.literal(true, {
-            errorMap: () => ({ message: 'You must agree to the Terms and Privacy Policy' })
+            error: 'You must agree to the Terms and Privacy Policy'
         }),
         policyVersion: z.string().optional(),
     }),
@@ -224,19 +228,33 @@ export const SymptomCheckBody = z.object({
 export const ClinicalImageBody = z.object({
     imageBase64: z.string().min(1, 'Image data is required'),
     patientId: z.string().min(1, 'Patient ID is required'),
+    /** Older clients send one; the service asks its own fixed question (content/assistant-copy.json). */
     prompt: z.string().max(2000).optional(),
 });
 
+// Phase 4 review #5: the hub (PatientRecords.tsx) sends modelType and vitals {temp, heartRate, bpSys, age} plus visit
+// counts; the schema used to strip them, so the handler read undefined vitals.
+const clinicalMeasure = (max: number) => z.number().finite().min(0).max(max);
+export const PREDICTION_MODEL_TYPES = ['SEPSIS', 'READMISSION', 'NO_SHOW'] as const;
 export const PredictRiskBody = z.object({
     patientId: z.string().min(1, 'Patient ID is required'),
-    symptoms: z.array(z.string()).optional(),
+    modelType: z.enum(PREDICTION_MODEL_TYPES),
+    vitals: z.object({
+        temp: clinicalMeasure(120), heartRate: clinicalMeasure(400), bpSys: clinicalMeasure(400), age: clinicalMeasure(150),
+    }),
+    history: z.object({
+        recentVisits: z.number().int().min(0).max(10000).optional(),
+        missedAppointments: z.number().int().min(0).max(10000).optional(),
+    }).optional(),
+    symptoms: z.array(z.string().max(500)).max(50).optional(),
     medicalHistory: z.string().max(10000).optional(),
 });
 
 export const SummarizeConsultationBody = z.object({
     transcript: z.string().min(1, 'Consultation transcript is required').max(50000),
     patientId: z.string().min(1, 'Patient ID is required'),
-    doctorId: z.string().min(1, 'Doctor ID is required'),
+    // The note belongs to the signed-in doctor; the website never sent this field, so requiring it refused every note.
+    doctorId: z.string().optional(),
 });
 
 // ─── CHAT / VIDEO SCHEMAS ────────────────────────────────────────────────
@@ -246,6 +264,8 @@ export const ChatWsEventBody = z.object({
     recipientId: z.string().min(1, 'Recipient ID is required'),
     content: z.string().max(10000).optional(),
     appointmentId: z.string().optional(),
+    // T8-56: chosen by the client per message (a UUID) and repeated on a resend, so the message is stored once. Optional.
+    messageId: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/, 'Invalid message ID format').optional(),
 });
 
 export const VideoSessionBody = z.object({

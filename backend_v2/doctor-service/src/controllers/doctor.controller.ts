@@ -1,4 +1,5 @@
-import { requestJurisdiction } from '../../../shared/region-context';
+import { DEFAULT_SPECIALTY, specialtyConcept } from '../content/specialty';
+import { requestJurisdiction, resolveAuthRegion } from '../../../shared/region-context';
 // C:\Dev\mediconnect-project\mediconnect-infrastructure-develop\backend_v2\doctor-service\src\controllers\doctor.controller.ts
 
 import { NextFunction, Request, Response } from 'express';
@@ -10,16 +11,19 @@ import { PublishCommand } from "@aws-sdk/client-sns";
 import { google } from 'googleapis';
 import { PutCommand, GetCommand, UpdateCommand, ScanCommand, QueryCommand, DeleteCommand, BatchWriteCommand } from "@aws-sdk/lib-dynamodb";
 import { getRegionalClient, getRegionalS3Client, getRegionalRekognitionClient, getRegionalSNSClient, getRegionalSESClient, getRegionalCognitoClient } from '../../../shared/aws-config';
-import { encryptToken, decryptToken, encryptPHI, decryptPHI } from '../../../shared/kms-crypto';
+import { encryptToken, decryptToken, encryptPHI, decryptPHI, isPhiCiphertext } from '../../../shared/kms-crypto';
 import { writeAuditLog } from '../../../shared/audit';
+import { PATIENT_ROWS_TABLES, allItems, rowPrimaryKey } from '../../../shared/patient-data-tables';
 import jwt from 'jsonwebtoken';
 import { GoogleAuth } from "google-auth-library";
+import { loadAnalyticsRow, loadAnalyticsRows, AnalyticsRow } from '../../../shared/analytics-sink';
 import { SendEmailCommand } from "@aws-sdk/client-ses";
 import { AdminDeleteUserCommand } from "@aws-sdk/client-cognito-identity-provider";
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { safeLog, safeError } from '../../../shared/logger';
+import { ownAvatarKey, readableAvatar } from '../../../shared/avatar-key';
 import { publishEvent, EventType } from '../../../shared/event-bus';
-import { TABLE_NAMES, requiredEnv, setting } from '../../../shared/settings';
+import { TABLE_NAMES, requiredEnv, regionalBucket, requiredPositiveInteger, setting } from '../../../shared/settings';
 
 // 🟢 FIX 1: Use Getter to prevent loading race condition
 const CONFIG = {
@@ -33,23 +37,16 @@ const catchAsync = (fn: any) => (req: Request, res: Response, next: NextFunction
 
 export const extractRegion = (req: Request): string => requestJurisdiction(req);
 
-async function signAvatarUrl(avatarKey: string | null, region: string): Promise<string | null> {
-    if (!avatarKey) return null;
-
-    let finalKey = avatarKey;
-
-    if (avatarKey.startsWith('http')) {
-
-        const match = avatarKey.match(/(patient|doctor)\/[a-zA-Z0-9-]+\/[^?]+/);
-        if (match) finalKey = match[0];
-        else return avatarKey;
-    }
+async function signAvatarUrl(avatarKey: string | null, region: string, ownerId: string): Promise<string | null> {
+    // Review 3 #3: only the row owner's own single-folder object is ever signed (see readableAvatar).
+    const readable = readableAvatar('doctor', ownerId, avatarKey);
+    if (readable.kind === 'none') return null;
+    if (readable.kind === 'external') return readable.url;
+    const finalKey = readable.key;
 
     try {
         const regionalS3 = getRegionalS3Client(region);
-        const baseBucket = setting("BUCKET_NAME");
-const isEU = region.toUpperCase() === 'EU';
-const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : baseBucket;
+    const bucketName = doctorBucket(region);
 
         const command = new GetObjectCommand({ Bucket: bucketName, Key: finalKey });
         return await getSignedUrl(regionalS3, command, { expiresIn: 900 });
@@ -97,7 +94,7 @@ export const createDoctor = catchAsync(async (req: Request, res: Response) => {
         ],
         name: [{ use: "official", text: name, family: name.split(' ').pop(), given: name.split(' ').slice(0, -1) }],
         telecom: [{ system: "email", value: email, use: "work" }],
-        qualification: [{ code: { coding: [{ system: "http://terminology.hl7.org/CodeSystem/v2-0360", code: "MD", display: specialization || 'General Practice' }], text: specialization || 'General Practice' } }],
+        qualification: [{ code: { coding: [{ system: "http://terminology.hl7.org/CodeSystem/v2-0360", code: "MD", display: specialization || DEFAULT_SPECIALTY.name }], text: specialization || DEFAULT_SPECIALTY.name } }],
         meta: { lastUpdated: new Date().toISOString(), versionId: "1" }
     };
 
@@ -107,7 +104,7 @@ export const createDoctor = catchAsync(async (req: Request, res: Response) => {
         active: true,
         practitioner: { reference: `Practitioner/${finalId}` },
         code: [{ coding: [{ system: "http://terminology.hl7.org/CodeSystem/practitioner-role", code: "doctor", display: "Doctor" }] }],
-        specialty: [{ coding: [{ system: "http://snomed.info/sct", code: specialization || "394814009", display: specialization || "General practice" }] }],
+        specialty: [specialtyConcept(specialization)],
         availableTime: schedule ? schedule.map((s: any) => ({
             daysOfWeek: [s.day?.toLowerCase()],
             availableStartTime: s.startTime,
@@ -115,7 +112,7 @@ export const createDoctor = catchAsync(async (req: Request, res: Response) => {
         })) : [],
     };
 
-    // 🟢 FIX #8: Encrypt PHI (doctor name) at rest using KMS envelope encryption
+    // 🟢 FIX #8: Encrypt PHI (doctor name) at rest with field encryption (shared/kms-crypto.ts, AES-256-GCM)
     let encryptedName: string;
     try {
         const encryptedPHI = await encryptPHI({ name }, region);
@@ -133,7 +130,7 @@ export const createDoctor = catchAsync(async (req: Request, res: Response) => {
         doctorId: finalId,
         email,
         name: encryptedName,
-        specialization: specialization || 'General Practice',
+        specialization: specialization || DEFAULT_SPECIALTY.name,
         licenseNumber: licenseNumber || 'PENDING_VERIFICATION',
         verificationStatus: 'UNVERIFIED',
         isEmailVerified: true,
@@ -176,14 +173,14 @@ export const createDoctor = catchAsync(async (req: Request, res: Response) => {
         await regionalSns.send(new PublishCommand({
             TopicArn: topicArn,
             Subject: "🩺 NEW DOCTOR REGISTRATION",
-            Message: `A new doctor (${email}) has registered on the platform.\nName: ${name}\nSpecialization: ${specialization || 'N/A'}\n\nThey have consented to terms and are currently UNVERIFIED. Awaiting credential upload.`
+            Message: `A new doctor (${email}) has registered on the platform.\nName: ${name}\nSpecialization: ${specialization || DEFAULT_SPECIALTY.name}\n\nThey have consented to terms and are currently UNVERIFIED. Awaiting credential upload.`
         }));
     } catch (snsErr) {
         safeError("Failed to alert admin of new doctor", snsErr);
     }
 
     // Event bus: doctor registered
-    publishEvent(EventType.DOCTOR_REGISTERED, { doctorId: finalId, email, specialization: specialization || 'General Practice' }, extractRegion(req)).catch(() => {});
+    publishEvent(EventType.DOCTOR_REGISTERED, { doctorId: finalId, email, specialization: specialization || DEFAULT_SPECIALTY.name }, extractRegion(req)).catch(() => {});
 
     res.status(201).json({ message: "Doctor profile created", profile: item });
 });
@@ -203,7 +200,7 @@ export const verifyDoctorIdentity = catchAsync(async (req: Request, res: Respons
         Key: { doctorId: userId }
     }));
 
-    if (!userCheck.Item) {
+    if (isErasedRow(userCheck.Item)) {
         return res.status(401).json({ error: "Security Alert: Doctor account no longer exists." });
     }
 
@@ -211,9 +208,7 @@ export const verifyDoctorIdentity = catchAsync(async (req: Request, res: Respons
     const regionalS3 = getRegionalS3Client(region);
     const regionalRek = getRegionalRekognitionClient(region);
 
-    const baseBucket = setting("BUCKET_NAME");
-const isEU = region.toUpperCase() === 'EU';
-const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : baseBucket;
+    const bucketName = doctorBucket(region);
 
     if (idImage) {
         await regionalS3.send(new PutObjectCommand({
@@ -230,8 +225,37 @@ const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : 
         SimilarityThreshold: 80
     });
 
-    const aiResponse = await regionalRek.send(compareCmd);
+    let aiResponse;
+    try {
+        aiResponse = await regionalRek.send(compareCmd);
+    } catch (error) {
+        // T8-69: the comparison failed after this request replaced the ID card; if erasure ran meanwhile, that card is
+        // the retained legal record and must get its retention tags back before the error propagates.
+        // Phase 4 review #10: strongly consistent (an erasure that just started is seen), and a failure of this clean-up
+        // is logged, never thrown in place of the comparison error.
+        if (idImage) {
+            try {
+                // Review 2 #5: a failed re-read is logged below; it never tags a live doctor's current ID card.
+                const latest = await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: userId }, ConsistentRead: true }));
+                if (isErasedRow(latest.Item)) await applyErasureFileRules(regionalS3, bucketName, { idCardKey });
+            } catch (cleanupError: any) {
+                safeError("Erasure re-check after a failed face comparison failed", cleanupError);
+            }
+        }
+        throw error;
+    }
     if (!aiResponse.FaceMatches || aiResponse.FaceMatches.length === 0) {
+        if (idImage) {
+            // No write follows, so nothing refuses an erased doctor here: if erasure ran meanwhile, the upload replaced
+            // the retained ID card, which must keep its retention tags.
+            // Strongly consistent so an erasure that just started is seen; a failed read never turns the answer into a 500.
+            try {
+                const latest = await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: userId }, ConsistentRead: true }));
+                if (isErasedRow(latest.Item)) await applyErasureFileRules(regionalS3, bucketName, { idCardKey });
+            } catch (readError: any) {
+                safeError("Erasure re-check after face mismatch failed", readError);
+            }
+        }
         return res.json({ verified: false, message: "Face does not match Medical ID card." });
     }
 
@@ -241,18 +265,22 @@ const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : 
         Body: Buffer.from(selfieImage, 'base64'), ContentType: 'image/jpeg'
     }));
 
-    await docClient.send(new UpdateCommand({
-        TableName: CONFIG.DYNAMO_TABLE,
-        Key: { doctorId: userId },
-        UpdateExpression: "set avatar = :a, isIdentityVerified = :v, identityStatus = :s, #g = :g, #res.#gen = :g",
-    ExpressionAttributeNames: {
-        "#g": "gender",
-        "#res": "resource",
-        "#gen": "gender"
-    },
-    ExpressionAttributeValues: {
-        ':a': selfieKey, ':v': true, ':s': "VERIFIED", ':g': gender }
-    }));
+    try {
+        await docClient.send(new UpdateCommand({
+            TableName: CONFIG.DYNAMO_TABLE,
+            Key: { doctorId: userId },
+            // T8-60: the ID-check selfie is identity evidence, never a profile photo: kept under identitySelfieKey.
+            UpdateExpression: "set identitySelfieKey = :a, isIdentityVerified = :v, identityStatus = :s, #g = :g, #res.#gen = :g",
+            ConditionExpression: NOT_ERASED_CONDITION,
+            ExpressionAttributeNames: { "#g": "gender", "#res": "resource", "#gen": "gender" },
+            ExpressionAttributeValues: { ':a': selfieKey, ':v': true, ':s': "VERIFIED", ':g': gender, ':erasedStatus': ERASED_STATUS }
+        }));
+    } catch (error: any) {
+        if (!isErasedOrMissing(error)) throw error;
+        // Erased while this request ran: apply the erasure's file rules to what this request uploaded.
+        await applyErasureFileRules(regionalS3, bucketName, { selfieKey, idCardKey: idImage ? idCardKey : undefined });
+        return res.status(404).json({ error: 'Doctor not found' });
+    }
 
     await writeAuditLog(userId, userId, "IDENTITY_VERIFIED", "Doctor AI facial biometric match successful", {
         region, ipAddress: req.ip
@@ -261,53 +289,232 @@ const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : 
     return res.json({ verified: true, message: "Doctor Identity Verified" });
 });
 
+/**
+ * Fields any signed-in user may see about a doctor: the booking card (T8-53). One list for getDoctors and getDoctor.
+ * T8-60 (owner decision 2026-12-06): no doctor photo is public; the card carries avatar null and clients show initials.
+ * Rows verified before T8-60 hold the ID-check selfie in avatar, which this also keeps private.
+ */
+async function publicDoctorCard(doc: any, name: string, _region: string) {
+    return {
+        doctorId: doc.doctorId,
+        name,
+        specialization: doc.specialization,
+        avatar: null,
+        bio: doc.bio,
+        consultationFee: doc.consultationFee,
+        verificationStatus: doc.verificationStatus,
+        schedule: doc.schedule,
+    };
+}
+
+/** verificationStatus of an erased doctor (set by deleteDoctor; protocol constant of the doctors table). */
+export const ERASED_STATUS = 'DELETED';
+/** Waiting for an administrator's credential review (credential-review.controller.ts). */
+export const REVIEW_PENDING_STATUS = 'PENDING_OFFICER_APPROVAL';
+// Shared with admin-service (utils/doctor_status.py, routers/closures.py): closure requested, account paused meanwhile.
+const PENDING_CLOSURE_STATUS = 'PENDING_CLOSURE';
+/** closureStatus set by admin-service approve_closure (protocol constant shared with routers/closures.py). */
+const CLOSURE_APPROVED_STATUS = 'APPROVED_FOR_DELETION';
+const SUSPENDED_STATUS = 'SUSPENDED';
+/**
+ * Condition for every doctor write except the erasure itself (T8-62): the row exists (no upsert of a phantom row) and
+ * is not erased, so a token issued before erasure cannot write data back. "Erased" is the DELETED status OR the
+ * erasure marker (erasureStartedAt, set by the first erasure write and never removed), so a row whose status was
+ * changed afterwards still counts as erased (T8-62 review 1). Rows without a status are not erased.
+ */
+export const NOT_ERASED_CONDITION = 'attribute_exists(doctorId) AND attribute_not_exists(erasureStartedAt) AND (attribute_not_exists(verificationStatus) OR verificationStatus <> :erasedStatus)';
+/** The same rule for a row already read (early checks before uploads). */
+export const isErasedRow = (row: Record<string, any> | undefined) => !row || row.verificationStatus === ERASED_STATUS || row.erasureStartedAt !== undefined;
+const isErasedOrMissing = (error: any) => error?.name === 'ConditionalCheckFailedException';
+/**
+ * Phase 4 review #6: a suspended doctor stays suspended until an admin reactivates them; an identity change, a diploma
+ * upload cannot move them to another status. Used with ":suspendedStatus": SUSPENDED_STATUS.
+ */
+const NOT_SUSPENDED_CONDITION = '(attribute_not_exists(verificationStatus) OR verificationStatus <> :suspendedStatus)';
+/** After a refused conditional write: was the row erased (404) or is the doctor suspended (409)? */
+async function refusedStatusWrite(docClient: any, id: string): Promise<'erased' | 'suspended' | 'changed'> {
+    const row = (await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: id }, ConsistentRead: true }))).Item;
+    if (isErasedRow(row)) return 'erased';
+    return row?.verificationStatus === SUSPENDED_STATUS ? 'suspended' : 'changed';
+}
+/** The only diploma key the hub writes: `doctor/<id>/diploma.<extension>` (Auth.tsx). */
+export function isOwnDiplomaKey(doctorId: string, key: string): boolean {
+    const prefix = `doctor/${doctorId}/diploma.`;
+    return !!doctorId && key.startsWith(prefix) && /^[A-Za-z0-9]{1,8}$/.test(key.slice(prefix.length));
+}
+
+/** The doctors' document bucket of a region. */
+export function doctorBucket(region: string): string {
+    return regionalBucket(setting('BUCKET_NAME'), region);
+}
+
+const SUSPENDED_ANSWER = { error: 'Your account is suspended; an administrator must review it first.' };
+/** S3's answer for an object that does not exist (tagging a key never uploaded). */
+const isMissingObject = (error: any) => error?.name === 'NoSuchKey' || error?.Code === 'NoSuchKey' || error?.$metadata?.httpStatusCode === 404;
+/**
+ * A doctor's legal records (ID card, diploma) are retained after account deletion. Any key under the doctor's folder
+ * that is, or names, one of them is a legal record (Phase 4 review #1).
+ */
+export function isLegalRecordKey(doctorId: string, key: string, known: string[] = []): boolean {
+    const prefix = `doctor/${doctorId}/`;
+    if (known.includes(key)) return true;
+    if (!key.startsWith(prefix)) return false;
+    const name = key.slice(prefix.length).toLowerCase();
+    return name.startsWith('id_card') || name.includes('diploma');
+}
+
+// S3 lifecycle tags of an erased doctor's files (bucket rules key on them): the ID card and diploma are legal records
+// kept 7 years; face photos are biometric and deleted.
+const LEGAL_RETENTION_TAGS = { Tagging: { TagSet: [{ Key: "Status", Value: "Deleted" }, { Key: "RetentionPeriod", Value: "7Years" }] } };
+const BIOMETRIC_TAGS = { Tagging: { TagSet: [{ Key: "DataType", Value: "Biometric" }] } };
+
+/**
+ * An identity check that ran while the doctor was erased (T8-62 review 2): the erasure's file sweep may already have
+ * run, so redo its file rules for what this request uploaded. The selfie is tagged biometric and deleted; an ID card
+ * this request uploaded replaced the retained legal record, so it gets the retention tags back (never deleted).
+ * Failures are logged, never thrown: the caller's answer does not depend on them.
+ */
+const applyErasureFileRules = async (s3: any, bucket: string, uploaded: { selfieKey?: string; idCardKey?: string }) => {
+    if (uploaded.idCardKey) {
+        await s3.send(new PutObjectTaggingCommand({ Bucket: bucket, Key: uploaded.idCardKey, ...LEGAL_RETENTION_TAGS }))
+            .catch((error: any) => safeError("ID card retention tagging after erasure failed", error));
+    }
+    if (uploaded.selfieKey) {
+        const selfieKey = uploaded.selfieKey;
+        // Tag first (the 1-day biometric rule then also catches a failed delete); delete even if tagging failed.
+        await s3.send(new PutObjectTaggingCommand({ Bucket: bucket, Key: selfieKey, ...BIOMETRIC_TAGS }))
+            .catch((error: any) => safeError("Selfie biometric tagging after erasure failed", error));
+        await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: selfieKey }))
+            .catch((error: any) => safeError("Selfie removal after erasure failed", error));
+    }
+};
+
+/** Stored for the service itself, never returned, not even to the doctor (T8-53). */
+// Phase 4 review #14: suspension/closure bookkeeping, the admin's id and the ID-check selfie key stay internal too.
+const INTERNAL_DOCTOR_FIELDS = ['googleRefreshToken', 'erasureStartedAt', 'erasureIncompleteSteps', 'identitySelfieKey',
+    'statusBeforeSuspension', 'statusBeforeClosure', 'suspendedBy', 'credentialReviewedBy', 'erasurePhotoKeys',
+    // Review 2 #4: every admin id the admin service records on the row.
+    'reactivatedBy', 'closureApprovedBy', 'closureRejectedBy'] as const;
+
+function withoutInternalFields<T extends Record<string, any> | undefined>(row: T): T {
+    if (!row) return row;
+    const copy: Record<string, any> = { ...row };
+    for (const field of INTERNAL_DOCTOR_FIELDS) delete copy[field];
+    return copy as T;
+}
+
+/** FHIR PractitionerRole built only from public card fields. */
+function practitionerRoleOf(doctor: { doctorId: string; specialization?: string; schedule?: Record<string, any> }) {
+    return {
+        resourceType: "PractitionerRole",
+        id: `role-${doctor.doctorId}`,
+        active: true,
+        practitioner: { reference: `Practitioner/${doctor.doctorId}` },
+        code: [{ coding: [{ system: "http://terminology.hl7.org/CodeSystem/practitioner-role", code: "doctor", display: "Doctor" }] }],
+        specialty: [specialtyConcept(doctor.specialization)],
+        availableTime: availableTimeOf(doctor.schedule),
+    };
+}
+
+const SCHEDULE_TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+/**
+ * T8-61: the schedule is shown to every signed-in user (publicDoctorCard), so only the shape the hub saves is stored:
+ * a plain object of English day names (any case, each at most once) to "HH:MM-HH:MM" (start before end) or "OFF",
+ * and an optional IANA time zone. Returns why it is invalid, or undefined.
+ */
+function invalidScheduleReason(schedule: unknown, timezone: unknown): string | undefined {
+    if (!schedule || typeof schedule !== 'object' || Array.isArray(schedule)) return 'schedule must be an object of days';
+    const seen = new Set<string>();
+    for (const [day, value] of Object.entries(schedule as Record<string, unknown>)) {
+        const key = day.toLowerCase();
+        if (!Object.prototype.hasOwnProperty.call(FHIR_DAY_CODES, key)) return `unknown day: ${day.slice(0, 20)}`;
+        if (seen.has(key)) return `day given twice: ${day}`;
+        seen.add(key);
+        if (value === 'OFF') continue;
+        const parts = typeof value === 'string' ? value.split('-') : [];
+        if (parts.length !== 2 || !SCHEDULE_TIME.test(parts[0]) || !SCHEDULE_TIME.test(parts[1]) || parts[0] >= parts[1]) {
+            return `${day}: use HH:MM-HH:MM with the start before the end, or OFF`;
+        }
+    }
+    if (timezone !== undefined) {
+        if (typeof timezone !== 'string' || timezone.length > 64) return 'timezone must be an IANA name';
+        try { new Intl.DateTimeFormat('en-US', { timeZone: timezone }); } catch { return 'timezone must be an IANA name'; }
+    }
+    return undefined;
+}
+/** FHIR R4 days-of-week codes (protocol constant) for the day names the hub stores as schedule keys. */
+const FHIR_DAY_CODES: Record<string, string> = {
+    monday: 'mon', tuesday: 'tue', wednesday: 'wed', thursday: 'thu', friday: 'fri', saturday: 'sat', sunday: 'sun',
+};
+
+/** FHIR availableTime from a stored schedule. The hub saves each day as "HH:MM-HH:MM" or "OFF" (Settings.tsx); older
+ * rows may hold { startTime, endTime }. OFF days, nulls, unknown day names, reversed ranges and anything malformed are
+ * left out, never thrown on, because this runs on every public profile read (T8-53 reviews: a { Monday: null } schedule
+ * must not turn the read into a 500; codes are FHIR mon..sun, times FHIR "HH:MM:SS"). */
+function availableTimeOf(schedule: unknown) {
+    if (!schedule || typeof schedule !== 'object' || Array.isArray(schedule)) return [];
+    const slots: Array<{ daysOfWeek: string[]; availableStartTime: string; availableEndTime: string }> = [];
+    for (const [day, value] of Object.entries(schedule as Record<string, unknown>)) {
+        const code = Object.prototype.hasOwnProperty.call(FHIR_DAY_CODES, day.toLowerCase()) ? FHIR_DAY_CODES[day.toLowerCase()] : undefined;
+        if (!code) continue;
+        let parts: unknown[] = [];
+        if (typeof value === 'string') parts = value.split('-');
+        else if (value && typeof value === 'object') parts = [(value as { startTime?: unknown }).startTime, (value as { endTime?: unknown }).endTime];
+        if (parts.length !== 2) continue;
+        const [start, end] = parts;
+        if (typeof start !== 'string' || typeof end !== 'string' || !SCHEDULE_TIME.test(start) || !SCHEDULE_TIME.test(end) || start >= end) continue;
+        slots.push({ daysOfWeek: [code], availableStartTime: `${start}:00`, availableEndTime: `${end}:00` });
+    }
+    return slots;
+}
+
+/**
+ * GET /doctors/:id and GET /register-doctor?id= (T8-53). The doctor reads their own profile without internal fields;
+ * anyone else gets only the public booking card of an APPROVED doctor (others 404, as in the list and booking).
+ * An erased doctor is 404 for everyone (T8-45 review 4).
+ */
 export const getDoctor = catchAsync(async (req: Request, res: Response) => {
     const region = extractRegion(req) as string;
     const docClient = getRegionalClient(region);
     const id = req.params.id || req.query.id;
 
-    if (!id) return res.status(400).json({ error: 'Missing Doctor ID' });
+    if (!id || typeof id !== 'string') return res.status(400).json({ error: 'Missing Doctor ID' });
 
     const result = await docClient.send(new GetCommand({
         TableName: CONFIG.DYNAMO_TABLE,
-        Key: { doctorId: String(id) }
+        Key: { doctorId: id }
     }));
 
-    if (!result.Item) return res.status(404).json({ error: 'Doctor not found' });
-
+    const caller = (req as any).user?.sub;
+    const isOwner = Boolean(caller) && caller === id;
     const doctor = result.Item;
-
-    // 🟢 FIX #8: Decrypt PHI (doctor name) before returning to client
-    try {
-        const decrypted = await decryptPHI({ name: doctor.name }, region);
-        if (decrypted.name) doctor.name = decrypted.name;
-    } catch { return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'Protected data is temporarily unavailable.' }); }
-
-    doctor.avatar = await signAvatarUrl(doctor.avatar, region);
-
-    // Include PractitionerRole FHIR resource in response
-    if (!doctor.practitionerRole && doctor.resource) {
-        doctor.practitionerRole = {
-            resourceType: "PractitionerRole",
-            id: `role-${doctor.doctorId}`,
-            active: true,
-            practitioner: { reference: `Practitioner/${doctor.doctorId}` },
-            code: [{ coding: [{ system: "http://terminology.hl7.org/CodeSystem/practitioner-role", code: "doctor", display: "Doctor" }] }],
-            specialty: [{ coding: [{ system: "http://snomed.info/sct", code: doctor.specialization || "394814009", display: doctor.specialization || "General practice" }] }],
-            availableTime: doctor.schedule ? Object.entries(doctor.schedule).map(([day, times]: [string, any]) => ({
-                daysOfWeek: [day.toLowerCase()],
-                availableStartTime: times.startTime,
-                availableEndTime: times.endTime
-            })) : [],
-        };
+    if (!doctor || isErasedRow(doctor) || (!isOwner && doctor.verificationStatus !== 'APPROVED')) {
+        return res.status(404).json({ error: 'Doctor not found' });
     }
 
-    await writeAuditLog((req as any).user?.sub || "SYSTEM", String(id), "READ_DOCTOR", "Profile viewed", {
+    // 🟢 FIX #8: Decrypt PHI (doctor name) before returning to client
+    let name = doctor.name;
+    try {
+        const decrypted = await decryptPHI({ name: doctor.name }, region);
+        if (decrypted.name) name = decrypted.name;
+    } catch { return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'Protected data is temporarily unavailable.' }); }
+
+    let body: Record<string, any>;
+    if (isOwner) {
+        body = withoutInternalFields({ ...doctor, name, avatar: await signAvatarUrl(doctor.avatar, region, doctor.doctorId) });
+        if (!body.practitionerRole && body.resource) body.practitionerRole = practitionerRoleOf(body as any);
+    } else {
+        const card = await publicDoctorCard(doctor, name, region);
+        body = { ...card, practitionerRole: practitionerRoleOf(card) };
+    }
+
+    await writeAuditLog(caller || "SYSTEM", id, "READ_DOCTOR", isOwner ? "Own profile viewed" : "Public profile viewed", {
         region: region,
         ipAddress: req.ip
     });
 
-    res.status(200).json(doctor);
+    res.status(200).json(body);
 });
 
 export const updateDoctor = catchAsync(async (req: Request, res: Response) => {
@@ -321,12 +528,40 @@ export const updateDoctor = catchAsync(async (req: Request, res: Response) => {
     if (!authUser || authUser.sub !== id) return res.status(403).json({ error: "HIPAA Violation: Unauthorized." });
 
     if (updates.avatar && typeof updates.avatar === 'string') {
-        if (!updates.avatar.includes(id)) {
+        // Phase 4 review 2 #1: the key must lie directly in the caller's own folder; "contains the caller's id" let
+        // `doctor/<other>/id_card.jpg?x=<own id>` through, and the profile read then signed the other doctor's ID card.
+        const decision = ownAvatarKey('doctor', id, updates.avatar);
+        if (decision.kind === 'refused') {
             await writeAuditLog(authUser.sub, id, "SPOOF_ATTEMPT", "Attempted to link external S3 asset", { region: extractRegion(req), ipAddress: req.ip });
             return res.status(403).json({ error: "Security Violation: Cannot link to another user's avatar." });
         }
-        const match = updates.avatar.match(/(patient|doctor)\/[a-zA-Z0-9-]+\/[^?]+/);
-        if (match) updates.avatar = match[0];
+        if (decision.kind === 'not-a-key') delete updates.avatar;
+        else updates.avatar = decision.key;
+    }
+    if (typeof updates.avatar === 'string') {
+        // Phase 4 review #1: a profile photo can never name a legal record (ID card, diploma), which account deletion
+        // must retain; naming one is refused instead of stored.
+        if (isLegalRecordKey(id, updates.avatar)) {
+            await writeAuditLog(authUser.sub, id, "SPOOF_ATTEMPT", "Attempted to use a legal record as the profile photo", { region: extractRegion(req), ipAddress: req.ip });
+            return res.status(400).json({ error: "A profile photo cannot be an identity or credential document." });
+        }
+    }
+
+    // Only a real change of name or specialization is a credential change. The settings page sends both with every
+    // save, so an unchanged value must not suspend the doctor (a schedule save did, 2026-12-05: booking then 404).
+    if (updates.name !== undefined || updates.specialization !== undefined) {
+        const current = (await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: id }, ConsistentRead: true }))).Item;
+        if (!current) return res.status(404).json({ error: "Doctor not found" });
+        if (updates.specialization !== undefined && updates.specialization === current.specialization) delete updates.specialization;
+        if (updates.name !== undefined) {
+            let currentName: unknown;
+            try {
+                currentName = (await decryptPHI({ name: current.name }, region)).name;
+            } catch {
+                return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'Protected data is temporarily unavailable.' });
+            }
+            if (updates.name === currentName) delete updates.name;
+        }
     }
 
     // 🟢 FIX #8: Encrypt name PHI if being updated
@@ -359,11 +594,15 @@ export const updateDoctor = catchAsync(async (req: Request, res: Response) => {
         }
     });
 
-    if (parts.length === 0) return res.status(400).json({ error: "No valid fields to update" });
+    if (parts.length === 0) {
+        // Everything sent matched the stored profile (unchanged name/specialization are dropped above).
+        if (Object.keys(updates).length === 0) return res.status(200).json({ message: "No changes" });
+        return res.status(400).json({ error: "No valid fields to update" });
+    }
 
     if (requiresReverification) {
         parts.push("verificationStatus = :pending", "isOfficerApproved = :officer");
-        values[":pending"] = "PENDING_OFFICER_APPROVAL";
+        values[":pending"] = REVIEW_PENDING_STATUS;
         values[":officer"] = false;
     }
 
@@ -394,8 +633,9 @@ export const updateDoctor = catchAsync(async (req: Request, res: Response) => {
             TableName: CONFIG.DYNAMO_TABLE,
             Key: { doctorId: id },
             UpdateExpression: "SET " + parts.join(", "),
+            ConditionExpression: requiresReverification ? `${NOT_ERASED_CONDITION} AND ${NOT_SUSPENDED_CONDITION}` : NOT_ERASED_CONDITION,
             ExpressionAttributeNames: names,
-            ExpressionAttributeValues: values,
+            ExpressionAttributeValues: { ...values, ":erasedStatus": ERASED_STATUS, ...(requiresReverification ? { ":suspendedStatus": SUSPENDED_STATUS } : {}) },
             ReturnValues: "ALL_NEW"
         }));
 
@@ -416,11 +656,17 @@ export const updateDoctor = catchAsync(async (req: Request, res: Response) => {
 
         res.status(200).json({
             message: requiresReverification ? "Profile updated. Your account is suspended pending Admin review." : "Doctor profile updated",
-            profile: response.Attributes
+            profile: withoutInternalFields(response.Attributes)
         });
     } catch (dbError: any) {
+        if (isErasedOrMissing(dbError)) {
+            const refused = requiresReverification ? await refusedStatusWrite(docClient, id) : 'erased';
+            if (refused === 'suspended') return res.status(409).json(SUSPENDED_ANSWER);
+            if (refused === 'changed') return res.status(409).json({ error: 'Account status changed; please retry' });
+            return res.status(404).json({ error: 'Doctor not found' });
+        }
         safeError("DynamoDB Update Error:", dbError.message);
-        res.status(500).json({ error: "Database update failed", details: dbError.message });
+        res.status(500).json({ error: "Database update failed" });
     }
 });
 
@@ -428,36 +674,41 @@ export const getDoctors = catchAsync(async (req: Request, res: Response) => {
     const region = extractRegion(req) as string;
     const docClient = getRegionalClient(region);
 
-    const response = await docClient.send(new ScanCommand({
-        TableName: CONFIG.DYNAMO_TABLE,
-        FilterExpression: "verificationStatus <> :unverified AND verificationStatus <> :rejected",
-        ExpressionAttributeValues: {
-            ":unverified": "UNVERIFIED",
-            ":rejected": "REJECTED_AUTO"
-        }
-    }));
+    // Patients book from this list, and booking accepts only APPROVED doctors (booking-service createBooking), so the
+    // list shows only those: a pending doctor used to be listed and every booking with them failed at payment (404).
+    const items: any[] = [];
+    let ExclusiveStartKey: Record<string, any> | undefined;
+    do {
+        const page = await docClient.send(new ScanCommand({
+            TableName: CONFIG.DYNAMO_TABLE,
+            FilterExpression: "verificationStatus = :approved AND attribute_not_exists(erasureStartedAt)",
+            ExpressionAttributeValues: { ":approved": "APPROVED" },
+            ExclusiveStartKey,
+        }));
+        items.push(...(page.Items || []));
+        ExclusiveStartKey = page.LastEvaluatedKey;
+    } while (ExclusiveStartKey);
 
-    const safeDoctors = await Promise.all((response.Items ||[]).map(async (doc: any) => {
+    let decryptionFailed = false;
+    const listed = await Promise.all(items.map(async (doc: any) => {
         // 🟢 FIX #8: Decrypt PHI (doctor name) before returning in list
         let decryptedName = doc.name;
         try {
             const decrypted = await decryptPHI({ name: doc.name }, region);
             if (decrypted.name) decryptedName = decrypted.name;
-        } catch { return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'Protected data is temporarily unavailable.' }); }
+        } catch {
+            // Answering from inside the map sent a response per failed row and then a second one below.
+            decryptionFailed = true;
+            return null;
+        }
 
-        return {
-            doctorId: doc.doctorId,
-            name: decryptedName,
-            specialization: doc.specialization,
-            avatar: await signAvatarUrl(doc.avatar, region),
-            bio: doc.bio,
-            consultationFee: doc.consultationFee,
-            verificationStatus: doc.verificationStatus,
-            schedule: doc.schedule
-        };
+        return publicDoctorCard(doc, decryptedName, region);
     }));
 
-    res.status(200).json({ doctors: safeDoctors });
+    if (decryptionFailed) {
+        return res.status(503).json({ code: 'PHI_DECRYPTION_UNAVAILABLE', error: 'Protected data is temporarily unavailable.' });
+    }
+    res.status(200).json({ doctors: listed });
 });
 
 // =============================================================================
@@ -471,11 +722,12 @@ export const getSchedule = catchAsync(async (req: Request, res: Response) => {
     const result = await docClient.send(new GetCommand({
         TableName: CONFIG.DYNAMO_TABLE,
         Key: { doctorId: id },
-        ProjectionExpression: "#sch, #tz",
+        ProjectionExpression: "#sch, #tz, verificationStatus, erasureStartedAt",
         ExpressionAttributeNames: { "#sch": "schedule", "#tz": "timezone" }
     }));
 
-    if (!result.Item) return res.status(404).json({ error: 'Doctor not found' });
+    // An erased doctor's working hours are not served (T8-45 review 5; the erasure marker counts too, T8-62).
+    if (!result.Item || isErasedRow(result.Item)) return res.status(404).json({ error: 'Doctor not found' });
     res.status(200).json({ id: id, schedule: result.Item.schedule || {}, timezone: result.Item.timezone || 'UTC' });
 });
 
@@ -486,15 +738,17 @@ export const updateSchedule = catchAsync(async (req: Request, res: Response) => 
     const authUser = (req as any).user;
 
     if (!authUser || authUser.sub !== id) return res.status(403).json({ error: "Unauthorized" });
-    if (!schedule || typeof schedule !== 'object') return res.status(400).json({ error: 'Invalid schedule format.' });
+    const scheduleError = invalidScheduleReason(schedule, timezone);
+    if (scheduleError) return res.status(400).json({ error: 'Invalid schedule format.', detail: scheduleError });
 
     try {
         await docClient.send(new UpdateCommand({
             TableName: CONFIG.DYNAMO_TABLE,
             Key: { doctorId: id },
             UpdateExpression: "SET #sch = :s, #tz = :t",
+            ConditionExpression: NOT_ERASED_CONDITION,
             ExpressionAttributeNames: { "#sch": "schedule", "#tz": "timezone" },
-            ExpressionAttributeValues: { ":s": schedule, ":t": timezone || 'UTC' },
+            ExpressionAttributeValues: { ":s": schedule, ":t": timezone || 'UTC', ":erasedStatus": ERASED_STATUS },
             ReturnValues: "UPDATED_NEW"
         }));
 
@@ -502,8 +756,9 @@ export const updateSchedule = catchAsync(async (req: Request, res: Response) => 
 
         res.status(200).json({ message: 'Schedule updated successfully', schedule });
     } catch (dbError: any) {
+        if (isErasedOrMissing(dbError)) return res.status(404).json({ error: 'Doctor not found' });
         safeError("Schedule Update Error:", dbError.message);
-        res.status(500).json({ error: "Schedule update failed", details: dbError.message });
+        res.status(500).json({ error: "Schedule update failed" });
     }
 });
 
@@ -521,23 +776,39 @@ export const verifyDiploma = catchAsync(async (req: Request, res: Response) => {
     });
 
     const { id } = req.params;
-    const { s3Key, bucketName, expectedName } = req.body;
+    const { s3Key, bucketName } = req.body;
     const authUser = (req as any).user;
 
     if (!authUser || authUser.sub !== id) return res.status(403).json({ error: "Unauthorized" });
 
     const userCheck = await docClient.send(new GetCommand({
         TableName: CONFIG.DYNAMO_TABLE,
-        Key: { doctorId: id }
+        Key: { doctorId: id },
+        // Review 3 #5: the suspension check below gates a paid document analysis, so it reads current state.
+        ConsistentRead: true
     }));
 
-    if (!userCheck.Item) {
+    if (isErasedRow(userCheck.Item)) {
          return res.status(401).json({ error: "Security Alert: Doctor account no longer exists." });
     }
     if (!s3Key || !bucketName) return res.status(400).json({ error: "Missing file data" });
+    // Review 2 #3 (and found with it): the document must be the caller's own diploma in this region's doctor bucket;
+    // any other bucket or key would have the service read (and store the text of) an object the caller does not own.
+    const ownBucket = doctorBucket(region);
+    if (bucketName !== ownBucket || typeof s3Key !== 'string' || !isOwnDiplomaKey(id, s3Key)) {
+        return res.status(400).json({ error: "Invalid diploma upload" });
+    }
+    // T8-78 (c): the name on the document is compared with the stored profile name, not with one the client sends.
+    const profileName = await decryptPHI({ name: userCheck.Item?.name ?? '' }, region).then(({ name }) => name ?? '', () => null);
+    if (profileName === null) return res.status(503).json({ error: 'Your profile could not be read. Please try again later.' });
+    const expectedFirstName = profileName.trim().toLowerCase().split(/\s+/).find(part => part && !/^(dr|prof)\.?$/.test(part));
+    if (!expectedFirstName) return res.status(409).json({ error: 'Add your name to your profile first.' });
+    // A suspended doctor is refused before the paid document analysis runs (the write below stays fenced as well).
+    if (userCheck.Item?.verificationStatus === SUSPENDED_STATUS) return res.status(409).json(SUSPENDED_ANSWER);
 
     const command = new AnalyzeDocumentCommand({
-        Document: { S3Object: { Bucket: bucketName, Name: s3Key } },
+        // The bucket is the server's own value (equal to the checked body value), never the client's string.
+        Document: { S3Object: { Bucket: ownBucket, Name: s3Key } },
         FeatureTypes:["QUERIES"],
         QueriesConfig: {
             Queries:[
@@ -552,26 +823,40 @@ export const verifyDiploma = catchAsync(async (req: Request, res: Response) => {
         const response = await regionalTextract.send(command);
 
         const fullOcrText = response.Blocks?.filter((b: any) => b.BlockType === 'LINE').map((b: any) => b.Text).join(" ") || "";
-        const nameMatched = fullOcrText.toLowerCase().includes(expectedName.toLowerCase().split(' ')[0]);
+        const nameMatched = fullOcrText.toLowerCase().includes(expectedFirstName);
 
         const medicalKeywords =["Doctor", "Medicine", "Surgeon", "Medical", "Physician", "MD", "License"];
         const hasMedicalContext = medicalKeywords.some(k => fullOcrText.includes(k));
 
         const isLegit = nameMatched && hasMedicalContext;
-        const status = isLegit ? "PENDING_OFFICER_APPROVAL" : "REJECTED_AUTO";
+        const status = isLegit ? REVIEW_PENDING_STATUS : "REJECTED_AUTO";
 
-        await docClient.send(new UpdateCommand({
-            TableName: CONFIG.DYNAMO_TABLE,
-            Key: { doctorId: id },
-            UpdateExpression: "SET isDiplomaAutoVerified = :v, isOfficerApproved = :o, verificationStatus = :s, diplomaUrl = :u, aiExtractedText = :txt",
-            ExpressionAttributeValues: {
-                ":v": isLegit,
-                ":o": false,
-                ":s": status,
-                ":u": `s3://${bucketName}/${s3Key}`,
-                ":txt": fullOcrText.substring(0, 500)
+        try {
+            await docClient.send(new UpdateCommand({
+                TableName: CONFIG.DYNAMO_TABLE,
+                Key: { doctorId: id },
+                UpdateExpression: "SET isDiplomaAutoVerified = :v, isOfficerApproved = :o, verificationStatus = :s, diplomaUrl = :u, diplomaUploadedAt = :uploaded, aiExtractedText = :txt REMOVE credentialReviewNote, credentialReviewedAt, credentialReviewedBy", // an earlier review was about the earlier file; the audit log keeps it
+                ConditionExpression: `${NOT_ERASED_CONDITION} AND ${NOT_SUSPENDED_CONDITION}`,
+                ExpressionAttributeValues: {
+                    ":v": isLegit,
+                    ":o": false,
+                    ":s": status,
+                    ":u": `s3://${ownBucket}/${s3Key}`,
+                    ":uploaded": new Date().toISOString(), // a new file under the same key is a new version to review
+                    ":txt": fullOcrText.substring(0, 500),
+                    ":erasedStatus": ERASED_STATUS,
+                    ":suspendedStatus": SUSPENDED_STATUS
+                }
+            }));
+        } catch (error: any) {
+            if (isErasedOrMissing(error)) {
+                const refused = await refusedStatusWrite(docClient, id);
+                if (refused === 'suspended') return res.status(409).json(SUSPENDED_ANSWER);
+                if (refused === 'changed') return res.status(409).json({ error: 'Account status changed; please retry' });
+                return res.status(404).json({ error: 'Doctor not found' });
             }
-        }));
+            throw error;
+        }
 
         await writeAuditLog(authUser.sub, id, "VERIFY_DIPLOMA", "Doctor diploma verification submitted", { region: extractRegion(req), ipAddress: req.ip });
 
@@ -607,8 +892,11 @@ export const verifyDiploma = catchAsync(async (req: Request, res: Response) => {
 export const getCalendarStatus = catchAsync(async (req: Request, res: Response) => {
     const docClient = getRegionalClient(extractRegion(req) as string);
     const { id } = req.params;
-    const result = await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: id }, ProjectionExpression: "googleRefreshToken" })); // ✅ FIXED
-    if (!result.Item) return res.status(404).json({ error: 'Doctor not found' });
+    // T8-63: whether a doctor connected Google Calendar is their own business.
+    const authUser = (req as any).user;
+    if (!authUser || authUser.sub !== id) return res.status(403).json({ error: "You can only see your own calendar status." });
+    const result = await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: id }, ProjectionExpression: "googleRefreshToken, verificationStatus, erasureStartedAt" }));
+    if (!result.Item || isErasedRow(result.Item)) return res.status(404).json({ error: 'Doctor not found' });
     res.json({ connected: !!result.Item.googleRefreshToken });
 });
 
@@ -625,7 +913,8 @@ export const connectGoogleCalendar = catchAsync(async (req: Request, res: Respon
     const redirectUri = `${doctorBase.replace(/\/$/, '')}/doctors/auth/google/callback`;
 
     const secret = requiredEnv('GOOGLE_CLIENT_SECRET');
-    const secureState = jwt.sign({ doctorId: id }, secret, { expiresIn: '15m' });
+    // T8-64: Google's redirect carries no sign-in, so the signed state also carries the doctor's region.
+    const secureState = jwt.sign({ doctorId: id, region: extractRegion(req) }, secret, { expiresIn: '15m' });
 
     const oauth2Client = new google.auth.OAuth2(
         process.env.GOOGLE_CLIENT_ID,
@@ -642,8 +931,10 @@ export const connectGoogleCalendar = catchAsync(async (req: Request, res: Respon
     res.json({ url });
 });
 
+/** First allowed web origin (the hub), where the calendar flow returns. */
+const settingsRedirectBase = () => (process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : ['http://localhost:8080'])[0].trim();
+
 export const googleCallback = catchAsync(async (req: Request, res: Response) => {
-    const docClient = getRegionalClient(extractRegion(req) as string);
     const { code, state } = req.query;
 
     if (!code || !state) return res.status(400).json({ error: "Invalid callback data" });
@@ -653,11 +944,15 @@ export const googleCallback = catchAsync(async (req: Request, res: Response) => 
     const redirectUri = `${doctorBase.replace(/\/$/, '')}/doctors/auth/google/callback`;
 
     let targetDoctorId: string;
+    let region: string;
     try {
         const secret = requiredEnv('GOOGLE_CLIENT_SECRET');
         const decoded = jwt.verify(state as string, secret) as any;
         targetDoctorId = decoded.doctorId;
+        // T8-64: the region comes from the signed state (there is no signed-in user on Google's redirect).
+        region = resolveAuthRegion(decoded.region);
     } catch (err) { return res.status(403).json({ error: "Security Violation: Invalid state." }); }
+    const docClient = getRegionalClient(region);
 
     const oauth2Client = new google.auth.OAuth2(
         process.env.GOOGLE_CLIENT_ID,
@@ -668,25 +963,28 @@ export const googleCallback = catchAsync(async (req: Request, res: Response) => 
     const { tokens } = await oauth2Client.getToken(code as string);
 
     if (tokens.refresh_token) {
-        // ─── KMS ENCRYPTION FIX ─────────────────────────────────────────────
+        // ─── FIELD ENCRYPTION FIX ───────────────────────────────────────────
         // ORIGINAL: Refresh token stored as plaintext in DynamoDB.
         // RISK: Anyone with DB access could hijack doctors' Google Calendars.
-        // FIX: Encrypt with KMS before writing. Stored as "kms:<base64>".
+        // FIX: Encrypt before writing. Stored as "aes1:<keyId>:<base64>" (legacy values: "kms:<base64>").
         // ─────────────────────────────────────────────────────────────────────
-        const region = extractRegion(req) as string;
         const encryptedToken = await encryptToken(tokens.refresh_token, region);
-        await docClient.send(new UpdateCommand({
-            TableName: CONFIG.DYNAMO_TABLE,
-            Key: { doctorId: targetDoctorId },
-            UpdateExpression: "SET googleRefreshToken = :token", ExpressionAttributeValues: { ":token": encryptedToken }
-        }));
+        try {
+            await docClient.send(new UpdateCommand({
+                TableName: CONFIG.DYNAMO_TABLE,
+                Key: { doctorId: targetDoctorId },
+                UpdateExpression: "SET googleRefreshToken = :token",
+                ConditionExpression: NOT_ERASED_CONDITION,
+                ExpressionAttributeValues: { ":token": encryptedToken, ":erasedStatus": ERASED_STATUS }
+            }));
+        } catch (error: any) {
+            if (!isErasedOrMissing(error)) throw error;
+            return res.redirect(`${settingsRedirectBase()}/settings?calendar=unavailable`);
+        }
 
-        await writeAuditLog(targetDoctorId, targetDoctorId, "GOOGLE_CALENDAR_CONNECTED", "Google Calendar OAuth2 token stored", { region: extractRegion(req), ipAddress: req.ip });
+        await writeAuditLog(targetDoctorId, targetDoctorId, "GOOGLE_CALENDAR_CONNECTED", "Google Calendar OAuth2 token stored", { region, ipAddress: req.ip });
     }
-    const origins = process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : ['http://localhost:8080'];
-    const redirectBase = origins[0].trim();
-
-    res.redirect(`${redirectBase}/settings?calendar=connected`);
+    res.redirect(`${settingsRedirectBase()}/settings?calendar=connected`);
 });
 
 export const disconnectGoogleCalendar = catchAsync(async (req: Request, res: Response) => {
@@ -696,7 +994,15 @@ export const disconnectGoogleCalendar = catchAsync(async (req: Request, res: Res
 
     if (!authUser || authUser.sub !== id) return res.status(403).json({ error: "Unauthorized" });
 
-    await docClient.send(new UpdateCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: id }, UpdateExpression: "REMOVE googleRefreshToken" })); // ✅ FIXED
+    try {
+        await docClient.send(new UpdateCommand({
+            TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: id }, UpdateExpression: "REMOVE googleRefreshToken",
+            ConditionExpression: NOT_ERASED_CONDITION, ExpressionAttributeValues: { ":erasedStatus": ERASED_STATUS }
+        }));
+    } catch (error: any) {
+        if (isErasedOrMissing(error)) return res.status(404).json({ error: 'Doctor not found' });
+        throw error;
+    }
 
     await writeAuditLog(authUser.sub, authUser.sub, "GOOGLE_CALENDAR_DISCONNECTED", "Google Calendar token removed", { region: extractRegion(req), ipAddress: req.ip });
 
@@ -724,12 +1030,37 @@ export const requestDoctorClosure = catchAsync(async (req: Request, res: Respons
         return res.status(403).json({ error: "You can only request closure for your own account." });
     }
 
-    await docClient.send(new UpdateCommand({
+    // Phase 4 review #2: a repeated request (double submit, retry) changes nothing; otherwise it would record the
+    // SUSPENDED status the first request set as the status to restore.
+    // An erased row keeps closureStatus APPROVED_FOR_DELETION: it is answered as missing before the no-ops below.
+    if (isErasedRow(userCheck.Item)) return res.status(404).json({ error: "Doctor not found" });
+    if (userCheck.Item.closureStatus === PENDING_CLOSURE_STATUS) {
+        return res.status(200).json({ message: "Closure already requested", status: PENDING_CLOSURE_STATUS });
+    }
+    // Review 2 #2: the same after the admin approved; a new request would undo the approval and record SUSPENDED as the
+    // status to restore, so a later rejection skipped officer review.
+    if (userCheck.Item.closureStatus === CLOSURE_APPROVED_STATUS) {
+        return res.status(200).json({ message: "Closure already approved", status: CLOSURE_APPROVED_STATUS });
+    }
+    // T8-66: keep the status held at the request (statusBeforeClosure) so that an admin who rejects the closure
+    // restores it instead of approving the doctor. The write is fenced on the status read: a concurrent change is a 409.
+    const prior = userCheck.Item.verificationStatus;
+    const closureWrite = await docClient.send(new UpdateCommand({
         TableName: CONFIG.DYNAMO_TABLE,
         Key: { doctorId: id },
-        UpdateExpression: "SET closureStatus = :p, verificationStatus = :s",
-        ExpressionAttributeValues: { ":p": "PENDING_CLOSURE", ":s": "SUSPENDED" }
-    }));
+        UpdateExpression: prior === undefined ? "SET closureStatus = :p, verificationStatus = :s"
+            : "SET closureStatus = :p, verificationStatus = :s, statusBeforeClosure = :prior",
+        ConditionExpression: `${NOT_ERASED_CONDITION} AND ${prior === undefined ? 'attribute_not_exists(verificationStatus)' : 'verificationStatus = :prior'}`
+            + ' AND (attribute_not_exists(closureStatus) OR (closureStatus <> :p AND closureStatus <> :approved))',
+        ExpressionAttributeValues: { ":p": PENDING_CLOSURE_STATUS, ":approved": CLOSURE_APPROVED_STATUS, ":s": SUSPENDED_STATUS, ":erasedStatus": ERASED_STATUS,
+            ...(prior === undefined ? {} : { ":prior": prior }) }
+    })).catch(async (error: any) => {
+        if (!isErasedOrMissing(error)) throw error;
+        const current = (await docClient.send(new GetCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { doctorId: id }, ConsistentRead: true }))).Item;
+        return isErasedRow(current) ? 'erased' : 'changed';
+    });
+    if (closureWrite === 'erased') return res.status(404).json({ error: 'Doctor not found' });
+    if (closureWrite === 'changed') return res.status(409).json({ error: 'Account status changed; please retry' });
 
     await writeAuditLog(authUser.sub, authUser.sub, "REQUEST_CLOSURE", "Doctor requested account closure", { region: extractRegion(req), ipAddress: req.ip });
 
@@ -749,7 +1080,10 @@ export const requestDoctorClosure = catchAsync(async (req: Request, res: Respons
     res.json({ message: "Closure request sent to administration for review." });
 });
 
-export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
+export const deleteDoctor = catchAsync((req: Request, res: Response) => eraseDoctor(req, res));
+
+/** The erasure itself: run by the doctor, or repeated by an administrator for recorded failed steps (T8-47). */
+export async function eraseDoctor(req: Request, res: Response, { retriedBy }: { retriedBy?: string } = {}) {
     const { id } = req.params;
     const region = extractRegion(req);
     const docClient = getRegionalClient(region);
@@ -762,56 +1096,69 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
 
     if (!userCheck.Item) return res.status(404).json({ error: "Doctor not found" });
 
+    if (retriedBy && !(userCheck.Item.verificationStatus === ERASED_STATUS && userCheck.Item.erasureIncompleteSteps?.length > 0)) {
+        return res.status(409).json({ error: "NOTHING_TO_RETRY" });
+    }
     // Ownership check: only the doctor themselves can delete their account
-    if (!authUser || (authUser.id !== id && authUser.sub !== id)) {
+    if (!retriedBy && (!authUser || (authUser.id !== id && authUser.sub !== id))) {
         await writeAuditLog(authUser?.id || "unknown", id, "ILLEGAL_DELETE_ATTEMPT", "Unauthorized user tried to delete another doctor's account", { region, ipAddress: req.ip });
         return res.status(403).json({ error: "You can only delete your own account." });
     }
 
     // Authorization check: admin must have approved the closure first
-    if (userCheck.Item.closureStatus !== "APPROVED_FOR_DELETION") {
+    if (userCheck.Item.closureStatus !== CLOSURE_APPROVED_STATUS) {
         await writeAuditLog(authUser.id, id, "ILLEGAL_DELETE_ATTEMPT", "Doctor tried to delete without admin approval", { region, ipAddress: req.ip });
         return res.status(403).json({
             error: "Security Violation: Your closure request must be approved by an administrator before deletion can proceed."
         });
     }
 
-    try {
-        // Mark doctor DELETED first (before cascade) — prevents active doctor with partial anonymization on crash
-        const fhirResource = userCheck.Item.resource || {};
-        fhirResource.active = false;
-        fhirResource.name = [{ use: "official", text: "ANONYMIZED_GDPR" }];
+    // Sweep steps that failed: recorded on the doctor row and in the audit log, not only in the service log (T8-45).
+    const incompleteSweeps: string[] = [];
 
+    // Mark the doctor DELETED and wipe personal data BEFORE any sweep, outside the sweep error handling: if this write
+    // fails nothing destructive has run and the request fails (T8-45 review 3). The stored FHIR resource is replaced by a
+    // minimal one (the original carried the licence identifier and the email in telecom). A run already in progress
+    // (started less than DOCTOR_ERASURE_STALE_MINUTES ago; a setting kept above the request timeout) is not restarted; a stale marker from a cut-off run may be resumed.
+    const erasureStartedAt = Date.now();
+    // The row's own photo keys are cleared by the first write, so they are kept for a retry until everything is done.
+    const photoKeys: string[] = [...new Set([...(userCheck.Item.erasurePhotoKeys ?? []), userCheck.Item.avatar, userCheck.Item.identitySelfieKey]
+        .filter((key): key is string => typeof key === 'string' && key.startsWith(`doctor/${id}/`)))];
+    const anonymizedResource = { resourceType: "Practitioner", id, active: false, name: [{ use: "official", text: "ANONYMIZED_GDPR" }] };
+    try {
         await docClient.send(new UpdateCommand({
             TableName: CONFIG.DYNAMO_TABLE,
             Key: { doctorId: id },
-            UpdateExpression: "SET #v = :status, #res = :safeFhir",
-            ExpressionAttributeNames: { "#v": "verificationStatus", "#res": "resource" },
-            ExpressionAttributeValues: { ":status": "DELETED", ":safeFhir": fhirResource }
+            UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, identitySelfieKey = :null, bio = :null, phone = :null, address = :null, gender = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, practitionerRole = :null, erasureIncompleteSteps = :running, erasureStartedAt = :started, erasurePhotoKeys = :photos",
+            ConditionExpression: "attribute_not_exists(erasureStartedAt) OR erasureStartedAt < :stale",
+            ExpressionAttributeNames: { "#v": "verificationStatus", "#res": "resource", "#n": "name", "#e": "email", "#a": "avatar" },
+            ExpressionAttributeValues: {
+                ":status": ERASED_STATUS, ":safeFhir": anonymizedResource, ":del": "ANONYMIZED_GDPR", ":null": null,
+                ":photos": photoKeys, ":running": ["IN_PROGRESS"], ":started": erasureStartedAt, ":stale": erasureStartedAt - requiredPositiveInteger("DOCTOR_ERASURE_STALE_MINUTES") * 60_000
+            }
         }));
+    } catch (startErr: any) {
+        if (startErr?.name === "ConditionalCheckFailedException") {
+            return res.status(409).json({ error: "Account deletion is already in progress." });
+        }
+        safeError("Doctor erasure could not start", startErr);
+        // The write may or may not have been applied (a timeout can follow a committed write), so the answer does not
+        // claim that nothing changed (T8-45 review 4).
+        return res.status(503).json({ error: "Account deletion could not be confirmed. Please try again in a few minutes." });
+    }
 
-        const apptQuery = await docClient.send(new QueryCommand({
+    try {
+        const apptQuery = { Items: await allItems(docClient as any, ExclusiveStartKey => new QueryCommand({ ExclusiveStartKey,
             TableName: setting("TABLE_APPOINTMENTS"),
             IndexName: "DoctorIndex",
             KeyConditionExpression: "doctorId = :did",
             ExpressionAttributeValues: { ":did": id }
-        }));
+        })) };
 
         const doctorAppointments = apptQuery.Items || [];
 
-        // Hoist GoogleAuth outside loop to avoid repeated handshakes
-        let bqAccessToken: string | null = null;
-        let bqProjectId: string | null = null;
-        try {
-            const auth = new GoogleAuth({ scopes: ['https://www.googleapis.com/auth/cloud-platform'] });
-            const client = await auth.getClient();
-            bqAccessToken = (await client.getAccessToken()).token || null;
-            bqProjectId = await auth.getProjectId();
-        } catch (authErr) {
-            safeError("BigQuery auth failed during doctor deletion — appointments will still be anonymized", authErr);
-        }
-
-        const dataset = region.toUpperCase() === 'EU' ? "mediconnect_analytics_eu" : "mediconnect_analytics";
+        // Anonymization events, loaded to BigQuery as one free load job after the sweep (owner plan M4).
+        const anonymizationRows: AnalyticsRow[] = [];
 
         for (const apt of doctorAppointments) {
             // Anonymize the FHIR resource participant name
@@ -837,40 +1184,35 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
                 }
             }));
 
-            // Stream anonymization event to BigQuery
-            if (bqAccessToken && bqProjectId) {
-                try {
-                    await fetch(`https://bigquery.googleapis.com/bigquery/v2/projects/${bqProjectId}/datasets/${dataset}/tables/appointments_stream/insertAll`, {
-                        method: "POST",
-                        headers: { "Authorization": `Bearer ${bqAccessToken}`, "Content-Type": "application/json" },
-                        body: JSON.stringify({
-                            kind: "bigquery#tableDataInsertAllRequest",
-                            rows: [{ json: {
-                                appointment_id: apt.appointmentId,
-                                doctor_id: "ANONYMIZED_PRACTITIONER",
-                                patient_id: apt.patientId === "ANONYMIZED_GDPR"
-                                    ? "ANONYMIZED_GDPR"
-                                    : createHash('sha256').update(apt.patientId + requiredEnv('HIPAA_SALT')).digest('hex'),
-                                status: "DOCTOR_DELETED",
-                                timestamp: new Date().toISOString()
-                            }}]
-                        })
-                    });
-                } catch (bqErr) { safeError("BQ appointment anonymization failed", bqErr); }
-            }
+            anonymizationRows.push({
+                appointment_id: apt.appointmentId,
+                doctor_id: "ANONYMIZED_PRACTITIONER",
+                patient_id: apt.patientId === "ANONYMIZED_GDPR"
+                    ? "ANONYMIZED_GDPR"
+                    : createHash('sha256').update(apt.patientId + requiredEnv('HIPAA_SALT')).digest('hex'),
+                status: "DOCTOR_DELETED",
+                timestamp: new Date().toISOString()
+            });
         }
         safeLog(`[GDPR] Scrubbed Doctor Identity from ${doctorAppointments.length} appointment records.`);
+        if (anonymizationRows.length > 0) {
+            try {
+                await loadAnalyticsRows('appointments_stream', anonymizationRows, region,
+                    { eventKey: JSON.stringify(['doctor-deleted', id]) });
+            } catch (bqErr: any) { safeError("BQ appointment anonymization failed", { error: bqErr.message }); incompleteSweeps.push("BQ appointment anonymization failed"); }
+        }
     } catch (sweepErr) {
         safeError("Doctor Appointment Sweep Failed", sweepErr);
+        incompleteSweeps.push("Doctor Appointment Sweep Failed");
     }
 
     try {
-        const txQuery = await docClient.send(new QueryCommand({
+        const txQuery = { Items: await allItems(docClient as any, ExclusiveStartKey => new QueryCommand({ ExclusiveStartKey,
             TableName: setting("TABLE_TRANSACTIONS"),
             IndexName: "DoctorIndex",
             KeyConditionExpression: "doctorId = :did",
             ExpressionAttributeValues: { ":did": id }
-        }));
+        })) };
 
         const transactions = txQuery.Items || [];
         for (const tx of transactions) {
@@ -893,36 +1235,38 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         safeLog(`[GDPR] Anonymized ${transactions.length} financial transaction records.`);
     } catch (txErr) {
         safeError("Transaction Anonymization Failed", txErr);
+        incompleteSweeps.push("Transaction Anonymization Failed");
     }
 
     // ─── Graph-data cleanup: remove all DOCTOR# relationships ─────────────
     try {
         const graphTable = setting("TABLE_GRAPH");
-        const graphResult = await docClient.send(new QueryCommand({
+        const graphResult = { Items: await allItems(docClient as any, ExclusiveStartKey => new QueryCommand({ ExclusiveStartKey,
             TableName: graphTable,
             KeyConditionExpression: 'PK = :pk',
             ExpressionAttributeValues: { ':pk': `DOCTOR#${id}` }
-        }));
+        })) };
         const graphItems = graphResult.Items || [];
         // BatchWrite in chunks of 25 (DynamoDB limit)
         for (let i = 0; i < graphItems.length; i += 25) {
             const batch = graphItems.slice(i, i + 25);
-            await docClient.send(new BatchWriteCommand({
+            const written = await docClient.send(new BatchWriteCommand({
                 RequestItems: {
                     [graphTable]: batch.map((item: any) => ({
                         DeleteRequest: { Key: { PK: item.PK, SK: item.SK } }
                     }))
                 }
             }));
+            if (Object.keys(written.UnprocessedItems || {}).length > 0) incompleteSweeps.push("Graph-data delete left unprocessed items");
         }
         safeLog(`[GDPR] Deleted ${graphItems.length} graph-data relationships for doctor ${id}.`);
 
         // Delete reverse graph-data entries (PATIENT#x → DOCTOR#id)
-        const reverseGraphScan = await docClient.send(new ScanCommand({
+        const reverseGraphScan = { Items: await allItems(docClient as any, ExclusiveStartKey => new ScanCommand({ ExclusiveStartKey,
             TableName: graphTable,
             FilterExpression: 'SK = :doctorSk',
             ExpressionAttributeValues: { ':doctorSk': `DOCTOR#${id}` }
-        }));
+        })) };
         if (reverseGraphScan.Items?.length) {
             const batches = [];
             for (let i = 0; i < reverseGraphScan.Items.length; i += 25) {
@@ -933,24 +1277,27 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
                             DeleteRequest: { Key: { PK: item.PK, SK: item.SK } }
                         }))
                     }
-                })));
+                })).then(written => {
+                    if (Object.keys(written.UnprocessedItems || {}).length > 0) incompleteSweeps.push("Reverse graph-data delete left unprocessed items");
+                }));
             }
             await Promise.all(batches);
             safeLog(`[GDPR] Deleted ${reverseGraphScan.Items.length} reverse graph-data entries for doctor ${id}.`);
         }
     } catch (graphErr) {
         safeError("Graph-data cleanup failed", graphErr);
+        incompleteSweeps.push("Graph-data cleanup failed");
     }
 
     // ─── Prescriptions anonymization ──────────────────────────────────────
     try {
         const rxTable = setting("TABLE_PRESCRIPTIONS");
-        const rxResult = await docClient.send(new QueryCommand({
+        const rxResult = { Items: await allItems(docClient as any, ExclusiveStartKey => new QueryCommand({ ExclusiveStartKey,
             TableName: rxTable,
             IndexName: 'DoctorIndex',
             KeyConditionExpression: 'doctorId = :did',
             ExpressionAttributeValues: { ':did': id }
-        }));
+        })) };
         const prescriptions = rxResult.Items || [];
         for (const rx of prescriptions) {
             await docClient.send(new UpdateCommand({
@@ -967,16 +1314,17 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         safeLog(`[GDPR] Anonymized ${prescriptions.length} prescription records.`);
     } catch (rxErr) {
         safeError("Prescription Anonymization Failed", rxErr);
+        incompleteSweeps.push("Prescription Anonymization Failed");
     }
 
     // ─── Lab orders anonymization ─────────────────────────────────────────
     try {
         const labTable = setting("TABLE_LAB_ORDERS");
-        const labResult = await docClient.send(new ScanCommand({
+        const labResult = { Items: await allItems(docClient as any, ExclusiveStartKey => new ScanCommand({ ExclusiveStartKey,
             TableName: labTable,
             FilterExpression: 'orderingProviderId = :did',
             ExpressionAttributeValues: { ':did': id }
-        }));
+        })) };
         const labOrders = labResult.Items || [];
         for (const lab of labOrders) {
             await docClient.send(new UpdateCommand({
@@ -993,16 +1341,17 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         safeLog(`[GDPR] Anonymized ${labOrders.length} lab order records.`);
     } catch (labErr) {
         safeError("Lab Order Anonymization Failed", labErr);
+        incompleteSweeps.push("Lab Order Anonymization Failed");
     }
 
     // ─── Referrals anonymization ──────────────────────────────────────────
     try {
         const referralTable = setting("TABLE_REFERRALS");
-        const referralResult = await docClient.send(new ScanCommand({
+        const referralResult = { Items: await allItems(docClient as any, ExclusiveStartKey => new ScanCommand({ ExclusiveStartKey,
             TableName: referralTable,
             FilterExpression: 'requestingDoctorId = :did OR targetDoctorId = :did',
             ExpressionAttributeValues: { ':did': id }
-        }));
+        })) };
         const referrals = referralResult.Items || [];
         for (const ref of referrals) {
             const updates: string[] = ['lastUpdated = :now'];
@@ -1029,21 +1378,23 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         safeLog(`[GDPR] Anonymized ${referrals.length} referral records.`);
     } catch (refErr) {
         safeError("Referral Anonymization Failed", refErr);
+        incompleteSweeps.push("Referral Anonymization Failed");
     }
 
     // ─── Med-reconciliation anonymization ─────────────────────────────────
     try {
         const reconTable = setting("TABLE_MED_RECON");
-        const reconResult = await docClient.send(new ScanCommand({
+        const reconResult = { Items: await allItems(docClient as any, ExclusiveStartKey => new ScanCommand({ ExclusiveStartKey,
             TableName: reconTable,
             FilterExpression: 'performedBy = :did',
             ExpressionAttributeValues: { ':did': id }
-        }));
+        })) };
         const reconciliations = reconResult.Items || [];
         for (const recon of reconciliations) {
             await docClient.send(new UpdateCommand({
                 TableName: reconTable,
-                Key: { reconId: (recon as any).reconId },
+                // Full live key (reconId + patientId): the key without patientId was rejected and swallowed (T8-45).
+                Key: rowPrimaryKey(PATIENT_ROWS_TABLES.medicationReconciliations, recon as Record<string, unknown>),
                 UpdateExpression: 'SET performedBy = :anonId, lastUpdated = :now',
                 ExpressionAttributeValues: {
                     ':anonId': 'ANONYMIZED',
@@ -1054,15 +1405,16 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         safeLog(`[GDPR] Anonymized ${reconciliations.length} med-reconciliation records.`);
     } catch (reconErr) {
         safeError("Med-reconciliation Anonymization Failed", reconErr);
+        incompleteSweeps.push("Med-reconciliation Anonymization Failed");
     }
 
     // ─── Chat-history anonymization ───────────────────────────────────────
     try {
-        const chatScan = await docClient.send(new ScanCommand({
+        const chatScan = { Items: await allItems(docClient as any, ExclusiveStartKey => new ScanCommand({ ExclusiveStartKey,
             TableName: TABLE_NAMES.chatHistory,
             FilterExpression: 'senderId = :did',
             ExpressionAttributeValues: { ':did': id }
-        }));
+        })) };
         if (chatScan.Items?.length) {
             for (const msg of chatScan.Items) {
                 await docClient.send(new UpdateCommand({
@@ -1076,21 +1428,23 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         }
     } catch (chatErr) {
         safeError("Failed to anonymize doctor chat history", chatErr);
+        incompleteSweeps.push("Failed to anonymize doctor chat history");
     }
 
     // ─── eCR reports anonymization ────────────────────────────────────────
     try {
         const ecrTable = setting("TABLE_ECR");
-        const ecrResult = await docClient.send(new ScanCommand({
+        const ecrResult = { Items: await allItems(docClient as any, ExclusiveStartKey => new ScanCommand({ ExclusiveStartKey,
             TableName: ecrTable,
             FilterExpression: 'submittingDoctorId = :did',
             ExpressionAttributeValues: { ':did': id }
-        }));
+        })) };
         const ecrReports = ecrResult.Items || [];
         for (const ecr of ecrReports) {
             await docClient.send(new UpdateCommand({
                 TableName: ecrTable,
-                Key: { reportId: (ecr as any).reportId },
+                // Full live key (reportId + patientId), as above (T8-45).
+                Key: rowPrimaryKey(PATIENT_ROWS_TABLES.ecrReports, ecr as Record<string, unknown>),
                 UpdateExpression: 'SET submittingDoctorId = :anonId, submittingDoctorName = :anon, lastUpdated = :now',
                 ExpressionAttributeValues: {
                     ':anonId': 'ANONYMIZED',
@@ -1102,16 +1456,17 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         safeLog(`[GDPR] Anonymized ${ecrReports.length} eCR report records.`);
     } catch (ecrErr) {
         safeError("eCR Report Anonymization Failed", ecrErr);
+        incompleteSweeps.push("eCR Report Anonymization Failed");
     }
 
     // ─── ELR reports anonymization ────────────────────────────────────────
     try {
         const elrTable = setting("TABLE_ELR");
-        const elrResult = await docClient.send(new ScanCommand({
+        const elrResult = { Items: await allItems(docClient as any, ExclusiveStartKey => new ScanCommand({ ExclusiveStartKey,
             TableName: elrTable,
             FilterExpression: 'orderingProviderId = :did',
             ExpressionAttributeValues: { ':did': id }
-        }));
+        })) };
         const elrReports = elrResult.Items || [];
         for (const elr of elrReports) {
             await docClient.send(new UpdateCommand({
@@ -1128,6 +1483,7 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
         safeLog(`[GDPR] Anonymized ${elrReports.length} ELR report records.`);
     } catch (elrErr) {
         safeError("ELR Report Anonymization Failed", elrErr);
+        incompleteSweeps.push("ELR Report Anonymization Failed");
     }
 
     // ─── BigQuery analytics_revenue + doctor_onboarding_logs cleanup ─────
@@ -1160,10 +1516,11 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
                 safeLog(`[GDPR] Deleted doctor ${id} revenue records from BigQuery analytics_revenue.`);
             } else {
                 safeError("BigQuery analytics_revenue DML DELETE failed", await revenueResponse.text());
+                incompleteSweeps.push("BigQuery analytics_revenue delete failed");
             }
 
             // Delete doctor onboarding logs
-            await fetch(`https://bigquery.googleapis.com/bigquery/v2/projects/${bqProject}/queries`, {
+            const onboardingResponse = await fetch(`https://bigquery.googleapis.com/bigquery/v2/projects/${bqProject}/queries`, {
                 method: "POST",
                 headers: bqHeaders,
                 body: JSON.stringify({
@@ -1177,76 +1534,82 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
                     }]
                 })
             });
-            safeLog(`[GDPR] Deleted doctor ${id} onboarding logs from BigQuery.`);
+            if (onboardingResponse.ok) {
+                safeLog(`[GDPR] Deleted doctor ${id} onboarding logs from BigQuery.`);
+            } else {
+                safeError("BigQuery doctor_onboarding_logs DML DELETE failed", await onboardingResponse.text());
+                incompleteSweeps.push("BigQuery doctor_onboarding_logs delete failed");
+            }
         }
     } catch (bqErr) {
         safeError("BigQuery doctor data cleanup failed", bqErr);
+        incompleteSweeps.push("BigQuery doctor data cleanup failed");
     }
 
     const regionalS3 = getRegionalS3Client(region);
-    const baseBucket = setting("BUCKET_NAME");
-    const isEU = region.toUpperCase() === 'EU';
-    const bucketName = (isEU && !baseBucket.endsWith('-eu')) ? `${baseBucket}-eu` : baseBucket;
+    const bucketName = doctorBucket(region);
 
-    // Final PII wipe (DELETED status + FHIR resource already set at top of cascade)
-    await docClient.send(new UpdateCommand({
-        TableName: CONFIG.DYNAMO_TABLE,
-        Key: { doctorId: id },
-        UpdateExpression: "SET #n = :del, #e = :del, #a = :null, bio = :null, phone = :null, address = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null",
-        ExpressionAttributeNames: {
-            "#n": "name",
-            "#e": "email",
-            "#a": "avatar"
-        },
-        ExpressionAttributeValues: {
-            ":del": "ANONYMIZED_GDPR",
-            ":null": null
-        }
-    }));
 
     // 3. TAG S3 FILES FOR 7-YEAR PURGE (Law 2026)
-    const retentionTags = {
-        Tagging: {
-            TagSet: [
-                { Key: "Status", Value: "Deleted" },
-                { Key: "RetentionPeriod", Value: "7Years" }
-            ]
-        }
-    };
+    const retentionTags = LEGAL_RETENTION_TAGS;
+
+    // Phase 4 review #1: the legal records are computed once; the photo sweep below must never delete one of them.
+    const legalRecords = [`doctor/${id}/id_card.jpg`];
+    if (typeof userCheck.Item.diplomaUrl === 'string') {
+        const exactDiplomaKey = userCheck.Item.diplomaUrl.split('/').slice(3).join('/');
+        if (exactDiplomaKey) legalRecords.push(exactDiplomaKey);
+    }
 
     try {
 
-        const legalRecords =[`doctor/${id}/id_card.jpg`];
-
-        if (userCheck.Item.diplomaUrl) {
-
-            const exactDiplomaKey = userCheck.Item.diplomaUrl.split('/').slice(3).join('/');
-            if (exactDiplomaKey) legalRecords.push(exactDiplomaKey);
-        }
-
+        // T8-69: one try per file, so a file that was never uploaded (NoSuchKey: nothing to retain) or one failure
+        // does not stop the others; a real failure is recorded as incomplete for the retry.
+        let taggingFailed = false;
         for (const key of legalRecords) {
-            await regionalS3.send(new PutObjectTaggingCommand({
-                Bucket: bucketName,
-                Key: key,
-                ...retentionTags
-            }));
+            try {
+                await regionalS3.send(new PutObjectTaggingCommand({ Bucket: bucketName, Key: key, ...retentionTags }));
+            } catch (error: any) {
+                if (isMissingObject(error)) continue;
+                taggingFailed = true;
+                safeError("Credential retention tagging failed", error);
+            }
         }
-    } catch (e) { safeLog("Credential tagging failed"); }
+        if (taggingFailed) incompleteSweeps.push("Credential retention tagging failed");
+    } catch (e) { safeLog("Credential tagging failed"); incompleteSweeps.push("Credential retention tagging failed"); }
 
     // 4. DELETE BIOMETRIC DATA (Face Photos) IMMEDIATELY
     try {
         // 🟢 PROFESSIONAL FIX: Tag as Biometric so your 1-day rule also catches them
-        const biometricTags = { Tagging: { TagSet: [{ Key: "DataType", Value: "Biometric" }] } };
+        const biometricTags = BIOMETRIC_TAGS;
 
         const photos = [`doctor/${id}/profile_picture.jpg`, `doctor/${id}/profile_picture.png`, `doctor/${id}/selfie_verified.jpg`, `doctor/${id}/selfie_verified.png` ];
-        for (const key of photos) {
-            // First tag it as biometric (extra safety) then delete
-            await regionalS3.send(new PutObjectTaggingCommand({ Bucket: bucketName, Key: key, ...biometricTags }));
-            await regionalS3.send(new DeleteObjectCommand({ Bucket: bucketName, Key: key }));
+        // T8-69: an uploaded profile photo can live under another name; include the row's own photo keys.
+        for (const stored of photoKeys) {
+            if (!photos.includes(stored)
+                && !isLegalRecordKey(id, stored, legalRecords)) photos.push(stored);
         }
-    } catch (e) { safeLog("Biometric deletion failed"); }
+        // T8-69: one try per photo. Tag first (the bucket's biometric rule also catches it), then delete; a photo that
+        // does not exist needs no deletion, and one failure does not leave the remaining photos in place.
+        let deletionFailed = false;
+        for (const key of photos) {
+            try {
+                await regionalS3.send(new PutObjectTaggingCommand({ Bucket: bucketName, Key: key, ...biometricTags }));
+            } catch (error: any) {
+                if (isMissingObject(error)) continue;
+                safeError("Biometric tagging failed; deleting anyway", error);
+            }
+            try {
+                await regionalS3.send(new DeleteObjectCommand({ Bucket: bucketName, Key: key }));
+            } catch (error) {
+                deletionFailed = true;
+                safeError("Biometric deletion failed", error);
+            }
+        }
+        if (deletionFailed) incompleteSweeps.push("Biometric photo deletion failed");
+    } catch (e) { safeLog("Biometric deletion failed"); incompleteSweeps.push("Biometric photo deletion failed"); }
 
-    try {
+    // The doctor and the administrators were told by the first run; a retry has no address to write to any more.
+    if (!retriedBy) try {
         const regionalSns = getRegionalSNSClient(region);
         const regionalSes = getRegionalSESClient(region);
         const topicArn = region.toUpperCase() === 'EU' ? process.env.SNS_TOPIC_ARN_EU : process.env.SNS_TOPIC_ARN_US;
@@ -1260,6 +1623,12 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
 
         // 2. Alert Doctor via SES
         if (userCheck.Item?.email) {
+            // The stored name is KMS-encrypted (T8-80): decrypt it for the greeting; if that fails, greet without a name
+            // rather than mailing ciphertext or the account id.
+            const storedName = typeof userCheck.Item.name === 'string' ? userCheck.Item.name : '';
+            const greetingName = await decryptPHI({ name: storedName }, region)
+                .then(decrypted => decrypted.name, () => '')
+                .then(name => (name && !isPhiCiphertext(name) ? name : ''));
             await regionalSes.send(new SendEmailCommand({
                 Source: setting("SYSTEM_EMAIL"), // 🟢 Must be verified in AWS SES
                 Destination: { ToAddresses: [userCheck.Item.email] },
@@ -1267,7 +1636,7 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
                     Subject: { Data: "MediConnect - Account Closed Successfully" },
                     Body: {
                         Text: {
-                            Data: `Hello Dr. ${userCheck.Item.name || id}, \n\nYour professional account with MediConnect has been closed. Your medical identity has been anonymized and biometric data has been destroyed. \n\nIn accordance with medical record laws, your board credentials will be retained for the legal 7-year period to satisfy audit requirements. \n\nThank you for your service.`
+                            Data: `Hello ${greetingName ? `Dr. ${greetingName}` : 'Doctor'}, \n\nYour professional account with MediConnect has been closed. Your medical identity has been anonymized and biometric data has been destroyed. \n\nIn accordance with medical record laws, your board credentials will be retained for the legal 7-year period to satisfy audit requirements. \n\nThank you for your service.`
                         }
                     }
                 }
@@ -1289,97 +1658,62 @@ export const deleteDoctor = catchAsync(async (req: Request, res: Response) => {
             safeLog(`[COMPLIANCE] Doctor Identity ${id} permanently erased from Cognito.`);
         }
     } catch (cognitoErr) {
-        safeError("Failed to remove doctor from Cognito Pool", cognitoErr);
+        // Already gone (an earlier run deleted it) is the goal state, not a failure.
+        if ((cognitoErr as any)?.name !== "UserNotFoundException") {
+            safeError("Failed to remove doctor from Cognito Pool", cognitoErr);
+            incompleteSweeps.push("Cognito account deletion failed");
+        }
     }
 
-    await writeAuditLog(id, id, "DELETE_PROFILE", "User invoked GDPR Right to be Forgotten", {
+    // Final state: status, resource and personal fields written again (idempotent) and the steps to retry replace the
+    // IN_PROGRESS marker, after every step including S3 and Cognito. A failure here is logged with the full list and
+    // audited, never lost (the account may already be gone from Cognito, so the doctor cannot retry).
+    try {
+        await docClient.send(new UpdateCommand({
+            TableName: CONFIG.DYNAMO_TABLE,
+            Key: { doctorId: id },
+            UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, identitySelfieKey = :null, bio = :null, phone = :null, address = :null, gender = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, practitionerRole = :null, erasureIncompleteSteps = :inc, erasurePhotoKeys = :photos",
+            ExpressionAttributeNames: { "#v": "verificationStatus", "#res": "resource", "#n": "name", "#e": "email", "#a": "avatar" },
+            ExpressionAttributeValues: { ":status": ERASED_STATUS, ":safeFhir": anonymizedResource, ":del": "ANONYMIZED_GDPR", ":null": null, ":inc": incompleteSweeps, ":photos": incompleteSweeps.length > 0 ? photoKeys : [] }
+        }));
+    } catch (finalErr) {
+        safeError("Doctor erasure final record failed", finalErr);
+        incompleteSweeps.push("Final erasure record write failed");
+    }
+    if (incompleteSweeps.length > 0) {
+        safeError(`[GDPR] Doctor ${id} erasure incomplete`, { steps: incompleteSweeps });
+        await writeAuditLog(authUser.id, id, "DOCTOR_ERASURE_INCOMPLETE",
+            `Erasure steps to retry: ${incompleteSweeps.join('; ')}`, { region }).catch(auditErr => safeError("Erasure incomplete audit failed", auditErr));
+    }
+    // The erased contact details are not copied into the audit store (T8-45 review 3, finding 13); the doctor id is enough
+    // to link the record. The account is already gone, so a failed audit write is logged rather than failing the request.
+    await writeAuditLog(retriedBy ?? id, id, retriedBy ? "DOCTOR_ERASURE_RETRIED" : "DELETE_PROFILE", retriedBy ? "Failed erasure steps repeated" : "User invoked GDPR Right to be Forgotten", {
         region,
         ipAddress: req.ip,
-        lastKnownContact: {
-            email: userCheck.Item.email,
-            phone: userCheck.Item.phone || "N/A"
-        }
-    });
-    logDoctorOnboarding(id, "ACCOUNT_DELETION", "DELETED", region).catch((e: any) => safeError("Failed to log doctor onboarding", e));
+        incompleteSteps: incompleteSweeps.length
+    }).catch(auditErr => safeError("Erasure audit failed", auditErr));
+    if (retriedBy) return res.status(200).json({ doctorId: id, incompleteSteps: incompleteSweeps });
+    // No onboarding row here: it would write the erased doctor's id back into the analytics table cleaned above.
 
     // Event bus: doctor account deleted
     publishEvent(EventType.DOCTOR_DELETED, { doctorId: id, region }, region).catch(() => {});
 
     res.status(200).json({ message: "Identity erased. Credentials tagged for legal audit." });
-});
+}
 
-const logDoctorOnboarding = async (doctorId: string, eventType: string, status: string, region: string) => {
+export const logDoctorOnboarding = async (doctorId: string, eventType: string, status: string, region: string) => {
     try {
-        // 🟢 PROFESSIONAL FIX: Keyless WIF Authentication
-        const auth = new GoogleAuth({
-            scopes:['https://www.googleapis.com/auth/cloud-platform']
-        });
-
-        const client = await auth.getClient();
-        const accessToken = (await client.getAccessToken()).token;
-        const projectId = await auth.getProjectId();
-
-        const dataset = region.toUpperCase() === 'EU' ? "mediconnect_analytics_eu" : "mediconnect_analytics";
-        const url = `https://bigquery.googleapis.com/bigquery/v2/projects/${projectId}/datasets/${dataset}/tables/doctor_onboarding_logs/insertAll`;
-
-        const response = await fetch(url, {
-            method: "POST",
-            headers: {
-                "Authorization": `Bearer ${accessToken}`,
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify({
-                kind: "bigquery#tableDataInsertAllRequest",
-                rows:[{
-                    json: {
-                        doctor_id: doctorId,
-                        event_type: eventType,
-                        status: status,
-                        timestamp: new Date().toISOString()
-                    }
-                }]
-            })
-        });
-        if (!response.ok) {
-            const errText = await response.text();
-            safeError(`BQ REJECTED ONBOARDING LOG [${response.status}]:`, errText);
-        } else {
-            safeLog(`BQ APPOINTMENT STREAM SUCCESS`);
-        }
+        // Free load job (owner plan M4). Steps can legitimately repeat (re-verification), so each call is its own event.
+        await loadAnalyticsRow('doctor_onboarding_logs', {
+            doctor_id: doctorId,
+            event_type: eventType,
+            status: status,
+            timestamp: new Date().toISOString()
+        }, region, { eventKey: randomUUID() });
     } catch (e: any) {
-        safeError("BigQuery Onboarding Log Failed", e.message);
+        safeError("BigQuery Onboarding Log Failed", { error: e.message });
     }
 };
-
-export const approveDoctorByOfficer = catchAsync(async (req: Request, res: Response) => {
-    const region = extractRegion(req);
-    const docClient = getRegionalClient(region);
-    const { id } = req.params;
-    const authUser = (req as any).user;
-
-    if (authUser.sub === id) {
-        return res.status(403).json({ error: "Conflict of Interest: Doctors cannot approve their own credentials." });
-    }
-
-    await docClient.send(new UpdateCommand({
-        TableName: CONFIG.DYNAMO_TABLE,
-        Key: { doctorId: id },
-        UpdateExpression: "SET isOfficerApproved = :t, verificationStatus = :s, #res.active = :t",
-        ExpressionAttributeNames: { "#res": "resource" },
-        ExpressionAttributeValues: {
-            ":t": true,
-            ":s": "APPROVED"
-        }
-    }));
-
-    await writeAuditLog(authUser.sub, id, "OFFICER_APPROVAL", "Human Medical Officer manually verified AI data and diploma", {
-        region,
-        ipAddress: req.ip
-    });
-    logDoctorOnboarding(id, "OFFICER_APPROVAL", "APPROVED", region).catch((e: any) => safeError("Onboarding log failed", e));
-
-    res.json({ message: "Doctor officially board-certified and approved for practice." });
-});
 
 export async function syncToGoogleCalendar(doctorId: string, timeSlot: string, patientName: string, reason: string, region: string) {
     try {

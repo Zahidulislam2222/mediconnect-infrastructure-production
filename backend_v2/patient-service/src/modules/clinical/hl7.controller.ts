@@ -1,12 +1,13 @@
 import { requestJurisdiction } from '../../../../shared/region-context';
 import { Request, Response } from "express";
 import { getRegionalClient } from '../../../../shared/aws-config';
-import { PutCommand, GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { PutCommand, GetCommand, ScanCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { writeAuditLog } from '../../../../shared/audit';
 import { safeLog, safeError } from '../../../../shared/logger';
 import { v4 as uuidv4 } from "uuid";
 import { publishEvent, EventType } from '../../../../shared/event-bus';
 import { TABLE_NAMES, setting } from '../../../../shared/settings';
+import { allItems } from '../../../../shared/patient-data-tables';
 
 const TABLE_PATIENTS = setting("DYNAMO_TABLE");
 const TABLE_HL7_MESSAGES = TABLE_NAMES.hl7Messages;
@@ -508,18 +509,18 @@ export const getHL7Messages = async (req: Request, res: Response) => {
     const messageType = req.query.type as string;
 
     try {
-        const { Items } = await db.send(new (await import("@aws-sdk/lib-dynamodb")).ScanCommand({
-            TableName: TABLE_HL7_MESSAGES,
-            Limit: limit,
+        // A scan answers in no order, and its limit counts rows before the filter: all rows are read to find the latest.
+        const messages = (await allItems(db, ExclusiveStartKey => new ScanCommand({
+            TableName: TABLE_HL7_MESSAGES, ExclusiveStartKey,
             ...(messageType ? {
                 FilterExpression: "messageType = :type",
                 ExpressionAttributeValues: { ":type": messageType }
             } : {})
-        }));
+        }))).sort((a, b) => String(b.receivedAt ?? '').localeCompare(String(a.receivedAt ?? ''))).slice(0, limit);
 
         res.json({
-            total: (Items || []).length,
-            messages: (Items || []).map((m: any) => ({
+            total: messages.length,
+            messages: messages.map((m: any) => ({
                 messageId: m.messageId,
                 messageControlId: m.messageControlId,
                 messageType: m.messageType,

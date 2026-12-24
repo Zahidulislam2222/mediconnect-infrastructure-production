@@ -108,7 +108,7 @@ export const lookupNDC = async (req: Request, res: Response) => {
         });
     } catch (error: any) {
         safeError("NDC lookup failed", error.message);
-        res.status(502).json({ error: "FDA API unavailable", details: error.message });
+        res.status(502).json({ error: "FDA API unavailable" });
     }
 };
 
@@ -159,6 +159,6 @@ export const searchNDC = async (req: Request, res: Response) => {
         });
     } catch (error: any) {
         safeError("NDC search failed", error.message);
-        res.status(502).json({ error: "FDA API unavailable", details: error.message });
+        res.status(502).json({ error: "FDA API unavailable" });
     }
 };

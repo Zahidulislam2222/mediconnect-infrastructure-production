@@ -1,6 +1,6 @@
 # Accessibility and inclusive journeys
 
-Reviewed 2026-10-13. The web target is **WCAG 2.2 Level AA**. This is an acceptance objective, not a claim of a completed conformance audit. Native clients need platform-specific assistive-technology and device verification.
+Reviewed 2026-12-23. The web target is **WCAG 2.2 Level AA**. This is an acceptance objective, not a claim of a completed conformance audit. Native clients need platform-specific assistive-technology and device verification.
 
 ## Required behavior
 
@@ -23,7 +23,7 @@ Authentication must support accessible password-manager and MFA flows, understan
 
 Combine automated browser checks with manual keyboard, screen reader, contrast and assistive-technology testing. Record browser/device/OS, viewport/text settings, route, result and defects. An automated score alone cannot establish conformance.
 
-The scoped public contact/legal checks passed content and 320-pixel wrapping tests. Existing native records include regional simulator/emulator and large-text checks. Neither result establishes complete web/native conformance or the unfinished authenticated journeys.
+The live public pages had no automated violations (axe, 20 page and theme combinations) after the release of 2026-12-04, and passed scripted keyboard checks that day. The scoped public contact/legal checks passed content and 320-pixel wrapping tests. Existing native records include regional simulator/emulator and large-text checks. None of these results establishes complete web/native conformance or the unfinished authenticated journeys.
 
 Track defects by severity and affected journey, provide a usable alternative, retest fixes and publish an accessibility statement with supported scope and contact before wider activation. Public support: **muhammadzahidulislam2222@gmail.com**; do not send medical records through ordinary email.
 

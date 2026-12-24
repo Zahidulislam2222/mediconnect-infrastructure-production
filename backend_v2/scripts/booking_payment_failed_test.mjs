@@ -1,5 +1,6 @@
 // S6 (memory/safe-followups-acceptance-20260925.md): payment_intent.payment_failed changes only a bill that is still
 // payable. Genuinely signed local test events and an in-memory DynamoDB double; no provider requests.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -109,7 +110,7 @@ function harness({ bill = {}, withoutBill = false, failTransactions = 0, failCod
   const stripe = new Stripe('sk_test_key');
   let sequence = 0;
   async function deliver(eventId = `evt_test_${++sequence}`) {
-    const payload = JSON.stringify({ id: eventId, object: 'event', type: 'payment_intent.payment_failed',
+    const payload = JSON.stringify({ id: eventId, object: 'event', api_version: '2023-10-16', type: 'payment_intent.payment_failed',
       data: { object: { id: 'pi_test_failed', object: 'payment_intent', amount: 5000, currency: 'usd', status: 'requires_payment_method',
         last_payment_error: { message: 'Your card was declined.' },
         metadata: { billId: 'test-bill', referenceId: 'test-apt', type: 'BOOKING_FEE', patientId: 'test-patient', region: 'us-east-1' } } } });

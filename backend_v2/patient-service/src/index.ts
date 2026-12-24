@@ -19,13 +19,16 @@ import { getRegionalSSMClient } from '../../shared/aws-config';
 import { getSignedIoTUrl } from './utils/iot-signer'; 
 
 import { handleEmergencyDetection } from './modules/iot/emergency';
-import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
+import rateLimit from 'express-rate-limit';
 import { createRateLimitStore } from '../../shared/rate-limit-store'; // 🟢 FIX #9: Redis distributed rate limiting
+import { createRecordLimiter } from '../../shared/record-limiter';
 
 import { recordVitalAnalytics } from './modules/iot/vitals';
+import { mountApiRoutes } from './api-routes';
 import { projectVitalData } from '../../shared/vital-data';
 
-import { setting, getMonitoringSettings } from '../../shared/settings';
+import { setting, getMonitoringSettings, getCryptoStartupSettings, getErasureStartupSettings } from '../../shared/settings';
+import { assertDataKeysReadable } from '../../shared/kms-crypto';
 
 dotenv.config();
 
@@ -52,21 +55,7 @@ const globalLimiter = rateLimit({
 });
 app.use(globalLimiter);
 
-const sensitiveDataLimiter = rateLimit({
-    windowMs: 1 * 60 * 1000,
-    max: 15,
-
-    keyGenerator: (req: any, res: any) => {
-        if (req.user?.id) {
-            return req.user.id;
-        }
-        return ipKeyGenerator(req.ip);
-    },
-    message: { error: "Security Throttling: Too many requests for medical records." },
-    standardHeaders: true,
-    legacyHeaders: false,
-    store: createRateLimitStore('patient:sensitive'),
-});
+const sensitiveDataLimiter = createRecordLimiter('patient:sensitive', 'Too many requests. Please wait a minute and try again.');
 
 const httpServer = createServer(app);
 const PORT = process.env.PORT || 8081;
@@ -246,7 +235,6 @@ const startServer = async () => {
         
         // 🟢 3. Attach routes
         app.use('/stats', sensitiveDataLimiter);
-        app.use('/search', sensitiveDataLimiter);
         app.use('/vitals', sensitiveDataLimiter);
         // ─── Gap #5 FIX: Rate limit Tier 3 clinical endpoints ─────────────
         app.use('/sdoh', sensitiveDataLimiter);
@@ -254,8 +242,7 @@ const startServer = async () => {
         app.use('/care-plans', sensitiveDataLimiter);
         app.use('/bluebutton', sensitiveDataLimiter);
         app.use('/fhir', sensitiveDataLimiter);
-        app.use('/', patientRoutes);
-        app.use('/', iotRoutes);
+        mountApiRoutes(app, { patientRoutes, iotRoutes });
 
         app.use('*', (req, res) => {
             res.status(404).json({ 
@@ -264,6 +251,9 @@ const startServer = async () => {
             });
         });
         
+        getCryptoStartupSettings();
+        getErasureStartupSettings();
+        await assertDataKeysReadable(); // reads the key: a missing parameter or IAM Deny fails here, not per request
         startIoTBridge();
 
         httpServer.listen(Number(PORT), '0.0.0.0', () => {
@@ -272,7 +262,7 @@ const startServer = async () => {
         });
     } catch (err: any) {
         const errMsg = err?.message || JSON.stringify(err);
-        safeError('❌ FATAL: Application failed to start:', errMsg);
+        safeError('❌ FATAL: Application failed to start', { error: errMsg });
         process.exit(1);
     }
 };

@@ -10,6 +10,7 @@ patient, date range, modality, and description without scanning S3.
 
 import logging
 import time
+from decimal import Decimal
 from typing import Optional, Dict, Any, List
 
 import boto3
@@ -33,15 +34,36 @@ def _normalize_region(region: str = "us-east-1") -> str:
     return "eu-central-1" if r in ("EU", "EU-CENTRAL-1") else "us-east-1"
 
 
-def _get_table(region: str):
-    """Returns the DynamoDB Table resource for DICOM studies."""
+def _get_table(region: str, setting: str = "TABLE_DICOM_STUDIES"):
+    """Returns a DynamoDB Table resource, by default the one for DICOM studies."""
     target = _normalize_region(region)
     if target not in _dynamo_resources:
         _dynamo_resources[target] = boto3.resource(
             "dynamodb", region_name=target, config=_aws_config
         )
-    table_name = required_resource_name("TABLE_DICOM_STUDIES")
+    table_name = required_resource_name(setting)
     return _dynamo_resources[target].Table(table_name)
+
+
+def _numbers(value: Any, read: bool) -> Any:
+    """DynamoDB takes no float and returns every number as Decimal, which no JSON answer can carry."""
+    if isinstance(value, dict):
+        return {key: _numbers(one, read) for key, one in value.items()}
+    if isinstance(value, list):
+        return [_numbers(one, read) for one in value]
+    if read and isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    return Decimal(str(value)) if not read and isinstance(value, float) else value
+
+
+async def get_patient_account(patient_id: str, region: str = "us-east-1") -> Optional[Dict[str, Any]]:
+    """The fields of a patient row that say whether the account is open (middleware/account.py). Read fresh."""
+    return _get_table(region, "TABLE_PATIENTS").get_item(
+        Key={"patientId": patient_id},
+        ConsistentRead=True,
+        ProjectionExpression="patientId, #status, erasure, erasureApproval, erasureOwner",
+        ExpressionAttributeNames={"#status": "status"},
+    ).get("Item")
 
 
 async def store_study_metadata(
@@ -86,7 +108,7 @@ async def store_study_metadata(
     }
 
     try:
-        table.put_item(Item=item)
+        table.put_item(Item=_numbers(item, read=False))
         logger.info(f"Stored DICOM metadata: study={study_uid[:12]}... patient={patient_id[:8]}...")
         return item
     except Exception as e:
@@ -111,7 +133,7 @@ async def get_study_metadata(
         response = table.get_item(
             Key={"patientId": patient_id, "studyInstanceUID": study_uid}
         )
-        return response.get("Item")
+        return _numbers(response.get("Item"), read=True)
     except Exception as e:
         logger.error(f"Failed to get DICOM metadata: {e}")
         raise
@@ -180,7 +202,7 @@ async def search_studies(
             query_kwargs["FilterExpression"] = filter_expr
 
         response = table.query(**query_kwargs)
-        items = response.get("Items", [])
+        items = _numbers(response.get("Items", []), read=True)
 
         # Sort by studyDate descending (most recent first)
         items.sort(key=lambda x: x.get("studyDate", ""), reverse=True)

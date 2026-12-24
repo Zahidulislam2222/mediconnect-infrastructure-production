@@ -3,10 +3,11 @@ import { getRegionalClient, getRegionalSNSClient } from '../../../../shared/aws-
 import { PutCommand } from "@aws-sdk/lib-dynamodb";
 import { PublishCommand } from "@aws-sdk/client-sns";
 import { writeAuditLog } from "../../../../shared/audit";
-import { safeLog } from '../../../../shared/logger';
+import { safeError } from '../../../../shared/logger';
 import { v4 as uuidv4 } from "uuid";
 import { publishEvent, EventType } from '../../../../shared/event-bus';
 import { setting } from '../../../../shared/settings';
+import { requirePatientClinicalAccess } from '../../../../shared/patient-access-http';
 
 /**
  * 🟢 SHARED LOGIC: handleEmergencyDetection
@@ -48,24 +49,30 @@ export const handleEmergencyDetection = async (patientId: string, heartRate: num
         }));
 
         // 2. Dispatch AWS SNS (SMS/Email)
+        let sent = false;
         if (targetTopic) {
-            const regionalSNS = getRegionalSNSClient(region);
-            await regionalSNS.send(new PublishCommand({
-                TopicArn: targetTopic,
-                Message: message,
-                Subject: `MEDICONNECT EMERGENCY [${region.toUpperCase()}]`
-            }));
+            try {
+                await getRegionalSNSClient(region).send(new PublishCommand({
+                    TopicArn: targetTopic,
+                    Message: message,
+                    Subject: `MEDICONNECT EMERGENCY [${region.toUpperCase()}]`
+                }));
+                sent = true;
+            } catch (error) {
+                safeError(`The alert for region ${region} was refused (${(error as Error)?.name}): the emergency is recorded, but nobody was told`);
+            }
         } else {
-            safeLog(`⚠️ No SNS Topic configured for region: ${region}`);
+            safeError(`No alert channel is configured for region ${region}: the emergency is recorded, but nobody was told`);
         }
-        
+
         // 🟢 HIPAA FIX: Immutable Audit Log for Emergency dispatch
-        await writeAuditLog("SYSTEM_IOT", patientId, "EMERGENCY_DISPATCH", message, { region, heartRate });
+        await writeAuditLog("SYSTEM_IOT", patientId, sent ? "EMERGENCY_DISPATCH" : "EMERGENCY_NOT_DISPATCHED", message, { region, heartRate });
 
         // Event bus: vital alert (critical)
         publishEvent(EventType.VITAL_ALERT, { patientId, heartRate, type, appointmentId, severity: "CRITICAL" }, region).catch(() => {});
 
-        return { success: true, appointmentId };
+        // Only a sent message counts: the caller tells a person that help was informed.
+        return { success: sent, appointmentId };
     }
     return { success: false, message: "Vitals within normal range." };
 };
@@ -78,9 +85,12 @@ export const triggerEmergency = async (req: Request, res: Response) => {
         const { patientId, heartRate, type } = req.body;
         const user = (req as any).user;
         
-        if (!user || (patientId !== user.id && user.role !== 'doctor')) {
-            await writeAuditLog(user?.id || "UNKNOWN", patientId, "UNAUTHORIZED_EMERGENCY", "Unauthorized panic button trigger.", { ipAddress: req.ip });
-            return res.status(403).json({ error: "Unauthorized" });
+        // One's own alert always goes out, also from a suspended or closed account: refusing a
+        // real one is worse than the row it leaves, which an erasure that is already finished does not remove. For somebody else it takes the same as reading their record: an approved doctor who
+        // treats them. The check here read a `role` the sign-in never sets, so it refused every doctor.
+        if (patientId !== user.id && !await requirePatientClinicalAccess(req as any, res, patientId, false)) {
+            if (typeof patientId === 'string') await writeAuditLog(user.id, patientId.slice(0, 128), "UNAUTHORIZED_EMERGENCY", "Unauthorized panic button trigger.", { region: user.region, ipAddress: req.ip });
+            return;
         }
 
         const result = await handleEmergencyDetection(patientId, Number(heartRate), type || 'MANUAL_OVERRIDE', user.region);
@@ -88,9 +98,12 @@ export const triggerEmergency = async (req: Request, res: Response) => {
         // Audit manual trigger
         await writeAuditLog(user.id, patientId, "MANUAL_EMERGENCY", "Panic button pressed", { region: user.region, ipAddress: req.ip });
 
+        if (result.appointmentId && !result.success) {
+            return res.status(503).json({ ...result, error: "ALERT_NOT_SENT", message: "The alert could not be sent. Call your local emergency number now." });
+        }
         return res.status(result.success ? 201 : 200).json(result);
 
     } catch (error: any) {
-        res.status(500).json({ error: "Dispatch Failed", details: error.message });
+        res.status(500).json({ error: "Dispatch Failed" });
     }
 };

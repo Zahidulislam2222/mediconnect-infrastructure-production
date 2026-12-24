@@ -1,36 +1,62 @@
 # Release status and acceptance
 
-Reviewed 2026-10-13. This record describes delivery evidence, not an uptime report or clinical approval.
+Reviewed 2026-12-24. This record describes delivery evidence, not an uptime report or clinical approval. The platform is a demonstration with synthetic data; it does not serve patients.
 
-## Current releases
+## What is live
 
-| Component | Verified delivery | Required remaining acceptance |
+Read from the hosting platforms on 2026-12-24 unless a date is given.
+
+| Component | Version in service | Still open |
 |---|---|---|
-| Public website | Reviewed source [`99981db`](https://github.com/Zahidulislam2222/mediconnect-hub/commit/99981db57f3ba53fb2fe0ac2361f5ce40fc45741), remote SHA verified; deployed artifact has 43 matching local/live files | Edge analytics/privacy acceptance remains open; account, payment and clinical services remain unavailable on this public release |
-| Website verification | 676 unit tests, 77 browser cases, explicit TypeScript projects, lint, configuration checks, build and security gates passed for the reviewed release | Recheck live flows after each subsequent release; warnings and unavailable gates remain separately recorded |
-| CMS | Reviewed source [`a441ef7`](https://github.com/Zahidulislam2222/mediconnect-cms/commit/a441ef7ab2998375bf6bb65ea288263be4ace0b4); existing-host deployment verified against 53 source files, with nonroot runtime and durable data/upload mounts | Application-consistent live backup, off-host restore and complete legacy-media recovery remain open |
-| Editorial journeys | Five original published articles, all 51 ordered paragraphs, three decoded covers, detail reloads and curated content verified | Two legacy covers remain unavailable; content preservation and complete media recovery are different gates |
-| Regional backend | Scoped doctor and booking application revisions verified in both configured regions, with source/image provenance and safe HTTP contracts | Full provider, identity, payment, privacy and clinical journeys are not accepted by these scoped checks |
-| Patient data service | Reviewed source [`852812a`](https://github.com/Zahidulislam2222/mediconnect-infrastructure-production/commit/852812a0c3e5b1ebb0796da560ff28ade156a9ac), published; local release image and privacy-related flows verified | Current live patient deployment and native/provider privacy acceptance remain open |
-| Document processor | Reviewed source [`f4db116`](https://github.com/Zahidulislam2222/mediconnect-rag/commit/f4db116fe3cdaa876664f57cc25c3cb75c32235e), published; 98 regressions, typing, lint, security and container/lifecycle gates passed | Live processor deployment, approved provider execution and ingestion/retrieval acceptance remain open |
-| Local-model knowledge runtime | Reviewed source [`254cc53`](https://github.com/Zahidulislam2222/mediconnect-rag/commit/254cc5333b9c9b2e57b74561a6c4708af86d02a3), published; actual local authentication, six request-privacy cases, 54 access checks during container recreation, SDK deadlines, nonroot/source/network/budget checks passed | VPS deployment, actual model output/embedding dimensions, grounded retrieval, load, monitoring and consistent restore remain open |
-| Native clients | Kotlin/Compose and Swift/SwiftUI source retained with their existing verification records | Remaining native work follows non-mobile acceptance; no store/device acceptance is inferred here |
+| Public website (showcase, no sign-in by design) | [`b78c0e6`](https://github.com/Zahidulislam2222/mediconnect-hub/commit/b78c0e6a7811f59f1a300d936fbf2f937516e9a8), 2026-12-24 | The signed-in version is tested locally and is not a public site |
+| All seven backend services (booking, patient, doctor, admin, communication, staff, imaging), US and EU | [`00b4167`](https://github.com/Zahidulislam2222/mediconnect-infrastructure-production/commit/00b4167), 2026-12-24 | Booking and doctor journeys in the EU; a complete erasure on the live system; live chat push (the gateway needs a change, the call chat asks every 15 seconds instead); payments run in the provider's test mode only |
+| Content system | [`a441ef7`](https://github.com/Zahidulislam2222/mediconnect-cms/commit/a441ef7ab2998375bf6bb65ea288263be4ace0b4), 2026-10-13 record | Framework upgrade and backup procedure rehearsed locally, not run on the server; two legacy cover images are missing |
+| Knowledge service (retrieval) | Runs locally | No live deployment |
+| Android and iOS apps | Source and draft pull requests | No store release and no acceptance on real devices |
+| Windows app | Source; built, installed and driven by automated tests | Not signed and not published; printing, the real camera question and card payments with 3-D Secure not checked in the app |
 
 ## Phase acceptance
 
-| Phase | Current status | Exit boundary |
+"Built" means implemented, tested and reviewed on a local machine. It does not mean released.
+
+| Phase | Status | Needed to close it |
 |---|---|---|
-| 1 — public website | Historical release contract completed; newer scoped public release verified | Current public route/content/accessibility and deployment checks; broader provider activation belongs to later phases |
-| 2 — backend provenance | Historical scoped release contract completed | Source/image/configuration provenance and regional contracts; later operational/provider changes require their own checks |
-| 3 — booking, billing and pharmacy | Open | Real sandbox provider, retries/replays/refunds, ownership, notifications and ledger evidence |
-| 4 — identity, privacy and clinical data | Open | Provider/native MFA, roles, patient release, secure storage, consent/rights and regional denial flows |
-| 5 — CMS and editorial operations | Open | Original content/media, permissions, consistent backup, restore and public integration |
-| 6 — knowledge and AI operations | Open | Approved ingestion/search, isolation, grounded/safe responses, provider readiness, monitoring and restore |
-| 7 — integrated journeys | Open | Public and authenticated role/region journeys, accessibility, failure states and privacy acceptance |
-| 8 — security and recovery | Open | Credential/exposure remediation, least privilege, incident readiness, encrypted off-device recovery and key-custody verification |
+| 1. Public website | Accepted for its release scope | Checks are repeated at each release |
+| 2. Backend provenance | All seven services run images built from one reviewed, published commit | Checks are repeated at each release |
+| 3. Booking, billing and pharmacy | Current version live since 2026-12-24 | The sandbox payment journeys on the live system |
+| 4. Identity, privacy and clinical data | Current version live since 2026-12-24 | One complete live erasure, signed-in checks in both regions |
+| 5. Content operations | Built and rehearsed against a copy | Backup, restore and upgrade on the server |
+| 6. Assistant and symptom checker | Current version live since 2026-12-24 and reviewed. On 150 questions it had not seen, 136 answers passed the automatic grading, including all 48 on emergencies and self-harm (2026-12-23) | Live check, clinical review of the emergency texts before real patients |
+| 7. Integrated journeys | Tested on a local copy of the whole platform with synthetic accounts (that tooling is kept by the maintainer, not in this repository) | The same journeys on the released version |
+| 8. Security, recovery and handover | In progress | Off-server restore, alert delivery, handover review |
+| 9. Android app | Built | Remaining keyboard tests, device acceptance, signing |
+| 10. iOS app | Built; unit and interface tests passed on simulators for both regions | Device acceptance, signing |
+| 11. Windows app | Built; twelve automated tests of the running app pass on a development machine, the full run on GitHub is in progress | Green GitHub run, signing decision, the by-hand checks named above |
+
+## Second release of 2026-12-24
+
+A signed-in check of the first release with synthetic accounts in both regions found faults that no earlier test had shown. This release fixes them:
+
+- The call page: chat lines arrive without the push channel, unsent lines are kept, and the button that leaves the call stays in view.
+- The service health page called running services down, because the addresses were not in the deployment. Six addresses and a time limit are now set on the admin service (both regions).
+- All services accept the address of the Windows app (`https://tauri.localhost`). A foreign address is still refused.
+
+Built, started, compared, staged and switched as below. Afterwards signed-in administrators saw all seven services up in both regions, staff pages answered in both regions, and in the US a signed-in patient and doctor got the chat lines since a given time. The EU patient and doctor accounts are not verified and were refused, as intended, so EU visits and chats are not checked live.
+
+## First release of 2026-12-24
+
+- Images were built from a clean export of the published commit, started with their real settings on an isolated network, deployed without traffic, checked, and only then switched. The running image and every setting name were compared with the reviewed ones afterwards.
+- Six permissions were added first (`phases_3_8_access_20261223` in `resource-registry.yaml`), and simulated on the live roles together with four that must stay refused.
+- New settings are found by comparing the names in a live service with the ones the source reads (`scripts/release_settings.mjs`). The admin and imaging services now also accept the address of the public website; before, only an older address was listed there. They read `ALLOWED_ORIGINS` only, not `CORS_ADDITIONAL_ORIGINS_JSON`.
+- The payment provider (test mode) now also sends `payment_intent.canceled`, and a plan switch is invoiced at once.
+- Way back: each earlier version keeps a traffic tag.
+
+## Limits of this evidence
+
+- Local journeys use real application code and synthetic accounts, but stand-ins for cloud identity, storage and messaging.
+- There has been no load test at production scale, no external penetration test and no legal or clinical approval. See [reliability](RELIABILITY.md) for the only measured service figures.
+- Passing tests do not establish legal compliance. See [law](COMPLIANCE-AND-LAW.md), [privacy](PRIVACY-AND-DATA.md) and [operations](OPERATIONS.md).
 
 ## Release evidence contract
 
-Every new release identifies source and configuration, records a drift baseline, exercises the changed real flow, passes the affected gates and independent review, verifies the exact remote Git SHA, and proves active artifact parity. A partial acceptance stays scoped to the tested component and configuration.
-
-The public legal/contact pages use the approved MediConnect name, support contact and intended US/EU scope. Full operating identity, required agreements, clinical responsibilities and jurisdiction-specific approvals remain service-activation requirements. See [law](COMPLIANCE-AND-LAW.md), [privacy](PRIVACY-AND-DATA.md) and [operations](OPERATIONS.md).
+Each release identifies its source and configuration, records what is live before the change, exercises the changed flow, passes the affected checks and an independent review, verifies the exact commit on GitHub, and proves that the running artifact matches it. Partial acceptance covers only the tested component and configuration.

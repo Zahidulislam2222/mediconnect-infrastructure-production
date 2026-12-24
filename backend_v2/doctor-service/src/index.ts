@@ -4,14 +4,18 @@ import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import dotenv from 'dotenv';
-import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
+import rateLimit from 'express-rate-limit';
 import { createRateLimitStore } from '../../shared/rate-limit-store'; // 🟢 FIX #9: Redis distributed rate limiting
+import { createRecordLimiter } from '../../shared/record-limiter';
 
 import { GetParametersCommand } from "@aws-sdk/client-ssm";
 import { safeLog, safeError } from '../../shared/logger';
 import { getRegionalSSMClient } from '../../shared/aws-config';
 
 import { setting } from '../../shared/settings';
+import { assertDoctorStartupSettings } from './startup-settings';
+import { assertDataKeysReadable } from '../../shared/kms-crypto';
+import { assertSigningKeysReadable } from '../../shared/prescription-signing';
 
 dotenv.config();
 
@@ -38,21 +42,7 @@ const globalLimiter = rateLimit({
 });
 app.use(globalLimiter);
 
-const directoryLimiter = rateLimit({
-    windowMs: 1 * 60 * 1000,
-    max: 20,
-    keyGenerator: (req: any, res: any) => {
-        if (req.user?.sub) {
-            return req.user.sub;
-        }
-
-        return ipKeyGenerator(req.ip);
-    },
-    message: { error: "Security Alert: High-frequency directory scraping detected." },
-    standardHeaders: true,
-    legacyHeaders: false,
-    store: createRateLimitStore('doctor:directory'),
-});
+const directoryLimiter = createRecordLimiter('doctor:directory', 'Too many requests. Please wait a minute and try again.');
 
 const PORT = process.env.PORT || 8082;
 let isAppReady = false;
@@ -99,7 +89,6 @@ async function loadSecrets() {
             Names:[
                 '/mediconnect/prod/db/doctor_table',
                 '/mediconnect/prod/s3/doctor_identity_bucket',
-                '/mediconnect/prod/kms/signing_key_id',
                 '/mediconnect/prod/sns/topic_arn_us', 
                 '/mediconnect/prod/sns/topic_arn_eu',  
                 '/mediconnect/prod/google/client_id',   
@@ -121,7 +110,6 @@ async function loadSecrets() {
             
             if (p.Name === '/mediconnect/prod/db/doctor_table') process.env.DYNAMO_TABLE = p.Value;
             if (p.Name === '/mediconnect/prod/s3/doctor_identity_bucket') process.env.BUCKET_NAME = p.Value;
-            if (p.Name === '/mediconnect/prod/kms/signing_key_id') process.env.KMS_KEY_ID = p.Value;
 
             if (p.Name === '/mediconnect/prod/sns/topic_arn_us') process.env.SNS_TOPIC_ARN_US = p.Value;
             if (p.Name === '/mediconnect/prod/sns/topic_arn_eu') process.env.SNS_TOPIC_ARN_EU = p.Value;
@@ -131,7 +119,10 @@ async function loadSecrets() {
         process.env.COGNITO_USER_POOL_ID = process.env.COGNITO_USER_POOL_ID_US;
         process.env.COGNITO_CLIENT_ID = process.env.COGNITO_CLIENT_ID_US_DOCTOR;
         safeLog("Doctor Vault Complete.");
-    } catch (e: any) { process.exit(1); }
+    } catch (e: any) {
+        safeError('FATAL: Parameter Store could not be read', { error: e?.name });
+        process.exit(1);
+    }
 }
 
 const startServer = async () => {
@@ -158,13 +149,15 @@ const startServer = async () => {
             });
         });
 
-        // 5. Start listening
+        // 5. Start listening once encryption and signing settings are present
+        assertDoctorStartupSettings();
+        await Promise.all([assertDataKeysReadable(), assertSigningKeysReadable()]); // reads the keys, not only their names
         app.listen(Number(PORT), '0.0.0.0', () => {
             isAppReady = true;
             safeLog(`🚀 Doctor Service Production Ready on port ${PORT} `);
         });
     } catch (error: any) {
-        safeError('❌ FATAL: Application failed to start:', error.message);
+        safeError('❌ FATAL: Application failed to start', { error: error?.message });
         process.exit(1); 
     }
 };

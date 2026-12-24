@@ -1,4 +1,5 @@
 #!/bin/bash
+echo "Retired: this script releases to targets that are no longer used. See docs/OPERATIONS.md."; exit 1
 # MediConnect Enterprise GCP Professional Deploy
 # Multi-Region Support for GDPR (US & EU)
 set -e

@@ -44,6 +44,21 @@ spec:
               value: "8085"
             - name: ALLOWED_ORIGINS
               value: "__ALLOWED_ORIGINS__"
+            # Asked by the administrators' System Health page (names inside the cluster).
+            - name: PATIENT_SERVICE_URL
+              value: "http://patient-service"
+            - name: DOCTOR_SERVICE_URL
+              value: "http://doctor-service"
+            - name: BOOKING_SERVICE_URL
+              value: "http://booking-service"
+            - name: COMMUNICATION_SERVICE_URL
+              value: "http://communication-service"
+            - name: ADMIN_SERVICE_URL
+              value: "http://admin-service"
+            - name: STAFF_SERVICE_URL
+              value: "http://staff-service"
+            - name: DICOM_SERVICE_URL
+              value: "http://dicom-service"
             - name: AWS_REGION
               value: "__AWS_REGION__"
             - name: AWS_ROLE_ARN

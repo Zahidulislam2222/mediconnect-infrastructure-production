@@ -1,3 +1,4 @@
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -40,6 +41,9 @@ for (const service of ['patient', 'doctor', 'booking', 'communication', 'staff']
       }
       const valid = await fetch(url, { method: 'POST', headers: { Authorization: 'Bearer test-token', 'x-user-region': process.env.PRIVACY_EU_REGION } });
       assert.equal(valid.status, 200); assert.deepEqual(await valid.json(), { region: 'EU', header: 'EU' });
+      // T8-96: the region a request names chooses the pool that must have signed the token, so another region is refused.
+      const elsewhere = await fetch(url, { method: 'POST', headers: { Authorization: 'Bearer test-token', 'x-user-region': 'US' } });
+      assert.equal(elsewhere.status, 401, 'a sign-in of the EU pool does not open the US');
       expectedJurisdiction = 'US';
       const usa = await fetch(url, { method: 'POST', headers: { Authorization: 'Bearer test-token', 'x-user-region': process.env.PRIVACY_US_REGION } });
       assert.equal(usa.status, 200); assert.deepEqual(await usa.json(), { region: 'US', header: 'US' });

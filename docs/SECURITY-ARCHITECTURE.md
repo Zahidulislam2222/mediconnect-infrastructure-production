@@ -1,6 +1,6 @@
 # Security architecture and verification
 
-Reviewed 2026-10-13. Controls have scoped verification evidence; no audit certification or absence of vulnerabilities is implied. See [release status](RELEASE-STATUS.md) for remaining activation gates and each repository's `SECURITY.md` for private reporting.
+Reviewed 2026-12-23. Controls have scoped verification evidence; no audit certification or absence of vulnerabilities is implied. See [release status](RELEASE-STATUS.md) for remaining activation gates and each repository's `SECURITY.md` for private reporting.
 
 ## Trust boundaries and threat model
 

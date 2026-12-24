@@ -28,6 +28,9 @@ const readFile = (relPath: string): string => {
     catch { return ''; }
 };
 
+/** Plan, tier and payout values live in the maintained policy file, not in the code. */
+const policy = JSON.parse(readFile('shared/content/subscription.json'));
+
 // ─── Loophole #2: Server-side discount only ─────────────────────────────
 
 describe('Loophole #2: Discount is server-side only', () => {
@@ -45,7 +48,7 @@ describe('Loophole #2: Discount is server-side only', () => {
     );
 
     assert(
-        bookingCtrl.includes('TABLE_SUBSCRIPTIONS'),
+        bookingCtrl.includes('TableName: subscriptionsTable()'),
         'booking.controller.ts reads subscription from DB (not JWT)'
     );
 
@@ -72,7 +75,7 @@ describe('Loophole #3: Subscription activates via webhook only', () => {
     );
 
     assert(
-        webhookCtrl.includes('TABLE_SUBSCRIPTIONS'),
+        webhookCtrl.includes('TableName: subscriptionsTable()'),
         'webhook.controller.ts writes to subscriptions table'
     );
 });
@@ -145,16 +148,20 @@ describe('Loophole #7: No mid-cycle refund on cancel', () => {
 
 describe('Loophole #8: 7-day payout hold', () => {
     const payoutCtrl = readFile('booking-service/src/controllers/payout.controller.ts');
-    const subscriptionTs = readFile('shared/subscription.ts');
 
     assert(
-        subscriptionTs.includes('PAYOUT_HOLD_DAYS = 7'),
-        'shared/subscription.ts defines PAYOUT_HOLD_DAYS = 7'
+        policy.PAYOUT_HOLD_DAYS === 7,
+        'shared/content/subscription.json sets PAYOUT_HOLD_DAYS to 7'
     );
 
     assert(
         payoutCtrl.includes('PAYOUT_HOLD_DAYS'),
         'payout.controller.ts uses PAYOUT_HOLD_DAYS for cutoff'
+    );
+
+    assert(
+        payoutCtrl.includes('timeSlot <= :cutoff'),
+        'the hold is measured from the visit time'
     );
 });
 
@@ -186,8 +193,8 @@ describe('Loophole #10: Subscription status from DB not JWT', () => {
     );
 
     assert(
-        subCtrl.includes('TABLE_SUBSCRIPTIONS'),
-        'Uses TABLE_SUBSCRIPTIONS constant'
+        subCtrl.includes('TableName: subscriptionsTable()'),
+        'Reads the configured subscriptions table'
     );
 });
 
@@ -195,14 +202,15 @@ describe('Loophole #10: Subscription status from DB not JWT', () => {
 
 describe('Loophole #11: Webhook idempotency', () => {
     const webhookCtrl = readFile('booking-service/src/controllers/webhook.controller.ts');
+    const webhookEvent = readFile('booking-service/src/webhook-event.ts');
 
     assert(
-        webhookCtrl.includes('claimWebhookEvent'),
-        'webhook.controller.ts uses claimWebhookEvent for deduplication'
+        webhookCtrl.includes('claim = await claimEvent('),
+        'webhook.controller.ts uses claimEvent for deduplication'
     );
 
     assert(
-        webhookCtrl.includes('attribute_not_exists'),
+        webhookEvent.includes("ConditionExpression: 'attribute_not_exists(eventId)'"),
         'Uses conditional put for atomic event claiming'
     );
 });
@@ -234,17 +242,17 @@ describe('Doctor tier system', () => {
     );
 
     assert(
-        subscriptionTs.includes('doctorPercentage: 80'),
+        policy.DOCTOR_TIERS.new.doctorPercentage === 80,
         'NEW tier: 80% doctor share'
     );
 
     assert(
-        subscriptionTs.includes('doctorPercentage: 85'),
+        policy.DOCTOR_TIERS.established.doctorPercentage === 85,
         'ESTABLISHED tier: 85% doctor share'
     );
 
     assert(
-        subscriptionTs.includes('doctorPercentage: 88'),
+        policy.DOCTOR_TIERS.top.doctorPercentage === 88,
         'TOP tier: 88% doctor share'
     );
 });

@@ -9,13 +9,16 @@ import { GetParametersCommand } from "@aws-sdk/client-ssm";
 
 import { communicationRoutes } from "./routes/communication.routes";
 import { aiRoutes } from "./routes/ai.routes";
+import { emergencyFirst } from './middleware/emergency.middleware';
+import { createRateLimitStore } from '../../shared/rate-limit-store';
+import { createSignInLimiter } from '../../shared/record-limiter';
 import chatbotRoutes from "./routes/chatbot.routes";
 import { authMiddleware } from './middleware/auth.middleware';
 import { getRegionalSSMClient } from '../../shared/aws-config';
-import { createRateLimitStore } from '../../shared/rate-limit-store'; // 🟢 FIX #9: Redis distributed rate limiting
 import { safeLog, safeError } from '../../shared/logger';
 
-import { setting } from '../../shared/settings';
+import { setting, getCancellationSettings, getCryptoStartupSettings } from '../../shared/settings';
+import { assertDataKeysReadable } from '../../shared/kms-crypto';
 
 dotenv.config();
 
@@ -31,15 +34,6 @@ app.get('/ready', (req, res) => {
     }
 });
 
-// ─── FIX #9: Redis-backed distributed rate limiting ──────────────────────
-const globalLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 100,
-    message: { error: "Too many requests. Please try again later." },
-    store: createRateLimitStore('global:comm'),
-});
-app.use(globalLimiter);
-
 const PORT = process.env.PORT || 8084;
 let isAppReady = false;
 
@@ -52,6 +46,23 @@ app.use(helmet(browserPolicy.helmet));
 
 app.use(cors(corsOptions)); // 🟢 Apply strict options
 app.options('*', cors(corsOptions));
+
+// An emergency is answered before any limit, and every other answer of those two routes says where to turn (C1).
+app.use(emergencyFirst);
+
+// After CORS, so that a browser can read the refusal.
+// ─── FIX #9: Redis-backed distributed rate limiting ──────────────────────
+const TOO_MANY = "Too many requests. Please try again later.", LIMIT_WINDOW_MS = 15 * 60 * 1000;
+// Per address, like the other services: a clinic or a family shares one, and every open chat asks for new messages.
+const globalLimiter = rateLimit({
+    windowMs: LIMIT_WINDOW_MS,
+    max: 500,
+    message: { error: TOO_MANY },
+    store: createRateLimitStore('global:comm'),
+});
+app.use(globalLimiter);
+// Per signed-in person. What costs money has its own daily limits.
+app.use(createSignInLimiter('person:comm', TOO_MANY, LIMIT_WINDOW_MS, 200));
 
 // ─── BODY LIMIT FIX ─────────────────────────────────────────────────────
 // ORIGINAL: 50mb limit for base64 clinical images.
@@ -76,7 +87,7 @@ app.use(morgan((tokens, req, res) => {
 
 // ─── RATE LIMIT FIX: AI endpoint rate limiter ────────────────────────────
 // ORIGINAL: /ai/* endpoints had no per-user rate limiting, only the global
-// 100 req/15min limiter. AI calls are expensive (Bedrock/Vertex/Azure)
+// 100 req/15min limiter. AI calls are billed (Anthropic/OpenRouter; global daily cap in ai-provider.ts)
 // and could be abused to burn API credits or cause provider throttling.
 // FIX: 5 req/min per authenticated user on all /ai/* routes.
 // ─────────────────────────────────────────────────────────────────────────
@@ -96,14 +107,14 @@ const aiLimiter = rateLimit({
     store: createRateLimitStore('comm:ai'),
 });
 
-// Apply auth middleware to all clinical routes
-app.use("/", communicationRoutes);
 // Auth runs first so aiLimiter can key by req.user.id (not just IP)
-app.use("/ai", authMiddleware, aiLimiter);
-app.use("/ai", aiRoutes);
+app.use("/ai", authMiddleware, aiLimiter, aiRoutes);
 
-// Chatbot: public access (rate limited per tier) + authenticated users get more messages
+// Chatbot: signed-in users only (401 otherwise), limited per user and tier
 app.use("/chatbot", chatbotRoutes);
+
+// Chat and video: signed in and identity verified
+app.use("/", communicationRoutes);
 
 // --- 4. 100% COMPLIANT VAULT SYNC ---
 async function loadSecrets() {
@@ -157,12 +168,15 @@ async function loadSecrets() {
 const startServer = async () => {
     try {
         await loadSecrets();
+        getCryptoStartupSettings();
+        getCancellationSettings();
+        await assertDataKeysReadable(); // reads the key: a missing parameter or IAM Deny fails here, not per request
         app.listen(Number(PORT), '0.0.0.0', () => {
             isAppReady = true;
             safeLog(`Communication Service Production Ready on port ${PORT}`);
         });
     } catch (error: any) {
-        safeError("CRITICAL: Failed to start Communication Service:", error.message);
+        safeError("CRITICAL: Failed to start Communication Service", { error: error?.message });
         process.exit(1);
     }
 };

@@ -40,9 +40,22 @@ spec:
           ports:
             - containerPort: 8082
           
+          # T8-49: every other setting of .env.example this service reads. Created per region from the reviewed release
+          # env file (kubectl create configmap mediconnect-doctor-settings --from-env-file=...; no secrets in it). Not
+          # optional: without it the pod does not start, instead of failing later on a missing table name. A name listed
+          # under env below wins.
+          envFrom:
+            - configMapRef:
+                name: mediconnect-doctor-settings
           env:
             - name: NODE_ENV
               value: "production"
+            - name: PHI_DATA_KEY_PARAMETER
+              value: "/mediconnect/prod/crypto/phi_data_key"
+            - name: PRESCRIPTION_SIGNING_KEY_PARAMETER
+              value: "/mediconnect/prod/crypto/prescription_signing_key"
+            - name: PRESCRIPTION_VERIFY_KEYS_PARAMETER
+              value: "/mediconnect/prod/crypto/prescription_verify_keys"
             - name: PORT
               value: "8082"
             - name: GOOGLE_CLIENT_ID
@@ -69,6 +82,8 @@ spec:
               value: "__TABLE_INVENTORY__"
             - name: TABLE_PRESCRIPTIONS
               value: "__TABLE_PRESCRIPTIONS__"
+            - name: TABLE_PATIENTS
+              value: "__TABLE_PATIENTS__"
             - name: TABLE_TRANSACTIONS
               value: "__TABLE_TRANSACTIONS__"
             - name: TABLE_GRAPH

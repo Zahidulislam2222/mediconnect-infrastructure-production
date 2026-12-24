@@ -116,7 +116,11 @@ async def verify_cognito_token(token: str, user_region: str) -> Dict[str, Any]:
 
     user_pool_id = config["USER_POOL_ID"]
     if not user_pool_id:
-        raise HTTPException(status_code=500, detail=f"AUTH_CRITICAL: Missing Cognito Config for {region_key}")
+        # Each regional deployment serves only its own region's users; a request naming the other region is
+        # refused like the Node services do, instead of failing with 500 (T8-92). Serving it would mean
+        # reading the other region's data from here.
+        logger.warning(f"Refused request for region {region_key}: no user pool configured here")
+        raise HTTPException(status_code=401, detail="Unauthorized: Region not served")
 
     # Allowed client IDs (patient + doctor apps, matching Node.js filter(Boolean))
     allowed_clients = [c for c in [config["CLIENT_PATIENT"], config["CLIENT_DOCTOR"]] if c]
@@ -150,25 +154,40 @@ async def verify_cognito_token(token: str, user_region: str) -> Dict[str, Any]:
     # 3. Verify token (signature + expiry + issuer + audience)
     issuer = f"https://cognito-idp.{aws_region}.amazonaws.com/{user_pool_id}"
 
+    # python-jose 3.3.0 accepts only one audience string; given the list of app clients it raised for every
+    # token, so every real sign-in was refused (T8-91, 2026-12-12). The library still verifies signature,
+    # expiry and issuer; the audience is checked here against the configured clients.
     try:
         payload = jwt.decode(
             token,
             signing_key,
             algorithms=["RS256"],
-            audience=allowed_clients,
             issuer=issuer,
             options={
                 "verify_exp": True,
-                "verify_aud": True,
+                "verify_aud": False,
                 "verify_iss": True,
+                # A claim that is absent is otherwise skipped by python-jose, not refused.
+                "require_exp": True,
+                "require_iat": True,
+                "require_iss": True,
+                "require_sub": True,
+                # ID tokens only: no access token is sent to compare an at_hash claim against.
+                "verify_at_hash": False,
             }
         )
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Unauthorized: Token expired")
     except jwt.JWTClaimsError as e:
-        raise HTTPException(status_code=401, detail=f"Unauthorized: Invalid claims - {e}")
+        # The library's reason stays in the server log; the caller gets a fixed message.
+        logger.warning(f"Token claims rejected: {e}")
+        raise HTTPException(status_code=401, detail="Unauthorized: Invalid claims")
     except JWTError as e:
         raise HTTPException(status_code=401, detail="Unauthorized: Invalid or expired token")
+
+    audience = payload.get("aud")
+    if not isinstance(audience, str) or audience not in allowed_clients:
+        raise HTTPException(status_code=401, detail="Unauthorized: Invalid audience")
 
     # 4. Validate token_use is "id" (matching Node.js tokenUse: "id")
     if payload.get("token_use") != "id":

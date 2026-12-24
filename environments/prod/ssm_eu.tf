@@ -30,6 +30,7 @@ locals {
     "/mediconnect/stripe/webhook_secret",
     "/mediconnect/prod/stripe/plus_price_id",
     "/mediconnect/prod/stripe/premium_price_id",
+    "/mediconnect/prod/stripe/portal_configuration_id",
     "/mediconnect/prod/stripe/connect_webhook_secret",
   ])
 }

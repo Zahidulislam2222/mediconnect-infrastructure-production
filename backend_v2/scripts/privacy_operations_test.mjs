@@ -1,3 +1,4 @@
+import './fixtures/no-cloud.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -122,4 +123,40 @@ test('failed stage remains retryable; a resumed workflow skips only persisted su
   await resumed.stage('first', async () => assert.fail('Successful stage replayed'));
   await resumed.stage('second', async () => {});
   assert.deepEqual(stored.completed, ['first', 'second']);
+});
+
+// A deleted account must never be charged again (found 2026-12-23: erasure left the Stripe subscription running).
+const { endErasedPatientSubscriptions } = require('./dist/shared/privacy-subscription.js');
+function subscriptionProvider(customers, { cancelResult = 'canceled', stored = {} } = {}) {
+  const calls = { queries: [], cancelled: [] };
+  const all = structuredClone(customers);
+  return { calls, all, customers: { search: async ({ query, page }) => {
+    calls.queries.push(query);
+    const ids = Object.keys(all).filter(id => !stored[id]); const index = Number(page ?? 0);
+    return { data: ids.slice(index, index + 1).map(id => ({ id })), next_page: index + 1 < ids.length ? String(index + 1) : null };
+  } }, subscriptions: {
+    list: async ({ customer, starting_after }) => {
+      const from = starting_after ? all[customer].findIndex(item => item.id === starting_after) + 1 : 0;
+      return { data: structuredClone(all[customer].slice(from, from + 1)), has_more: from + 1 < all[customer].length };
+    },
+    cancel: async id => {
+      calls.cancelled.push(id); const item = Object.values(all).flat().find(entry => entry.id === id); item.status = cancelResult; return { status: cancelResult };
+    } } };
+}
+test('erasure ends every subscription that could still charge, across pages and customers, and repeats safely', async () => {
+  const provider = subscriptionProvider({ cus_row: [{ id: 'sub_old', status: 'canceled' }, { id: 'sub_now', status: 'active' }],
+    cus_found: [{ id: 'sub_unpaid', status: 'past_due' }, { id: 'sub_first', status: 'incomplete' }, { id: 'sub_dead', status: 'incomplete_expired' }] }, { stored: { cus_row: true } });
+  assert.equal(await endErasedPatientSubscriptions(provider, 'test-patient', 'cus_row', 5), 3);
+  assert.deepEqual(provider.calls.cancelled, ['sub_now', 'sub_unpaid', 'sub_first']);
+  assert.equal(provider.calls.queries[0], "metadata['patientId']:'test-patient'");
+  assert.equal(await endErasedPatientSubscriptions(provider, 'test-patient', 'cus_row', 5), 0, 'a retry cancels nothing twice');
+});
+test('erasure of subscriptions fails closed: still running, too many pages, or a subject id that could change the search', async () => {
+  const running = () => subscriptionProvider({ cus_1: [{ id: 'sub_1', status: 'active' }] }, { cancelResult: 'active' });
+  await assert.rejects(endErasedPatientSubscriptions(running(), 'test-patient', undefined, 5), /RECONCILIATION/);
+  const many = subscriptionProvider({ cus_1: [{ id: 'a', status: 'canceled' }, { id: 'b', status: 'canceled' }, { id: 'c', status: 'active' }] });
+  await assert.rejects(endErasedPatientSubscriptions(many, 'test-patient', undefined, 2), /RECONCILIATION/);
+  const provider = running();
+  await assert.rejects(endErasedPatientSubscriptions(provider, "x' OR metadata['a']:'b", undefined, 5), /SUBJECT_INVALID/);
+  assert.deepEqual(provider.calls, { queries: [], cancelled: [] });
 });

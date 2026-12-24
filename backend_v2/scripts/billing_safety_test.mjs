@@ -1,3 +1,4 @@
+import './fixtures/no-cloud.mjs';
 import { controllerHttpHarness } from './helpers/controller-http.mjs';
 // Exercise the actual controller with isolated database/Stripe boundaries. No provider requests.
 import { test, mock } from 'node:test';
@@ -19,7 +20,7 @@ function harness(options = {}) {
   let bill = { billId: 'test-bill', patientId: 'test-patient', amount: 10, currency: 'usd', status: 'DUE', ...options.bill };
   const calls = { create: 0, confirm: 0, retrieve: 0, reserve: 0 };
   const intent = { id: 'pi_test', status: 'requires_confirmation', amount: 1000, currency: 'usd', metadata: { billId: 'test-bill' } };
-  mock.method(aws, 'getSSMParameter', async () => 'test-key');
+  mock.method(aws, 'getSSMParameter', async () => 'sk_test_key');
   mock.method(audit, 'writeAuditLog', async () => {});
   mock.method(aws, 'getRegionalClient', () => ({ send: async command => {
     const data = command.input;

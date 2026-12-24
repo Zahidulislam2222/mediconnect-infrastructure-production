@@ -1,5 +1,6 @@
 // E1-E3 (memory/erasure-receipts-acceptance-20260925.md): approved erasure must remove every receipt PDF that
 // booking-service writes for the subject, including cancellation/on-demand receipts keyed by paymentId or appointmentId.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -10,6 +11,10 @@ for (const line of (await readFile(new URL('../.env.example', import.meta.url), 
   if (match) process.env[match[1]] = match[2] || `test-${match[1].toLowerCase()}`;
 }
 process.env.AWS_EC2_METADATA_DISABLED = 'true';
+// Every example table name is the same placeholder; the fake answers these two tables by name, so they need their own
+// (other tables now use filtered Scans and must not receive the transaction rows).
+process.env.TABLE_APPOINTMENTS = 'test-appointments-table';
+process.env.TABLE_TRANSACTIONS = 'test-transactions-table';
 const require = createRequire(new URL('../patient-service/package.json', import.meta.url));
 const express = require('express');
 const aws = require('./dist/shared/aws-config.js');
@@ -30,18 +35,20 @@ async function approvedErasure({ failS3Key, appointments = APPOINTMENTS } = {}) 
   process.env.PRIVACY_EXECUTION_ENABLED = 'true';
   const requestId = '00000000-0000-4000-8000-000000000002';
   const row = { patientId: 'test-patient', name: 'Synthetic Person', isIdentityVerified: true,
-    erasure: { requestId, requestedAt: new Date().toISOString(), completed: [], state: 'REVIEW_REQUIRED' },
+    erasure: { requestId, requestedAt: new Date(Date.now() - 3600_000).toISOString(), completed: [], state: 'REVIEW_REQUIRED' },
     erasureApproval: { requestId, decision: 'APPROVED', policyVersion: process.env.PRIVACY_POLICY_VERSION, retainedCategories: ['medical', 'financial', 'audit', 'consent'] } };
-  const deleted = []; const listedBuckets = new Set();
+  const deleted = []; const listedBuckets = new Set(); const appointmentUpdates = [];
   mock.method(aws, 'getRegionalClient', () => ({ send: async command => {
     if (command.constructor.name === 'GetCommand') return { Item: structuredClone(row) };
     if (command.input.ExpressionAttributeValues?.[':progress']) row.erasure = structuredClone(command.input.ExpressionAttributeValues[':progress']);
     const table = command.input.TableName;
+    if (command.constructor.name === 'UpdateCommand' && table === process.env.TABLE_APPOINTMENTS) appointmentUpdates.push(command.input);
     if (command.constructor.name === 'QueryCommand' && table === process.env.TABLE_APPOINTMENTS) return { Items: structuredClone(appointments) };
     if (command.constructor.name === 'ScanCommand' && table === process.env.TABLE_TRANSACTIONS) return { Items: structuredClone(TRANSACTIONS) };
     return { Items: [] };
   } }));
-  mock.method(aws, 'getSSMParameter', async () => undefined);
+  mock.method(aws, 'getSSMParameter', async () => 'sk_test_key');
+  mock.method(require('./dist/shared/privacy-subscription.js'), 'endErasedPatientSubscriptions', async () => 0);
   mock.method(GoogleAuth.prototype, 'getClient', async () => ({ getAccessToken: async () => ({ token: 'test-key' }) }));
   mock.method(GoogleAuth.prototype, 'getProjectId', async () => 'test-project');
   const realFetch = globalThis.fetch;
@@ -72,7 +79,7 @@ async function approvedErasure({ failS3Key, appointments = APPOINTMENTS } = {}) 
   const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
   try {
     const response = await fetch(`http://127.0.0.1:${server.address().port}/me`, { method: 'DELETE' });
-    return { status: response.status, body: await response.json(), deleted, listedBuckets, row, logs };
+    return { status: response.status, body: await response.json(), deleted, listedBuckets, row, logs, appointmentUpdates };
   } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
 }
 
@@ -82,7 +89,7 @@ const allVersions = key => [`${bucket()}|${key}|v1`, `${bucket()}|${key}|m1`];
 test('approved erasure deletes every version of ledger, payment and appointment receipts in the EU receipt bucket', async () => {
   const result = await approvedErasure();
   assert.equal(result.status, 200);
-  assert.equal(result.row.erasure.completed.length, 35);
+  assert.equal(result.row.erasure.completed.length, 38); // T4-3 added 'chatbot'; T8-87 'connections-after-identity'
   for (const key of ['receipts/test-bill-1.pdf', 'receipts/pi_test_paid.pdf', 'receipts/test-apt-paid.pdf',
     'receipts/test-apt-unpaid.pdf', 'receipts/test-apt-legacy.pdf']) {
     for (const version of allVersions(key)) assert.ok(result.deleted.includes(version), `missing deletion ${version}`);
@@ -119,4 +126,14 @@ test('an erasure without TEST_MODE appointments asks for no receipt reconciliati
   const result = await approvedErasure({ appointments: APPOINTMENTS.filter(apt => apt.paymentId !== 'TEST_MODE') });
   assert.equal(result.status, 200);
   assert.ok(result.logs.every(line => !line.includes('TEST_MODE')), result.logs.join(' | '));
+});
+
+test('erasure clears the stored patient age on every appointment row (T8-81)', async () => {
+  const result = await approvedErasure();
+  assert.equal(result.status, 200);
+  assert.equal(result.appointmentUpdates.length, APPOINTMENTS.length);
+  for (const update of result.appointmentUpdates) {
+    assert.match(update.UpdateExpression, /patientAge = :null/);
+    assert.equal(update.ExpressionAttributeValues[':null'], null);
+  }
 });

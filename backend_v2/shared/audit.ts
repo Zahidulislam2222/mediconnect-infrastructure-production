@@ -13,8 +13,13 @@ export interface AuditMetadata {
     ipAddress?: string;   // HIPAA 2026 requirement
     role?: string;        // Role-based auditing
     requirePersistence?: boolean;
+    /** FHIR AuditEvent outcome: "0" success (default), "4" minor failure such as a denied request, "8" serious, "12" major. */
+    auditOutcome?: "0" | "4" | "8" | "12";
     [key: string]: any;
 }
+
+/** Message of the error writeAuditLog throws when a requirePersistence record could not be stored. */
+export const AUDIT_PERSISTENCE_REQUIRED = 'AUDIT_PERSISTENCE_REQUIRED';
 
 /**
  * writeAuditLog - Clinical-Grade Multi-Cloud Audit Logger
@@ -47,7 +52,7 @@ export const writeAuditLog = async (
             type: { system: "http://dicom.nema.org/resources/ontology/DCM", code: "110110", display: "Patient Record" },
             action: action.includes("READ") ? "R" : action.includes("CREATE") ? "C" : "U",
             recorded: timestamp,
-            outcome: "0", // Success
+            outcome: metadata?.auditOutcome ?? "0",
             agent: [{
                 requestor: true,
                 reference: { display: `Actor/${actorId}` },
@@ -99,6 +104,6 @@ export const writeAuditLog = async (
             targetRegion,
             details
         });
-        if (metadata?.requirePersistence) throw new Error('AUDIT_PERSISTENCE_REQUIRED', { cause: error });
+        if (metadata?.requirePersistence) throw new Error(AUDIT_PERSISTENCE_REQUIRED, { cause: error });
     }
 };

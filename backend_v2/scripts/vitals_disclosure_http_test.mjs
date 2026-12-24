@@ -1,3 +1,4 @@
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -38,6 +39,12 @@ for (const region of ['US', 'EU']) {
       assert.deepEqual(body.history, [body.vitals]);
       assert.equal(JSON.stringify(body).includes('test-key'), false);
       assert.equal(body.fhirBundle.total, 2);
+      // A device may leave out the seconds or the colon of the offset; the reading and its time must not disappear.
+      rows = [{ patientId: 'test-patient', timestamp: '2026-01-01T10:00+0600', heartRate: 150, status: 'CRITICAL' }];
+      const short = await request(200);
+      assert.deepEqual(short.vitals, { patientId: 'test-patient', timestamp: '2026-01-01T10:00:00+06:00', heartRate: 150, status: 'CRITICAL' });
+      assert.equal(short.fhirBundle.entry[0].resource.effectiveDateTime, '2026-01-01T10:00:00+06:00');
+      rows = [{ patientId: 'test-patient', timestamp: '2026-01-01 10:00', heartRate: 150 }]; assert.equal((await request(200)).vitals.timestamp, undefined);
       rows = [{ patientId: 'test-other', timestamp, heartRate: 80 }]; await request(503);
       rows = []; await request(404);
       await request(400, 'patientId=invalid/subject');

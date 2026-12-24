@@ -1,3 +1,4 @@
+import { hasRole } from '../../../../shared/roles';
 import { Server } from 'socket.io';
 import { CognitoJwtVerifier } from 'aws-jwt-verify';
 import { z } from 'zod';
@@ -33,7 +34,7 @@ export function attachMonitoringAuthorization(io: Server) {
             if (expiresAt <= Date.now()) throw new Error('Expired token');
             const id = patientIdSchema.parse(payload.sub);
             socket.data.identity = { id, region, expiresAt,
-                isDoctor: payload['cognito:groups']?.some(group => ['doctor', 'doctors'].includes(group.toLowerCase())) === true } satisfies MonitoringIdentity;
+                isDoctor: hasRole(payload['cognito:groups'], 'doctor') } satisfies MonitoringIdentity;
             // Avoid retaining the original credential in socket metadata or logs after verification.
             delete socket.handshake.auth.token;
             next();

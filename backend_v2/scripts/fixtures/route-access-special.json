@@ -1,0 +1,638 @@
+{
+  "patient GET /.well-known/smart-configuration": {
+    "reason": "SMART App Launch is not implemented: 501 for everyone",
+    "public": "501 for everyone",
+    "empty": "SMART App Launch is not implemented: 501 for everyone"
+  },
+  "patient GET /fhir/authorize": {
+    "reason": "SMART App Launch is not implemented: 501 for everyone",
+    "public": "501 for everyone",
+    "empty": "SMART App Launch is not implemented: 501 for everyone"
+  },
+  "patient POST /fhir/token": {
+    "reason": "SMART App Launch is not implemented: 501 for everyone",
+    "public": "501 for everyone",
+    "noWrite": "SMART App Launch is not implemented: 501"
+  },
+  "patient GET /fhir/launch": {
+    "reason": "SMART App Launch is not implemented: 501 for everyone",
+    "empty": "SMART App Launch is not implemented: 501 for everyone"
+  },
+  "patient GET /bluebutton/callback": {
+    "reason": "needs the provider's code and state; without them nothing is read",
+    "empty": "needs the provider's code and state; without them nothing is read"
+  },
+  "doctor GET /doctors/auth/google/callback": {
+    "reason": "needs a signed state; without it nothing is read",
+    "public": "called by the provider; the signed state identifies the doctor",
+    "empty": "needs a signed state; without it nothing is read"
+  },
+  "doctor GET /drugs/ndc/lookup/:ndc": {
+    "reason": "public medical reference at an outside service, unreachable in this test",
+    "sends": "the product code from the address, no person",
+    "empty": "public medical reference at an outside service, unreachable in this test"
+  },
+  "doctor POST /upload-scan": {
+    "reason": "no file in this request; the handler stores a scan under the caller's own id",
+    "noWrite": "no file in this request"
+  },
+  "doctor GET /register-doctor": {
+    "query": {
+      "id": "treating-doctor",
+      "doctorId": "treating-doctor"
+    },
+    "shows": "Dr Caller"
+  },
+  "booking GET /analytics/revenue": {
+    "query": {
+      "doctorId": "treating-doctor"
+    },
+    "shows": "\"consultationCount\""
+  },
+  "doctor PUT /prescription": {
+    "body": {
+      "status": "ISSUED"
+    },
+    "states": [
+      "ISSUED",
+      "completed"
+    ]
+  },
+  "doctor PUT /prescriptions": {
+    "body": {
+      "status": "ISSUED"
+    },
+    "states": [
+      "ISSUED",
+      "completed"
+    ]
+  },
+  "doctor POST /emergency-access": {
+    "byDesign": {
+      "an approved doctor who does not treat the patient": "break-glass exists for this caller; scripts/emergency_access_http_test.mjs tests its limits",
+      "a doctor whose only visit with the patient was missed": "break-glass exists for this caller; scripts/emergency_access_http_test.mjs tests its limits"
+    }
+  },
+  "doctor POST /pharmacy/fulfill": {
+    "byDesign": {
+      "an approved doctor who does not treat the patient": "any approved clinician may hand out a prescription whose pickup code the patient shows; scripts/pharmacy_access_http_test.mjs",
+      "a doctor whose only visit with the patient was missed": "any approved clinician may hand out a prescription whose pickup code the patient shows; scripts/pharmacy_access_http_test.mjs"
+    },
+    "states": [
+      "READY_FOR_PICKUP",
+      "ISSUED",
+      "PENDING",
+      "PICKED_UP"
+    ]
+  },
+  "doctor GET /doctors/npi/lookup": {
+    "reason": "public medical reference at an outside service, unreachable in this test",
+    "empty": "public medical reference at an outside service, unreachable in this test"
+  },
+  "doctor GET /drugs/ndc/search": {
+    "reason": "public medical reference at an outside service, unreachable in this test",
+    "empty": "public medical reference at an outside service, unreachable in this test"
+  },
+  "doctor GET /drugs/rxnorm/:rxcui/info": {
+    "reason": "public medical reference at an outside service, unreachable in this test",
+    "empty": "public medical reference at an outside service, unreachable in this test"
+  },
+  "doctor GET /drugs/rxnorm/:rxcui/interactions": {
+    "reason": "public medical reference at an outside service, unreachable in this test",
+    "empty": "public medical reference at an outside service, unreachable in this test"
+  },
+  "doctor GET /drugs/rxnorm/search": {
+    "reason": "public medical reference at an outside service, unreachable in this test",
+    "empty": "public medical reference at an outside service, unreachable in this test"
+  },
+  "doctor GET /terminology/snomed/:conceptId": {
+    "reason": "public medical reference at an outside service, unreachable in this test",
+    "empty": "public medical reference at an outside service, unreachable in this test"
+  },
+  "doctor GET /terminology/snomed/:conceptId/children": {
+    "reason": "public medical reference at an outside service, unreachable in this test",
+    "empty": "public medical reference at an outside service, unreachable in this test"
+  },
+  "doctor GET /terminology/snomed/search": {
+    "reason": "public medical reference at an outside service, unreachable in this test",
+    "empty": "public medical reference at an outside service, unreachable in this test"
+  },
+  "patient POST /upload-scan": {
+    "reason": "no file in this request; the handler stores a scan under the caller's own id",
+    "noWrite": "no file in this request"
+  },
+  "patient GET /me/export": {
+    "reason": "the caller's own export needs more stand-ins than this test has; scripts/privacy_http_test.mjs tests it",
+    "empty": "the caller's own export needs more stand-ins than this test has; scripts/privacy_http_test.mjs tests it"
+  },
+  "booking POST /appointments/:appointmentId/reminders": {
+    "body": {
+      "type": "24h"
+    },
+    "noWrite": "the test patient already got this reminder; what it stores is tested in scripts/booking_reminder_http_test.mjs"
+  },
+  "communication POST /ai/predict": {
+    "body": {
+      "vitals": {
+        "temp": 37,
+        "hr": 80,
+        "heartRate": 80,
+        "bpSys": 120,
+        "wbc": 7,
+        "age": 50,
+        "systolic": 120,
+        "diastolic": 80,
+        "respRate": 16,
+        "spo2": 98
+      }
+    }
+  },
+  "communication POST /ai/symptoms": {
+    "reason": "about the caller's own symptoms; the AI provider is unreachable in this test and the answer is refused safely"
+  },
+  "patient GET /public/knowledge": {
+    "public": "published health articles",
+    "empty": "published health articles"
+  },
+  "patient GET /public/knowledge/:id": {
+    "public": "published health articles",
+    "empty": "published health articles"
+  },
+  "patient GET /fhir/metadata": {
+    "public": "the FHIR capability statement holds no data",
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /doctors/npi/validate/:npi": {
+    "echo": "repeats the number it was asked to check"
+  },
+  "booking POST /appointments": {
+    "reason": "the slot rules refuse this time; what a booking does is tested in scripts/booking_refund_http_test.mjs",
+    "noWrite": "what it stores is tested in scripts/booking_refund_http_test.mjs"
+  },
+  "staff POST /shifts": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    },
+    "body": {
+      "staffId": "staff-9",
+      "startTime": "2027-01-01T08:00:00.000Z",
+      "endTime": "2027-01-01T16:00:00.000Z",
+      "department": "x"
+    }
+  },
+  "staff GET /shifts": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    }
+  },
+  "staff PUT /shifts": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    },
+    "body": {
+      "shiftId": "00000000-0000-4000-8000-00000000beef",
+      "status": "COMPLETED"
+    }
+  },
+  "staff DELETE /shifts/:shiftId": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    }
+  },
+  "staff POST /tasks": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    },
+    "body": {
+      "assignedTo": "staff-9",
+      "priority": "Low"
+    }
+  },
+  "staff GET /tasks": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    }
+  },
+  "staff PUT /tasks": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    },
+    "body": {
+      "taskId": "00000000-0000-4000-8000-00000000beef",
+      "status": "COMPLETED"
+    }
+  },
+  "staff DELETE /tasks/:taskId": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    }
+  },
+  "staff PUT /announcements/:announcementId": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    }
+  },
+  "staff DELETE /announcements/:announcementId": {
+    "byDesign": {
+      "a staff member": "shifts, tasks and announcements are the staff workspace: every staff account may read and edit them"
+    }
+  },
+  "doctor POST /ehr": {
+    "bodies": [
+      {
+        "action": "list_records",
+        "recordIdToDelete": "victim-record",
+        "recordId": "victim-record",
+        "fileName": "x.pdf",
+        "fileType": "application/pdf",
+        "fileSize": 10,
+        "s3Key": "victim-patient/00000000-0000-4000-8000-000000000001",
+        "description": "x"
+      },
+      {
+        "action": "add_clinical_note",
+        "recordIdToDelete": "victim-record",
+        "recordId": "victim-record",
+        "fileName": "x.pdf",
+        "fileType": "application/pdf",
+        "fileSize": 10,
+        "s3Key": "victim-patient/00000000-0000-4000-8000-000000000001",
+        "description": "x"
+      },
+      {
+        "action": "save_record_metadata",
+        "recordIdToDelete": "victim-record",
+        "recordId": "victim-record",
+        "fileName": "x.pdf",
+        "fileType": "application/pdf",
+        "fileSize": 10,
+        "s3Key": "victim-patient/00000000-0000-4000-8000-000000000001",
+        "description": "x"
+      },
+      {
+        "action": "delete_record",
+        "recordIdToDelete": "victim-record",
+        "recordId": "victim-record",
+        "fileName": "x.pdf",
+        "fileType": "application/pdf",
+        "fileSize": 10,
+        "s3Key": "victim-patient/00000000-0000-4000-8000-000000000001",
+        "description": "x"
+      },
+      {
+        "action": "request_upload",
+        "recordIdToDelete": "victim-record",
+        "recordId": "victim-record",
+        "fileName": "x.pdf",
+        "fileType": "application/pdf",
+        "fileSize": 10,
+        "s3Key": "victim-patient/00000000-0000-4000-8000-000000000001",
+        "description": "x"
+      },
+      {
+        "action": "get_view_url",
+        "recordIdToDelete": "victim-record",
+        "recordId": "victim-record",
+        "fileName": "x.pdf",
+        "fileType": "application/pdf",
+        "fileSize": 10,
+        "s3Key": "victim-patient/00000000-0000-4000-8000-000000000001",
+        "description": "x"
+      }
+    ]
+  },
+  "doctor GET /relationships": {
+    "queries": [
+      {
+        "entityId": "PATIENT#victim-patient"
+      },
+      {
+        "entityId": "DOCTOR#treating-doctor"
+      }
+    ]
+  },
+  "patient GET /hl7/supported": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "patient GET /allergies/common": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "patient GET /public-health/reportable-conditions": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "patient GET /immunizations/cvx/search": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "patient GET /immunizations/cvx/groups": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "patient GET /sdoh/z-codes": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "patient GET /sdoh/screening": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "patient GET /care-plans/categories": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /terminology/snomed/common/findings": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /doctors/dea/schedules": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /terminology/icd11/search": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /terminology/icd11/categories": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /terminology/icd11/crossmap/:icd10code": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /terminology/icd11/:code": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /public-health/elr/tests": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /cds-hooks/services": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /lab/tests": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /referrals/specialties": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /med-reconciliation/drug-classes": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "doctor GET /emergency-access/reasons": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "booking GET /billing/cpt/search": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "booking GET /billing/cpt/categories": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "booking GET /billing/cpt/:code": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "booking GET /prior-auth/categories": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "booking GET /eligibility/payers": {
+    "empty": "a fixed reference list, the same for everyone"
+  },
+  "patient GET /fhir/launch/:patientId": {
+    "empty": "SMART App Launch is not implemented: 501 for everyone who may ask"
+  },
+  "patient GET /stats/demographics": {
+    "empty": "counts per age group, no person"
+  },
+  "patient GET /bluebutton/authorize": {
+    "empty": "the provider's sign-in address for the caller, no data"
+  },
+  "patient GET /bluebutton/patient/:patientId": {
+    "empty": "the provider is unreachable in this test; scripts/blue_button_connection_test.mjs reads it as the patient"
+  },
+  "patient GET /bluebutton/eob/:patientId": {
+    "empty": "the provider is unreachable in this test; scripts/blue_button_connection_test.mjs reads it as the patient"
+  },
+  "patient GET /bluebutton/coverage/:patientId": {
+    "empty": "the provider is unreachable in this test; scripts/blue_button_connection_test.mjs reads it as the patient"
+  },
+  "patient GET /bluebutton/status/:patientId": {
+    "states": [
+      "connected"
+    ]
+  },
+  "doctor GET /doctors/dea/validate/:dea": {
+    "empty": "checks the form of the number it was given"
+  },
+  "doctor GET /doctors/auth/google": {
+    "empty": "the provider's sign-in address for the doctor, no data"
+  },
+  "doctor GET /doctors/credential-reviews": {
+    "empty": "reads the sign-in itself; scripts/credential_review_http_test.mjs asks as the credential officer"
+  },
+  "doctor GET /doctors/credential-reviews/:id": {
+    "empty": "reads the sign-in itself; scripts/credential_review_http_test.mjs asks as the credential officer"
+  },
+  "doctor GET /doctors/erasures/incomplete": {
+    "empty": "reads the sign-in itself; scripts/credential_review_http_test.mjs asks as the credential officer"
+  },
+  "doctor GET /doctors": {
+    "empty": "the public list of doctors"
+  },
+  "doctor GET /doctors/:id/schedule": {
+    "empty": "the public hours of a doctor"
+  },
+  "doctor GET /doctors/:id": {
+    "shows": "Dr Caller"
+  },
+  "doctor GET /doctors/:id/calendar/status": {
+    "shows": "\"connected\""
+  },
+  "doctor GET /doctors/me/tier": {
+    "shows": "\"tier\""
+  },
+  "doctor GET /doctors/me/earnings": {
+    "shows": "\"payouts\""
+  },
+  "booking GET /billing/receipt/:appointmentId": {
+    "empty": "the file store is a stand-in here; scripts/booking_refund_http_test.mjs opens a receipt as the patient"
+  },
+  "booking GET /appointments/:appointmentId/reminders": {
+    "shows": "\"total\":1"
+  },
+  "booking GET /appointments/reminders/pending": {
+    "shows": "\"upcomingInNext24h\":1"
+  },
+  "booking GET /subscriptions/status": {
+    "shows": "\"status\":\"completed\""
+  },
+  "booking GET /subscriptions/portal": {
+    "empty": "the provider's portal address for the caller; scripts/subscription_routes_http_test.mjs"
+  },
+  "communication GET /chat/history": {
+    "queries": [
+      {
+        "recipientId": "treating-doctor"
+      }
+    ]
+  },
+  "communication GET /chatbot/usage": {
+    "empty": "only the caller's own counters"
+  },
+  "staff GET /directory": {
+    "empty": "the names of the doctors, for every signed-in user"
+  },
+  "staff GET /announcements": {
+    "byDesign": {
+      "another patient": "staff notices are readable by every signed-in user (documented in staff.routes.ts; listed as a decision for the owner)",
+      "a doctor who is not approved, with a care link": "staff notices are readable by every signed-in user (documented in staff.routes.ts; listed as a decision for the owner)",
+      "a suspended doctor, with a care link": "staff notices are readable by every signed-in user (documented in staff.routes.ts; listed as a decision for the owner)",
+      "a staff member": "staff notices are readable by every signed-in user (documented in staff.routes.ts; listed as a decision for the owner)",
+      "a doctor whose only visit with the patient was missed": "staff notices are readable by every signed-in user (documented in staff.routes.ts; listed as a decision for the owner)",
+      "an approved doctor who does not treat the patient": "staff notices are readable by every signed-in user (documented in staff.routes.ts; listed as a decision for the owner)"
+    }
+  },
+  "patient GET /fhir/\\$export-poll/:exportId": {
+    "shows": "\"request\":\"$export\""
+  },
+  "booking POST /appointments/cancel": {
+    "noWrite": "what it stores is tested in scripts/booking_refund_http_test.mjs"
+  },
+  "booking POST /billing/pay": {
+    "noWrite": "needs the payment provider; scripts/billing_safety_test.mjs; its keys: scripts/live_key_source_test.mjs"
+  },
+  "booking POST /eligibility/check": {
+    "body": {
+      "payerId": "BCBS-001"
+    }
+  },
+  "booking POST /eligibility/batch": {
+    "body": {
+      "payerId": "BCBS-001"
+    }
+  },
+  "booking POST /subscriptions/cancel": {
+    "noWrite": "needs the payment provider; scripts/subscription_routes_http_test.mjs; its keys: scripts/live_key_source_test.mjs"
+  },
+  "booking POST /subscriptions/create": {
+    "noWrite": "needs the payment provider; scripts/subscription_routes_http_test.mjs; its keys: scripts/live_key_source_test.mjs"
+  },
+  "booking POST /subscriptions/upgrade": {
+    "noWrite": "needs the payment provider; scripts/subscription_routes_http_test.mjs; its keys: scripts/live_key_source_test.mjs"
+  },
+  "booking POST /system/cleanup-no-shows": {
+    "noWrite": "called by the scheduler with its own secret; what it stores is tested in scripts/booking_refund_http_test.mjs"
+  },
+  "booking PUT /prior-auth/:authId/review": {
+    "states": [
+      "pending",
+      "completed"
+    ],
+    "body": {
+      "decision": "approved"
+    }
+  },
+  "communication DELETE /video/session": {
+    "noWrite": "no call is open here; what it stores is tested in scripts/video_check_in_http_test.mjs"
+  },
+  "communication POST /ai/summarize": {
+    "body": {
+      "transcript": "A synthetic visit about a mild cough."
+    },
+    "noWrite": "the note is stored by the doctor service; scripts/ai_tools_http_test.mjs"
+  },
+  "doctor DELETE /doctors/:id": {
+    "noWrite": "needs an approved closure request; scripts/t845_live_keys_test.mjs"
+  },
+  "doctor POST /cds-hooks/:hookId": {
+    "noWrite": "answers with advice cards and stores nothing"
+  },
+  "doctor POST /doctors/:id/verify-diploma": {
+    "noWrite": "needs an uploaded document; its keys: scripts/live_key_source_test.mjs"
+  },
+  "doctor POST /doctors/:id/verify-identity": {
+    "noWrite": "the face check answers \"no match\" here; its keys: scripts/live_key_source_test.mjs"
+  },
+  "doctor POST /doctors/credential-reviews/:id": {
+    "noWrite": "checks an officer sign-in itself, which this test does not have; scripts/credential_review_http_test.mjs"
+  },
+  "doctor POST /doctors/erasures/:id/retry": {
+    "noWrite": "checks an officer sign-in itself, which this test does not have; scripts/t845_live_keys_test.mjs"
+  },
+  "doctor POST /lab/orders": {
+    "body": {
+      "tests": [
+        "718-7"
+      ]
+    }
+  },
+  "doctor POST /lab/results": {
+    "body": {
+      "results": [
+        {
+          "loinc": "718-7",
+          "value": "13",
+          "unit": "g/dL"
+        }
+      ]
+    }
+  },
+  "doctor POST /pharmacy/generate-qr": {
+    "noWrite": "needs a paid prescription; scripts/pharmacy_access_http_test.mjs"
+  },
+  "doctor POST /prescriptions/check-interactions": {
+    "noWrite": "answers and stores nothing"
+  },
+  "doctor PUT /doctors/:id/schedule": {
+    "body": {
+      "schedule": {},
+      "timezone": "UTC"
+    }
+  },
+  "patient DELETE /bluebutton/disconnect/:patientId": {
+    "states": [
+      "connected"
+    ]
+  },
+  "patient DELETE /me/consent": {
+    "states": [
+      "granted"
+    ]
+  },
+  "patient POST /emergency": {
+    "body": {
+      "heartRate": 200,
+      "type": "MANUAL_OVERRIDE"
+    }
+  },
+  "patient POST /fhir/launch-context": {
+    "noWrite": "SMART App Launch is not implemented: 501"
+  },
+  "patient POST /mpi/search": {
+    "noWrite": "a search"
+  },
+  "patient POST /patients/:id/verify-identity": {
+    "noWrite": "the face check answers \"no match\" here; scripts/erased_account_writes_test.mjs; its keys: scripts/live_key_source_test.mjs"
+  },
+  "patient POST /patients/:patientId/allergies": {
+    "body": {
+      "category": "medication"
+    }
+  },
+  "patient PUT /patients/:patientId/allergies/:allergyId": {
+    "body": {
+      "notes": "x"
+    }
+  },
+  "patient PUT /immunizations/:patientId/:immunizationId": {
+    "body": {
+      "notes": "x"
+    }
+  },
+  "patient POST /privacy/erasure/:patientId/resume": {
+    "noWrite": "needs a fresh second factor; scripts/privacy_http_test.mjs"
+  },
+  "patient POST /privacy/erasure/:patientId/review": {
+    "noWrite": "needs a fresh second factor; scripts/privacy_http_test.mjs"
+  },
+  "doctor POST /prescription": {
+    "noWrite": "needs the signing key and the document service; scripts/phi_read_sites_test.mjs"
+  },
+  "doctor POST /prescriptions": {
+    "noWrite": "needs the signing key and the document service; scripts/phi_read_sites_test.mjs"
+  },
+  "doctor POST /pharmacy/request-refill": {
+    "noWrite": "needs a prescription at another step; scripts/pharmacy_access_http_test.mjs"
+  },
+  "doctor POST /pharmacy/deny-refill": {
+    "noWrite": "needs a prescription at another step; scripts/pharmacy_access_http_test.mjs"
+  }
+}

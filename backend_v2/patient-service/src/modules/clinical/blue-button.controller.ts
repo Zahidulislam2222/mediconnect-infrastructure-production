@@ -10,13 +10,17 @@ import { requestJurisdiction } from '../../../../shared/region-context';
 import { Request, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { createHmac } from 'crypto';
-import { PutCommand, GetCommand, UpdateCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
+import { GetCommand, TransactWriteCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { getRegionalClient } from '../../../../shared/aws-config';
 import { writeAuditLog } from '../../../../shared/audit';
 import { encryptToken, decryptToken } from '../../../../shared/kms-crypto';
 import { setting } from '../../../../shared/settings';
+import { ACCOUNT_CLOSING, PATIENT_OPEN } from '../../../../shared/erasure';
 
 const TABLE_BB_CONNECTIONS = setting("TABLE_BB_CONNECTIONS");
+
+/** One connection per patient: the table is keyed by connection and patient, so it cannot be asked by patient alone. */
+const connectionKey = (patientId: string) => ({ connectionId: patientId, patientId });
 
 const extractRegion = (req: Request): string => requestJurisdiction(req);
 
@@ -86,7 +90,7 @@ export const startBlueButtonAuth = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to initiate Blue Button authorization', details: error.message });
+        res.status(500).json({ error: 'Failed to initiate Blue Button authorization' });
     }
 };
 
@@ -167,25 +171,31 @@ export const handleBlueButtonCallback = async (req: Request, res: Response) => {
         const tokens = await tokenResponse.json();
         const now = new Date().toISOString();
 
-        // Encrypt tokens with KMS before DynamoDB storage
+        // Encrypt tokens (shared/kms-crypto.ts) before DynamoDB storage
         const encryptedAccess = await encryptToken(tokens.access_token, region);
         const encryptedRefresh = tokens.refresh_token ? await encryptToken(tokens.refresh_token, region) : null;
 
-        await db.send(new PutCommand({
-            TableName: TABLE_BB_CONNECTIONS,
-            Item: {
-                patientId: stateData.userId,
-                connectionId: uuidv4(),
-                status: 'connected',
-                accessToken: encryptedAccess,
-                refreshToken: encryptedRefresh,
-                expiresAt: new Date(Date.now() + (tokens.expires_in * 1000)).toISOString(),
-                cmsPatientId: tokens.patient,
-                scope: tokens.scope,
-                connectedAt: now,
-                updatedAt: now,
-            },
-        }));
+        // The account may have been closed while the provider answered: the link is stored only for an open account.
+        try {
+            await db.send(new TransactWriteCommand({ TransactItems: [
+                { ConditionCheck: { TableName: setting('DYNAMO_TABLE'), Key: { patientId: stateData.userId }, ConditionExpression: PATIENT_OPEN.condition,
+                    ExpressionAttributeNames: PATIENT_OPEN.names, ExpressionAttributeValues: PATIENT_OPEN.values } },
+                { Put: { TableName: TABLE_BB_CONNECTIONS, Item: {
+                    ...connectionKey(stateData.userId),
+                    status: 'connected',
+                    accessToken: encryptedAccess,
+                    refreshToken: encryptedRefresh,
+                    expiresAt: new Date(Date.now() + (tokens.expires_in * 1000)).toISOString(),
+                    cmsPatientId: tokens.patient,
+                    scope: tokens.scope,
+                    connectedAt: now,
+                    updatedAt: now,
+                } } },
+            ] }));
+        } catch (error: any) {
+            if (error?.name !== 'TransactionCanceledException' || error.CancellationReasons?.[0]?.Code !== 'ConditionalCheckFailed') throw error;
+            return res.status(403).json(ACCOUNT_CLOSING);
+        }
 
         await writeAuditLog(stateData.userId, stateData.userId, 'BLUEBUTTON_CONNECTED', 'Blue Button 2.0 account connected', { region });
 
@@ -196,21 +206,15 @@ export const handleBlueButtonCallback = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Blue Button callback failed', details: error.message });
+        res.status(500).json({ error: 'Blue Button callback failed' });
     }
 };
 
 // ─── Helper: Get active connection for patient ──────────────────────────────
 
 async function getConnection(db: any, patientId: string, region: string): Promise<any | null> {
-    const { Items } = await db.send(new QueryCommand({
-        TableName: TABLE_BB_CONNECTIONS,
-        KeyConditionExpression: 'patientId = :pid',
-        ExpressionAttributeValues: { ':pid': patientId },
-    }));
-
-    const active = (Items || []).find((c: any) => c.status === 'connected');
-    if (!active) return null;
+    const { Item: active } = await db.send(new GetCommand({ TableName: TABLE_BB_CONNECTIONS, Key: connectionKey(patientId) }));
+    if (active?.status !== 'connected') return null;
 
     // Decrypt tokens from KMS before use
     active.accessToken = await decryptToken(active.accessToken, region);
@@ -262,7 +266,7 @@ export const getBlueButtonPatient = async (req: Request, res: Response) => {
         res.json(patient);
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to fetch CMS patient data', details: error.message });
+        res.status(500).json({ error: 'Failed to fetch CMS patient data' });
     }
 };
 
@@ -289,7 +293,7 @@ export const getBlueButtonEOB = async (req: Request, res: Response) => {
         res.json(eob);
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to fetch EOB data', details: error.message });
+        res.status(500).json({ error: 'Failed to fetch EOB data' });
     }
 };
 
@@ -316,7 +320,7 @@ export const getBlueButtonCoverage = async (req: Request, res: Response) => {
         res.json(coverage);
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to fetch coverage data', details: error.message });
+        res.status(500).json({ error: 'Failed to fetch coverage data' });
     }
 };
 
@@ -351,7 +355,7 @@ export const getBlueButtonStatus = async (req: Request, res: Response) => {
         });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to get Blue Button status', details: error.message });
+        res.status(500).json({ error: 'Failed to get Blue Button status' });
     }
 };
 
@@ -373,7 +377,7 @@ export const disconnectBlueButton = async (req: Request, res: Response) => {
 
         await db.send(new UpdateCommand({
             TableName: TABLE_BB_CONNECTIONS,
-            Key: { patientId },
+            Key: connectionKey(patientId),
             UpdateExpression: 'SET #s = :s, updatedAt = :u, accessToken = :null, refreshToken = :null',
             ExpressionAttributeNames: { '#s': 'status' },
             ExpressionAttributeValues: {
@@ -388,6 +392,6 @@ export const disconnectBlueButton = async (req: Request, res: Response) => {
         res.json({ status: 'disconnected', message: 'Blue Button 2.0 account disconnected' });
 
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to disconnect Blue Button', details: error.message });
+        res.status(500).json({ error: 'Failed to disconnect Blue Button' });
     }
 };

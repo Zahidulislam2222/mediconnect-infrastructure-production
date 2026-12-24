@@ -10,7 +10,7 @@ import {
 import { authMiddleware } from '../middleware/auth.middleware';
 
 // 🟢 ADD THIS IMPORT
-import { requireIdentityVerification } from '../middleware/verification.middleware';
+import { requireIdentityForExisting, requireIdentityVerification } from '../middleware/verification.middleware';
 
 import {
     getPatientBilling,
@@ -76,7 +76,7 @@ const CreatePriorAuthBody = z.object({
 });
 
 const ReviewPriorAuthBody = z.object({
-    decision: z.enum(['approved', 'denied'], { required_error: 'decision must be "approved" or "denied"' }),
+    decision: z.enum(['approved', 'denied'], { error: 'decision must be "approved" or "denied"' }),
     denialReasonCode: z.string().optional(),
     approvedUnits: z.number().int().positive().optional(),
     expirationDate: z.string().optional(),
@@ -118,8 +118,8 @@ const router = Router();
 // 🟢 FIX #10: Zod validation runs AFTER auth but BEFORE controllers
 router.post('/appointments', authMiddleware, requireIdentityVerification, validate({ body: CreateBookingBody }), createBooking);
 router.get('/appointments', authMiddleware, requireIdentityVerification, validate({ query: GetAppointmentsQuery }), getAppointments);
-router.put('/appointments', authMiddleware, requireIdentityVerification, validate({ body: UpdateAppointmentBody }), updateAppointment);
-router.post('/appointments/cancel', authMiddleware, requireIdentityVerification, validate({ body: CancelBookingBody }), cancelBookingUser);
+router.put('/appointments', authMiddleware, requireIdentityForExisting, validate({ body: UpdateAppointmentBody }), updateAppointment);
+router.post('/appointments/cancel', authMiddleware, requireIdentityForExisting, validate({ body: CancelBookingBody }), cancelBookingUser);
 
 
 // =============================================================================
@@ -127,7 +127,7 @@ router.post('/appointments/cancel', authMiddleware, requireIdentityVerification,
 // =============================================================================
 
 router.get('/billing', authMiddleware, requireIdentityVerification, validate({ query: GetBillingQuery }), getPatientBilling);
-router.post('/billing/pay', authMiddleware, requireIdentityVerification, validate({ body: PayBillBody }), payBill);
+router.post('/billing/pay', authMiddleware, requireIdentityForExisting, validate({ body: PayBillBody }), payBill);
 router.get('/billing/receipt/:appointmentId', authMiddleware, requireIdentityVerification, getReceipt);
 router.get('/analytics/revenue', authMiddleware, requireIdentityVerification, getDoctorAnalytics);
 

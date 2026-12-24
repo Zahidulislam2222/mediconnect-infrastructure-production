@@ -16,6 +16,7 @@ from utils.safe_logger import setup_safe_logging
 setup_safe_logging()
 
 import logging
+import ipaddress
 import os
 import time
 from collections import defaultdict
@@ -23,7 +24,7 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
-from routers import users, analytics, audit, system, closures
+from routers import users, analytics, audit, system, closures, subscriptions
 
 logger = logging.getLogger("admin-service")
 
@@ -68,13 +69,31 @@ class RequestSizeLimitMiddleware(BaseHTTPMiddleware):
 
 
 # ─── Rate Limiting Middleware (DDoS Prevention) ──────────────────────────
+def caller_address(request: Request) -> str:
+    """
+    The address a request came from. On Cloud Run every connection comes from its proxy, which appends the caller's
+    address to X-Forwarded-For; without this all callers shared one allowance (found 2026-12-23). Only the last entry
+    counts, the caller can write the earlier ones: the same rule as "trust proxy: 1" in the Node services.
+    """
+    forwarded = ",".join(request.headers.getlist("x-forwarded-for")).split(",")[-1].strip()
+    address = forwarded or (request.client.host if request.client else "unknown")
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return address
+    if parsed.version == 4:
+        return address
+    # One IPv6 customer owns a whole block and could change the address with every request (same /56 as the Node services).
+    return str(parsed.ipv4_mapped or ipaddress.ip_network(f"{address.split('%')[0]}/56", strict=False))
+
+
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """
-    Sliding window rate limiter: 100 requests per 15 minutes per IP.
+    Sliding window rate limiter: MAX_REQUESTS per 15 minutes and caller address.
     Uses Redis for distributed rate limiting when available, falls back to in-memory.
     """
     WINDOW_SECONDS = 15 * 60  # 15 minutes
-    MAX_REQUESTS = 100
+    MAX_REQUESTS = 500  # the general allowance of the Node services; one visit to the admin pages takes about ten
     REDIS_PREFIX = "rl:admin:"
 
     def __init__(self, app):
@@ -107,7 +126,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if request.url.path in ("/health", "/ready"):
             return await call_next(request)
 
-        client_ip = request.client.host if request.client else "unknown"
+        client_ip = caller_address(request)
         now = time.time()
 
         # Try Redis first
@@ -115,7 +134,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if redis_result is True:
             return JSONResponse(
                 status_code=429,
-                content={"error": "Rate limit exceeded. Maximum 100 requests per 15 minutes."}
+                content={"error": f"Rate limit exceeded. Maximum {self.MAX_REQUESTS} requests per 15 minutes."}
             )
         elif redis_result is False:
             return await call_next(request)
@@ -127,7 +146,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if len(self._requests[client_ip]) >= self.MAX_REQUESTS:
             return JSONResponse(
                 status_code=429,
-                content={"error": "Rate limit exceeded. Maximum 100 requests per 15 minutes."}
+                content={"error": f"Rate limit exceeded. Maximum {self.MAX_REQUESTS} requests per 15 minutes."}
             )
 
         self._requests[client_ip].append(now)
@@ -156,6 +175,8 @@ app.include_router(analytics.router, prefix="/api/v1/admin/analytics", tags=["An
 app.include_router(audit.router, prefix="/api/v1/admin/audit", tags=["Audit"])
 app.include_router(system.router, prefix="/api/v1/admin/system", tags=["System"])
 app.include_router(closures.router, prefix="/api/v1/admin/closures", tags=["Closures"])
+# T4-5 (owner decision 2026-12-06): subscription admin and fraud monitoring.
+app.include_router(subscriptions.router, prefix="/api/v1/admin", tags=["Subscriptions"])
 
 # ─── Health Checks (unauthenticated for K8s probes) ─────────────────────
 @app.get("/health")

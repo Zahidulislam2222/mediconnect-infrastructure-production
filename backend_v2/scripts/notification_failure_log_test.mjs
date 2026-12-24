@@ -2,6 +2,7 @@
 // appointment/bill it was for, using allowlisted ID fields only; no recipient, message or clinical detail is logged,
 // and a failed send logs the SDK error's name, not its message (F2b).
 // Uses the booking-service build of shared/notifications; no provider requests.
+import './fixtures/no-cloud.mjs';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
