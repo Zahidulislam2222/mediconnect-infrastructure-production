@@ -294,7 +294,7 @@ dynamodb:
 
   - name: mediconnect-chat-connections
     tf_file: environments/prod/dynamodb_us.tf + dynamodb_eu.tf
-    app_files: [backend_v2/communication-service (WebSocket connections), backend_v2/patient-service (erasure: own connection rows), backend_v2/ws-authorizer (connection tickets)]
+    app_files: [backend_v2/communication-service (WebSocket connections), backend_v2/patient-service (erasure: own connection rows), backend_v2/ws-authorizer (connection tickets), backend_v2/failover-proxy (stores and removes connection rows)]
     env_var: TABLE_CHAT_CONNECTIONS
     runtime_access: "comm-role inline t726-comm-chat-connection-index: Query on index UserIdIndex (chat delivery, T7-26) (environments/prod/service-runtime-access.tf; applied live 2026-12-11, owner-approved). patient-role inline t887-patient-erasure-access: Query on index UserIdIndex + DeleteItem with LeadingKeys not ticket#*, explicit Deny of ticket# writes/deletes (erasure of the subject's own connection rows, T8-87; applied live 2026-12-12, owner-approved). TTL on ticketExpiresAt enabled live in both regions 2026-12-12 (drift with Terraform closed)"
     hardcoded: false
@@ -641,7 +641,8 @@ lambda:
 
   - name: mediconnect-failover-proxy
     tf_file: environments/prod/lambda_us.tf + lambda_eu.tf
-    app_files: [backend_v2/failover-proxy/index.mjs]
+    app_files: [backend_v2/failover-proxy/index.mjs, backend_v2/failover-proxy/connections.mjs, backend_v2/failover-proxy/settings.mjs]
+    note: "Name kept from the old proxy; since 2026-12-24 the source only records chat connections (connect stores the row, disconnect removes it) in mediconnect-chat-connections."
     status: OK
 
   - name: mediconnect-auto-group-us
@@ -756,7 +757,7 @@ crypto:
     type: SecureString (aws/ssm)
     tf_file: environments/prod/crypto-keys.tf (read scope only)
     app_files: [backend_v2/shared/kms-crypto.ts]
-    readers: [mediconnect-patient-role, mediconnect-doctor-role, mediconnect-booking-role, mediconnect-comm-role]
+    readers: [mediconnect-patient-role, mediconnect-doctor-role, mediconnect-booking-role, mediconnect-comm-role, mediconnect-admin-role, mediconnect-staff-role]
     regions: [us-east-1, eu-central-1]
     status: OK
 
@@ -1101,11 +1102,15 @@ websocket_ticket_reference:
   deployed: false
   source: backend_v2/shared/socket-ticket.ts
   authorizer: backend_v2/ws-authorizer/index.mjs
+  connection_rows: backend_v2/failover-proxy (settings TABLE_CHAT_CONNECTIONS, WS_CONNECTION_ROW_SECONDS)
+  push_setting: "AWS_WS_GATEWAY_ENDPOINT_US / _EU on communication-service; the ticket answers push true only where it is set"
   existing_table: mediconnect-chat-connections
   regions: [us-east-1, eu-central-1]
   terraform: [environments/prod/apigateway.tf, environments/prod/lambda_us.tf, environments/prod/lambda_eu.tf, environments/prod/dynamodb_us.tf, environments/prod/dynamodb_eu.tf, environments/prod/websocket-ticket-policy.tf]
   intended_changes: "Single-use tickets, ticket-only expiration attribute, least-privilege conditional-delete authorizer policies"
-  validation: "LOCAL PASS — Terraform validate 0 errors/0 warnings; app/IaC 129/0/0; source ticket tests pass; not deployed"
+  push_permission: "execute-api:ManageConnections on mediconnect-comm-role, inline policy MediConnect-CommService-Strict (read live 2026-12-24 US and EU; not in Terraform)"
+  known_limit: "A doctor erasure does not look up connection rows: the row (user id, role) goes at disconnect or with the table TTL, at most 7500 s plus the TTL delay"
+  validation: "Terraform validate and verify_app_vs_iac.sh pass 2026-12-24; live state below once released"
 
 patient_data_access_followup:
   recorded_date: "2026-09-09"

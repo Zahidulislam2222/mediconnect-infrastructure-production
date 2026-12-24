@@ -46,7 +46,12 @@ function database() {
     await new Promise(resolve => setImmediate(resolve)); // let concurrent requests interleave as they do on a network
     await faults[kind]?.(input);
     if (kind === 'GetCommand') return { Item: structuredClone(store[input.TableName].get(rowKey(input.TableName, input.Key))) };
-    if (kind === 'DeleteCommand') { store[input.TableName].delete(rowKey(input.TableName, input.Key)); return {}; }
+    if (kind === 'DeleteCommand') {
+      const key = rowKey(input.TableName, input.Key), row = store[input.TableName].get(key);
+      assert.equal(input.ConditionExpression, 'attribute_not_exists(connectedAt) OR connectedAt < :settled');
+      if (row?.connectedAt !== undefined && row.connectedAt >= input.ExpressionAttributeValues[':settled']) throw Object.assign(new Error('The conditional request failed'), { name: 'ConditionalCheckFailedException' });
+      store[input.TableName].delete(key); return {};
+    }
     if (kind === 'QueryCommand') {
       const [name, value] = input.TableName === HISTORY ? ['conversationId', ':cid'] : ['userId', ':uid'];
       const found = rows(input.TableName).filter(row => row[name] === input.ExpressionAttributeValues[value]);
@@ -259,6 +264,23 @@ test('T7-26: every live push failure after storage is still 200', async () => {
   }
 });
 
+test('a connection the gateway calls gone is forgotten, but not one that is still opening', async () => {
+  process.env.AWS_WS_GATEWAY_ENDPOINT_US = 'https://gateway.example.invalid';
+  mock.method(ApiGatewayManagementApi.prototype, 'send', async () => { throw Object.assign(new Error('gone'), { name: 'GoneException' }); });
+  const second = Math.floor(Date.now() / 1000);
+  for (const [connectionId, connectedAt] of [['test-opening', second - 1], ['test-closed', second - 3600]]) store[CONNECTIONS].set(connectionId, { connectionId, userId: DOCTOR, connectedAt });
+  assert.equal((await send(PATIENT, DOCTOR, 'Synthetic hello')).status, 200);
+  assert.deepEqual([...store[CONNECTIONS].keys()], ['test-opening']);
+});
+
+test('only the recipient gets the push: not a third person, and not the sender', async () => {
+  process.env.AWS_WS_GATEWAY_ENDPOINT_US = 'https://gateway.example.invalid';
+  const reached = []; mock.method(ApiGatewayManagementApi.prototype, 'send', async command => { reached.push(command.input.ConnectionId); return {}; });
+  for (const [connectionId, userId] of [['doctor-1', DOCTOR], ['doctor-2', DOCTOR], ['sender', PATIENT], ['third', OTHER_DOCTOR], ['stranger', STRANGER]]) store[CONNECTIONS].set(connectionId, { connectionId, userId });
+  assert.equal((await send(PATIENT, DOCTOR, 'Synthetic hello')).status, 200);
+  assert.deepEqual(reached.sort(), ['doctor-1', 'doctor-2']);
+});
+
 test('T7-26: with an endpoint the recipient gets the stored message, and a resend is not pushed twice', async () => {
   process.env.AWS_WS_GATEWAY_ENDPOINT_US = 'https://gateway.example.invalid'; connect();
   const { body } = await send(PATIENT, DOCTOR, 'Synthetic hello', { messageId: ID });
@@ -296,9 +318,10 @@ test('"anything new?" sends more than fifty new messages in several answers and 
   for (let i = 1; i <= 120; i++) store[HISTORY].set(`row-${i}`, { conversationId: `CONV#${[DOCTOR, PATIENT].sort().join('#')}`, timestamp: at(i), messageId: `m${i}`, senderId: DOCTOR, text: `Synthetic ${i}` });
   const seen = new Set(); let since = at(0), answers = 0;
   for (; answers < 6; answers++) {
-    const { messages: lines, checkedAt } = await (await newLines(since)).json();
-    lines.forEach(line => seen.add(line.messageId)); since = checkedAt;
-    if (seen.size === 120) break;
+    const { messages: lines, checkedAt, more } = await (await newLines(since)).json();
+    lines.forEach(line => seen.add(line.messageId)); assert.ok(checkedAt > since); since = checkedAt;
+    assert.equal(more, seen.size < 120, 'says whether more follow');
+    if (!more) break;
   }
   assert.equal(seen.size, 120); assert.equal(answers, 2, 'three answers');
 });

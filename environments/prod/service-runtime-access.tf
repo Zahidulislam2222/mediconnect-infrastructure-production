@@ -39,7 +39,8 @@ locals {
       policy = "t726-comm-chat-connection-index"
       grants = [
         {
-          # Chat delivery looks up the recipient's open connections.
+          # Chat delivery looks up the recipient's open connections. Sending to them (execute-api:ManageConnections) and
+          # removing a dead one come from this role's older inline policy MediConnect-CommService-Strict (live, not in Terraform).
           actions   = ["dynamodb:Query"]
           resources = ["mediconnect-chat-connections/index/UserIdIndex"]
         },
@@ -55,6 +56,16 @@ locals {
       grants = [
         {
           # Readable names on the admin pages: the shared data key, never the prescription signing key.
+          actions = ["ssm:GetParameter"]
+          arns    = local.crypto_key_arns["data"]
+        },
+      ]
+    }
+    "mediconnect-staff-role" = {
+      policy = "staff-directory-names"
+      grants = [
+        {
+          # Doctors' names in the staff directory (T8-115, owner decision 2026-12-24): the data key, never the signing key.
           actions = ["ssm:GetParameter"]
           arns    = local.crypto_key_arns["data"]
         },

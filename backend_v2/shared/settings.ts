@@ -257,6 +257,9 @@ export function getSocketTicketSettings() {
         .parse({ lifetimeSeconds: setting('WS_TICKET_LIFETIME_SECONDS') });
 }
 
+/** Where messages are pushed to the open pages of a region. Unset: messages are stored only, and pages ask for them. */
+export const chatPushEndpoint = (region: 'US' | 'EU'): string | undefined => optionalSetting(`AWS_WS_GATEWAY_ENDPOINT_${region}`);
+
 export function getPrivacySettings() {
     return z.object({
         maxPages: z.coerce.number().int().positive(),

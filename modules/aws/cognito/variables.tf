@@ -112,3 +112,9 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
+
+variable "invitation_only" {
+  type        = bool
+  default     = true
+  description = "Accounts are created by an administrator only; the public sign-up call is refused. The website and apps must be built with sign-up closed (VITE_SIGN_UP, signUp)."
+}

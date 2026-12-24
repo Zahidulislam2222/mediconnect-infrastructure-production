@@ -1,6 +1,6 @@
 // T8-80, 2026-12-12: read sites that used stored PHI ciphertext as if it were plain text. Names, dates of birth, phone
 // numbers and emails are field-encrypted at rest ("phi:" + ciphertext). Each site below must decrypt (or, where the
-// service holds no data key, hide) the value; none may answer or mail ciphertext. In-memory doubles only: decryptPHI
+// value cannot be read, hide) the value; none may answer or mail ciphertext. In-memory doubles only: decryptPHI
 // is replaced, DynamoDB is a fake, notifications are captured; no provider request is made.
 import './fixtures/no-cloud.mjs';
 import { test, mock, afterEach } from 'node:test';
@@ -128,12 +128,21 @@ test('demographics (d): ages come from the decrypted date of birth; an unreadabl
   assert.equal(failed.status, 503, 'every value unreadable: no false empty chart');
 });
 
-test('staff directory (f): the staff service has no data key, so an encrypted name is shown as null, never ciphertext', async () => {
+test('staff directory (f): encrypted names are read; one that cannot be read is null, never ciphertext, and hides no one else', async () => {
   reapplyAuditMocks();
   const rows = [
     { doctorId: 'd1', name: enc('Dr Encrypted'), specialization: 'Cardiology', verificationStatus: 'APPROVED' },
     { doctorId: 'd2', name: 'Dr Legacy Plain', verificationStatus: 'APPROVED' },
+    { doctorId: 'd3', name: 'phi:aes1:otherkey:broken', verificationStatus: 'APPROVED' },
+    { doctorId: 'd4', verificationStatus: 'PENDING' },
+    { doctorId: 'd5', name: enc(enc('Dr Twice')), verificationStatus: 'APPROVED' },
   ];
+  const regions = new Set();
+  mock.method(staffShared.kms, 'decryptPHI', async (fields, region) => {
+    regions.add(region);
+    if (Object.values(fields).some(value => value.includes('otherkey'))) return failingDecrypt();
+    return fakeDecrypt(fields);
+  });
   mock.method(staffShared.aws, 'getRegionalClient', () => ({ send: async command => {
     assert.equal(command.constructor.name, 'ScanCommand');
     return { Items: structuredClone(rows) };
@@ -142,7 +151,8 @@ test('staff directory (f): the staff service has no data key, so an encrypted na
   const response = await get(app);
   assert.equal(response.status, 200, response.text);
   const body = JSON.parse(response.text);
-  assert.deepEqual(body.staff.map(s => [s.id, s.name]), [['d1', null], ['d2', 'Dr Legacy Plain']]);
+  assert.deepEqual([...regions], ['US']);
+  assert.deepEqual(body.staff.map(s => [s.id, s.name]), [['d1', 'Dr Encrypted'], ['d2', 'Dr Legacy Plain'], ['d3', null], ['d4', null], ['d5', null]]);
   assert.doesNotMatch(response.text, /phi:/);
 });
 

@@ -27,7 +27,7 @@ locals {
     ]
   }
 
-  # Readers by design: data key -> patient, doctor, booking, communication, admin; signing key -> doctor only.
+  # Readers by design: data key -> patient, doctor, booking, communication, admin, staff (doctors' names); signing key -> doctor only.
   # Roles below could read keys they do not need (IAM simulator survey 2026-12-04) and receive a Deny. The two roles
   # without "mediconnect" in the name are MediConnect's (GitHub OIDC for this repository; AKS staging service account)
   # and hold AdministratorAccess (Phase 8 least-privilege finding). The eksctl node role name is generated; no EKS

@@ -23,6 +23,7 @@ async function scenario(run, { approved = false, analyticsAvailable = false, ide
   process.env.PRIVACY_EXECUTION_ENABLED = approved ? 'true' : 'false';
   const requestId = '00000000-0000-4000-8000-000000000001';
   let row = { patientId: 'test-patient', name: 'Synthetic Person', isIdentityVerified: true,
+    consent: { agreedToTerms: true, policyVersion: 'test-1', recordedAt: '2026-01-01T00:00:00.000Z', backendVerifiedIp: '192.0.2.7', sentByClient: 'synthetic' },
     ...(approved ? { erasure: { requestId, requestedAt, completed: [...completed], state: 'REVIEW_REQUIRED' },
       erasureApproval: { requestId, decision: 'APPROVED', reviewedAt, policyVersion: process.env.PRIVACY_POLICY_VERSION, retainedCategories: ['medical', 'financial', 'audit', 'consent'] } } : {}) };
   const commands = [];
@@ -109,14 +110,27 @@ test('HTTP approved erasure completes every stage before identity removal; repea
     const response = await fetch(`${h.base}/me`, { method: 'DELETE' });
     assert.equal(response.status, 200); assert.equal((await response.json()).status, 'ERASED_WITH_RETENTION');
     assert.equal(h.row().erasure.state, 'COMPLETED');
-    assert.equal(h.row().erasure.completed.length, 38); // T4-3 added 'chatbot'; T8-87 'connections-after-identity'; 2026-12-23 'subscription'
+    assert.equal(h.row().erasure.completed.length, 39); // 2026-12-24 'consent-ledger'; T4-3 added 'chatbot'; T8-87 'connections-after-identity'; 2026-12-23 'subscription'
     const last = h.commands.find(({ input }) => input.ExpressionAttributeValues?.[':status'] === 'ERASED_WITH_RETENTION').input.UpdateExpression;
     assert.match(last, /REMOVE suspendReason$/); // free text about the person, written by an administrator
+    const profile = h.commands.find(({ input }) => input.ExpressionAttributeValues?.[':status'] === 'ERASED_WITH_RETENTION').input;
+    assert.match(profile.UpdateExpression, /consent = :consent/); // the proof stays; the address and anything the client added do not
+    assert.deepEqual(profile.ExpressionAttributeValues[':consent'], { agreedToTerms: true, policyVersion: 'test-1', recordedAt: '2026-01-01T00:00:00.000Z' });
     assert.deepEqual(h.row().erasure.completed.slice(-4), ['completion-audit', 'identity', 'connections-after-identity', 'profile']);
     assert.equal(h.cognito.mock.callCount(), 1); assert.equal(h.ses.mock.callCount(), 0);
     const retry = await fetch(`${h.base}/me`, { method: 'DELETE' }); assert.equal(retry.status, 200);
     assert.equal(h.cognito.mock.callCount(), 1);
   }, { approved: true, analyticsAvailable: true });
+});
+test('HTTP erasure removes the address and the browser from every consent record and keeps the rest', async t => {
+  withSettings(t, { TABLE_CONSENT_LEDGER: 'test-consent-list' });
+  const consents = [{ patientId: 'test-patient', consentId: 'c1', ipAddress: '192.0.2.7', userAgent: 'synthetic' }, { patientId: 'test-patient', consentId: 'c2' }];
+  await scenario(async h => {
+    assert.equal((await fetch(`${h.base}/me`, { method: 'DELETE' })).status, 200);
+    const writes = h.commands.filter(({ constructor, input }) => constructor.name !== 'QueryCommand' && input.TableName === 'test-consent-list');
+    assert.deepEqual(writes.map(({ constructor, input }) => [constructor.name, input.Key, input.UpdateExpression]),
+      consents.map(({ patientId, consentId }) => ['UpdateCommand', { patientId, consentId }, 'REMOVE ipAddress, userAgent']));
+  }, { approved: true, analyticsAvailable: true, tableRows: { 'test-consent-list': consents } });
 });
 // Review of 9ec0cf7: scans were stored under patient/<id>/ in the imaging bucket, and erasure looked there for other folders only.
 // The two services are in two languages, so this reads the folders and the setting out of the imaging service's source.
@@ -332,7 +346,7 @@ test('HTTP erasure deletes only the subject connection rows, by index query and 
   await scenario(async h => {
     const response = await fetch(`${h.base}/me`, { method: 'DELETE' });
     assert.equal(response.status, 200);
-    assert.equal(h.row().erasure.completed.length, 38);
+    assert.equal(h.row().erasure.completed.length, 39);
     const calls = onConnections(h);
     assert.deepEqual(calls.map(command => command.constructor.name), ['QueryCommand', 'DeleteCommand', 'DeleteCommand', 'QueryCommand', 'DeleteCommand', 'DeleteCommand'],
       'chat stage and the pass after identity: one index query, one delete per connection row; no Scan, BatchWrite or ticket delete');

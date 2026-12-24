@@ -671,7 +671,8 @@ test('doctor erasure: personal data and FHIR identifiers wiped, rows anonymized 
   const doctor = rowsOf(LIVE.DYNAMO_TABLE_DOCTORS).find(row => row.doctorId === DOCTOR);
   Object.assign(doctor, { closureStatus: 'APPROVED_FOR_DELETION', email: 'doctor@example.test', licenseNumber: 'LIC-1',
     resource: { resourceType: 'Practitioner', id: DOCTOR, identifier: [{ value: 'LIC-1' }], telecom: [{ value: 'doctor@example.test' }] },
-    practitionerRole: { code: 'x' } });
+    practitionerRole: { code: 'x' },
+    consent: { agreedToTerms: true, policyVersion: 'test-1', recordedAt: '2026-01-01T00:00:00.000Z', backendVerifiedIp: '192.0.2.7', sentByClient: 'synthetic' } });
   rowsOf(LIVE.TABLE_MED_RECON).push({ reconId: 'recon-by-doctor', patientId: PATIENT, performedBy: DOCTOR });
   const server = app([['delete', '/doctors/:id', doctorController.deleteDoctor]]);
   const doctorWrites = [];
@@ -686,6 +687,7 @@ test('doctor erasure: personal data and FHIR identifiers wiped, rows anonymized 
   assert.equal(row.licenseNumber, null);
   assert.equal(row.practitionerRole, null);
   assert.equal(JSON.stringify(row.resource).includes('LIC-1') || JSON.stringify(row.resource).includes('example.test'), false, 'no identifier or telecom left');
+  assert.deepEqual(row.consent, { agreedToTerms: true, policyVersion: 'test-1', recordedAt: '2026-01-01T00:00:00.000Z' }, 'the proof of consent stays without the address');
   assert.equal(row.erasureIncompleteSteps.includes('IN_PROGRESS'), false, 'the running marker is replaced at the end');
   assert.ok(row.erasureIncompleteSteps.some(step => step.startsWith('BigQuery')), 'the unreachable analytics step is recorded');
   assert.equal(rowsOf(LIVE.TABLE_MED_RECON).find(candidate => candidate.reconId === 'recon-by-doctor').performedBy, 'ANONYMIZED');

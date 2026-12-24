@@ -16,7 +16,8 @@ import { writeAuditLog } from '../../../shared/audit';
 import { sendNotification } from '../../../shared/notifications';
 import { randomUUID } from 'crypto';
 import { setting } from '../../../shared/settings';
-import { isPhiCiphertext } from '../../../shared/kms-crypto';
+import { decryptPHI, isEncrypted, isPhiCiphertext } from '../../../shared/kms-crypto';
+import { safeError } from '../../../shared/logger';
 
 // ─── Configuration ──────────────────────────────────────────────────────
 const TABLE_SHIFTS = setting("TABLE_SHIFTS");
@@ -469,6 +470,20 @@ export const deleteAnnouncement = catchAsync(async (req: Request, res: Response)
 
 // ─── STAFF DIRECTORY ────────────────────────────────────────────────────
 
+/** Doctor names are encrypted at rest. One that cannot be read is no name (the page says so), never a string of ciphertext. */
+const readableName = async (name: unknown, region: string): Promise<string | null> => {
+    if (typeof name !== 'string' || !name) return null;
+    try {
+        const readable = (await decryptPHI({ name }, region)).name;
+        // Encrypted twice (seen in stored names before 2026-12-11), or a value without its marker.
+        if (isPhiCiphertext(readable) || isEncrypted(readable)) throw new Error('STILL_ENCRYPTED');
+        return readable;
+    } catch (error) {
+        safeError("[STAFF] A doctor's name could not be read", { region, reason: (error as Error).message });
+        return null;
+    }
+};
+
 export const getStaffDirectory = catchAsync(async (req: Request, res: Response) => {
     const region = extractRegion(req);
     const docClient = getRegionalClient(region);
@@ -481,14 +496,12 @@ export const getStaffDirectory = catchAsync(async (req: Request, res: Response) 
         Limit: 100,
     }));
 
-    const staff = (response.Items || []).map((doc: any) => ({
+    const staff = await Promise.all((response.Items || []).map(async (doc: any) => ({
         id: doc.doctorId,
-        // Doctor names are KMS-encrypted at rest and the staff service holds no data key (T8-80): ciphertext is shown as
-        // no name rather than as a string of encrypted text.
-        name: isPhiCiphertext(doc.name) ? null : doc.name,
+        name: await readableName(doc.name, region),
         department: doc.specialization || "General",
         status: doc.verificationStatus,
-    }));
+    })));
 
     res.json({ staff, count: staff.length });
 });
