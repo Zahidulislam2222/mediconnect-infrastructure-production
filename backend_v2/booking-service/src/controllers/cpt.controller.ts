@@ -13,7 +13,7 @@ const extractRegion = (req: Request): string => requestJurisdiction(req);
 
 // --- Built-in CPT Code Reference ---
 // AMA CPT license required for full database; these are commonly used codes
-// for a healthcare platform demo with accurate descriptions and fee ranges.
+// for a healthcare platform with accurate descriptions and fee ranges.
 
 interface CPTCode {
     code: string;

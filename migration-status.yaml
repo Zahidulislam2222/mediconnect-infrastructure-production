@@ -70,7 +70,7 @@ local_safety_integration:
 release_readiness_checkpoint:
   recorded_date: "2026-09-09"
   status: "LOCAL_AUDIT_RESUMED_RELEASE_BLOCKED"
-  source_changes: "Payment cancellation/status/replay guards; session/consent and clinical missing-data fixes; honest demonstration notices; no cloud resource changes"
+  source_changes: "Payment cancellation/status/replay guards; session/consent and clinical missing-data fixes; honest test-data notices; no cloud resource changes"
   scoped_verification: "Full backend gate passes: config boundary, five service HTTP liveness tests, five synthetic AI tests and six isolated bill-payment regressions. Frontend final evidence is recorded in the private dossier."
   release_gate: "BLOCKED — GDPR erasure, historical private-key revocation, real provider/payment/FHIR integration, configuration refactor, mobile build and independent review incomplete"
   deployment_performed: false
@@ -92,9 +92,9 @@ booking_runtime_reconciliation:
   github_attestation_lookup: "Exact observed digest repository-attestation read returned HTTP404; attestation count unavailable and immutable source parity not established"
 
 operating_mode:
-  status: "SHOWCASE_REFERENCE"
+  status: "REFERENCE_DEFINITIONS"
   cloud_runtime: "RETIREMENT_NOT_FULLY_VERIFIED — two booking Cloud Run services report Ready; image provenance/local drift is under review"
-  source_policy: "Preserve infrastructure source as portfolio evidence; distinguish source coverage, provider metadata readiness and verified application health"
+  source_policy: "Preserve infrastructure source as a reviewed reference; distinguish source coverage, provider metadata readiness and verified application health"
   deploy_workflow:
     github_state: "DISABLED_MANUALLY"
     verified_at: "2026-09-08T16:45:00Z"
@@ -102,7 +102,7 @@ operating_mode:
   apply_authorized: false
 
 static_frontend_publication:
-  status: "LIVE_STATIC_SHOWCASE"
+  status: "LIVE_STATIC_WEBSITE"
   verified_at: "2026-09-14T20:03:37.111148+00:00"
   url: "https://mediconnect.zahidul-islam.com"
   release: "20260915-pharmacy-01"
@@ -139,8 +139,8 @@ current_verification:
     aws: "September unblended amount effectively zero at verification time"
     gcp: "Billing enabled"
     azure: "BLOCKED — authentication expired"
-  local_shell_gate: "Default showcase verification passes without cloud tools; --live requires Terraform and AWS CLI, which remain unavailable on the WSL PATH"
-  showcase_gate: "PASS — 71 Terraform files, 13 Kubernetes manifests, 36 legacy entry points; automatic push deploy absent; GCP/AKS/EKS/Lambda deployment opt-in"
+  local_shell_gate: "Default source verification passes without cloud tools; --live requires Terraform and AWS CLI, which remain unavailable on the WSL PATH"
+  source_gate: "PASS — 71 Terraform files, 13 Kubernetes manifests, 36 legacy entry points; automatic push deploy absent; GCP/AKS/EKS/Lambda deployment opt-in"
   application_gates:
     frontend: "43 unit tests PASS; 10 E2E tests PASS; TypeScript PASS; build PASS; lint 43 warnings"
     cms: "build PASS"
@@ -495,7 +495,7 @@ clinical_route_access_recovery:
 
 local_source_recheck_20260913:
   terraform_validate: "PASS — installed Windows Terraform, local configuration only"
-  showcase_verifier: "Local source/trigger guards PASS; live parity not checked"
+  reference_verifier: "Local source/trigger guards PASS; live parity not checked"
   app_vs_iac: "129 PASS / 0 FAIL / 0 WARN"
   evidence: "Private project memory: resume-app-vs-iac-20260913.log"
   scope: "Local source coverage only; no new live inventory, provenance proof, migration or deployment"

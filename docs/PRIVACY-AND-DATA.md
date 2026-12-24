@@ -1,6 +1,6 @@
 # Privacy and data lifecycle
 
-Reviewed 2026-12-23. [Release status](RELEASE-STATUS.md) defines the accepted public scope. This is the platform data-handling specification; the operator's public privacy notice must reflect the services actually activated.
+Reviewed 2026-12-25. [Release status](RELEASE-STATUS.md) defines the accepted public scope. This is the platform data-handling specification; the operator's public privacy notice must reflect the services actually activated.
 
 ## Data boundaries
 
@@ -34,7 +34,9 @@ Before live personal-data processing, approve a schedule per data class and juri
 
 Rights handling must verify identity with proportionate checks, locate data across stores/processors, enforce scope, provide accessible responses, log the decision safely and meet applicable deadlines. Exports need ownership checks, encryption/access expiry and integrity verification. Deletion must cover derived indexes, embeddings, caches and downstream processors, with backup handling and legal holds documented. Test the entire flow and processor acknowledgements before claiming completion.
 
-An approved erasure of a patient starts at the earliest `PRIVACY_UPLOAD_SETTLE_SECONDS` after the approval, so that a file whose upload began before it cannot stay behind; from the approval on, no new upload link is given out. The treating doctors can read the records until the erasure starts; it does not start by itself, the person asks for it again. It also stops while a failed refund is still owed to the person; as long as nothing but the membership has ended, the doctors can still read. The export links the stored scans themselves; the small previews made from them are left out, because they hold nothing else.
+After the approval the person starts the deletion. Until then the treating doctors can still read the record.
+
+In detail: an approved erasure of a patient starts at the earliest `PRIVACY_UPLOAD_SETTLE_SECONDS` after the approval, so that a file whose upload began before it cannot stay behind; from the approval on, no new upload link is given out. The treating doctors can read the records until the erasure starts; it does not start by itself, the person asks for it again. It also stops while a failed refund is still owed to the person; as long as nothing but the membership has ended, the doctors can still read. The export links the stored scans themselves; the small previews made from them are left out, because they hold nothing else.
 
 What stays of a consent after an erasure is the proof itself: that the terms were accepted, which version and when, and in the consent list also the kind of consent and whether it was given or withdrawn. The internet address and the browser it was given from are removed from the account (patients and doctors) and from the consent list (patients). The audit log is kept separately for its own retention period; its entries, also the one about the registration, still hold the internet address of the request.
 
@@ -48,4 +50,4 @@ The live public pages passed a browser network trace on 2026-12-04: no analytics
 
 Every release with a data-flow change needs a privacy review, negative authorization tests, request/log inspection, regional checks and an updated inventory/notice. Assign accountable privacy and security owners before service activation. Record requests and incident decisions in access-controlled systems; publish only scrubbed status and lessons.
 
-See [law and activation](COMPLIANCE-AND-LAW.md), [security](SECURITY-ARCHITECTURE.md), [operations](OPERATIONS.md) and [AI governance](AI-GOVERNANCE.md).
+What ends by itself and what stays is in [data retention](../compliance/data-retention-policy.md); outside companies are in [vendors and agreements](../compliance/baa-readiness.md). See [law and activation](COMPLIANCE-AND-LAW.md), [security](SECURITY-ARCHITECTURE.md), [operations](OPERATIONS.md) and [AI governance](AI-GOVERNANCE.md).

@@ -14,7 +14,7 @@ This is a community open-source project: there is no bug bounty.
 
 ## Scope
 
-In scope: code and configuration in this repository and the public showcase at
+In scope: code and configuration in this repository and the public website at
 <https://mediconnect.zahidul-islam.com>.
 Out of scope: denial-of-service testing, social engineering, physical attacks, and third-party
 services (report those to the vendor).
@@ -27,6 +27,6 @@ Only the latest commit on the default branch is supported.
 
 ## How this project stays secure
 
-See the platform [security architecture](https://github.com/Zahidulislam2222/mediconnect-infrastructure-production/blob/main/docs/SECURITY-ARCHITECTURE.md). Every push and pull
-request runs secret scanning (Gitleaks, current files and full history), static analysis (Semgrep)
+See the platform [security architecture](https://github.com/Zahidulislam2222/mediconnect-infrastructure-production/blob/main/docs/SECURITY-ARCHITECTURE.md). Every pull request and every
+change of the main branch runs secret scanning (Gitleaks, current files and full history), static analysis (Semgrep)
 and Python security checks (Bandit).

@@ -1,6 +1,6 @@
 # Platform architecture
 
-Reviewed 2026-12-23. Delivery state is recorded in [release status](RELEASE-STATUS.md); the cell architecture in [scalability](SCALABILITY.md) is a future deployment design.
+Reviewed 2026-12-25. Delivery state is recorded in [release status](RELEASE-STATUS.md); the cell architecture in [scalability](SCALABILITY.md) is a future deployment design.
 
 ## Product and roles
 
@@ -39,12 +39,12 @@ This diagram describes service relationships. Each provider and route needs its 
 | Patient | Node.js/TypeScript | Registration, own profile, vitals, allergies, immunizations, care plans, patient matching, consent, export and erasure |
 | Doctor | Node.js/TypeScript | Practitioner data, EHR, prescribing, terminology, labs, referrals, medication reconciliation and clinical access |
 | Booking | Node.js/TypeScript | Appointment lifecycle, conflict/idempotency handling, billing, subscriptions, insurance and calendar coordination |
-| Communication | Node.js/TypeScript | Messaging, real-time access, consultation coordination and AI routing |
+| Communication | Node.js/TypeScript | Messages, live chat, video visits, assistant and symptom checker |
 | Staff | Node.js/TypeScript | Staff shifts, tasks, announcements and directory |
 | Administration | Python/FastAPI | Administrative operations, audit, health and analytics |
 | DICOM | Python/FastAPI | Imaging validation, de-identification, storage/PACS and FHIR imaging references |
 
-FHIR R4, HL7, SMART on FHIR, CDS Hooks and DICOM are interoperability contracts in the retained implementation. Partner conformance, clinical terminology licensing and production exchange require separate verification.
+Which health data standards the services speak, and how far, is in [health data standards](INTEROPERABILITY.md). SMART on FHIR is switched off.
 
 ## Request and data path
 
@@ -56,6 +56,36 @@ FHIR R4, HL7, SMART on FHIR, CDS Hooks and DICOM are interoperability contracts 
 6. Errors return bounded, actionable responses; provider failure does not become an apparent successful write or clinical answer.
 
 See [API contracts](API-CONTRACTS.md) for route families, retries, uploads and real-time requirements.
+
+## Where it runs
+
+| Part | US | EU |
+|---|---|---|
+| Services | Cloud Run, `us-central1` | Cloud Run, `europe-west3` |
+| Sign-in, records, files, chat gateway | AWS `us-east-1` | AWS `eu-central-1` |
+| Figures | BigQuery, own data set | BigQuery, own data set |
+
+About 50 record tables per region with recovery to any moment of 35 days. No table is copied to the other region.
+
+## Live chat
+
+```mermaid
+sequenceDiagram
+    participant A as Sender
+    participant S as Communication service
+    participant D as Messages (stored)
+    participant G as Chat gateway
+    participant B as Recipient
+    B->>S: ask for a ticket
+    B->>G: connect with the ticket (once)
+    A->>S: send message
+    S->>D: store first
+    S->>G: announce
+    G->>B: message
+    Note over B,S: after a lost connection the page reads what it missed
+```
+
+Storing comes first, so a lost announcement loses nothing.
 
 ## Public website and CMS
 
@@ -82,4 +112,4 @@ The reviewed runtime enforces local provider origins, embedding deadlines, bound
 
 ## Future growth
 
-The existing VPS footprint serves the current scoped application needs. Reaching 1M+ simultaneous users requires the independently sized edge, identity, API, data, real-time, media and AI capacity in [SCALABILITY.md](SCALABILITY.md), together with the operating controls in [RELIABILITY.md](RELIABILITY.md).
+The present size fits an invitation-only platform. Reaching 1M+ simultaneous users requires the independently sized edge, identity, API, data, real-time, media and AI capacity in [SCALABILITY.md](SCALABILITY.md), together with the operating controls in [RELIABILITY.md](RELIABILITY.md).

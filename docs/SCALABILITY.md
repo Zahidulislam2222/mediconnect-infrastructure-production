@@ -1,98 +1,96 @@
-# Capacity roadmap: 1,000,000+ simultaneous users
+# Capacity plan: 1,000,000+ simultaneous users
 
-Reviewed 2026-10-13 · Future engineering objective. Capacity is accepted only for a measured release, configuration, workload and failure envelope.
+Reviewed 2026-12-25. The design target is **more than one million people using MediConnect at the same moment**. This page shows the load that means, the design that carries it, what has to change from today and how each step is proven. The target is not reached and has not been tested; a number counts only after a measured test.
 
-## Define the workload
+## Where the platform stands
 
-The target is **at least one million concurrent users**, not one million accounts or monthly visitors. Define the observation interval, connected-session lifetime, active interactions and regional split before sizing infrastructure.
-
-| Measurement | Required definition |
-|---|---|
-| Registered accounts and monthly active users | Identity/storage/support demand; counted separately from concurrency |
-| Concurrent sessions | Open sessions at the same instant; include session duration and reconnect behavior |
-| Active API traffic | Endpoint mix, requests per session, read/write ratio, payload sizes and burst distribution |
-| Real-time traffic | Connections, messages per second, room size, fan-out and reconnect storms |
-| Media traffic | Consultation participants/minutes, bitrate and provider quotas |
-| AI traffic | Questions per second, retrieved context, generated tokens, queue depth and inference latency |
-| Regional/tenant distribution | US/EU split, large clinics, popular practitioners and skewed partition keys |
-
-A starting session allocation for planning is below. The shares total 100%; they must be replaced or confirmed using measured demand. A user's primary activity category is counted once, while secondary API/media actions are measured separately.
-
-| Primary session activity | Planning share | Principal capacity |
+| | Today | Target |
 |---|---|---|
-| Public content and discovery | 60% | CDN requests, cache misses and CMS publication refresh |
-| Authenticated dashboards and own records | 25% | Identity refresh, authorized API reads and regional data |
-| Messaging/waiting room | 7% | Long-lived connections and message fan-out |
-| Appointment/billing actions | 4% | Transactional writes, conflicts and provider events |
-| Consultation | 3% | Media participants and connection establishment |
-| Knowledge assistance | 1% | Bounded retrieval/inference workers and queues |
+| Running copies of a service | One at most per version and region, none when idle | Hundreds, spread over zones and cells |
+| Requests one copy handles at once | Limit 80 | Measured per service |
+| Regions | US and EU, separate accounts and data | The same, each split into independent cells |
+| Traffic so far | 4,751 requests in 28 days, mostly release checks; the peak was not measured | 100,000 requests per second and 150,000 with reserve |
+| Load test at scale | None | Five stages, below |
 
-## Demand arithmetic
+Two choices already made carry over: services keep no user state between requests, and US and EU data never share a database. The small limits are deliberate: they cap the cost of an invitation-only platform.
 
-For each endpoint family, derive request demand from active users and interaction frequency. Convert public edge traffic to origin demand using measured cache behavior; never cache authenticated health data in a shared public cache.
+## The load behind the number
 
-`requests/second = active users × requests per user per minute ÷ 60`
+Planning values, to be replaced by measured ones. Each person counts once, by main activity.
 
-`in-flight operations = arrival rate × mean operation time`
+| Activity | Share | People at 1,000,000 | What it needs |
+|---|---|---|---|
+| Public pages and articles | 60% | 600,000 | Content network close to the reader |
+| Own records and dashboards | 25% | 250,000 | Sign-in checks, regional reads |
+| Chat and waiting room | 7% | 70,000 | Open connections, message delivery |
+| Booking and payment | 4% | 40,000 | Safe writes, no double booking |
+| Video visit | 3% | 30,000 | 15,000 calls of two people on a media network |
+| Assistant | 1% | 10,000 | Queue and model capacity |
 
-The checked-in [capacity input](../architecture/capacity-plan.example.json) is a separate API demand envelope: 1,000,000 users at six requests/minute gives 100,000 requests/second; its 1.5 headroom factor gives 150,000. Session mix and per-service request fractions are different quantities and must not be substituted for one another.
+| Arithmetic | Result |
+|---|---|
+| 1,000,000 people × 6 requests a minute ÷ 60 | 100,000 requests per second |
+| with 50% reserve | 150,000 requests per second |
+| at 80% reads and 20% writes | 80,000 reads and 20,000 writes per second |
+| if that load lasted a full day | 8.64 billion requests |
+| Lowest number of storage partitions for 20,000 one-unit writes at 1,000 per partition | 20, only if keys spread evenly |
+| 15,000 calls, 2 people, 1.5 Mbit/s each way | 45 Gbit/s into the media network |
+
+`requests per second = active people × requests per person per minute ÷ 60` and `requests in progress = arrival rate × average duration`. The [calculator](../architecture/capacity-plan.example.json) does the split per service:
 
 ```bash
 node scripts/capacity-plan.mjs architecture/capacity-plan.example.json
 ```
 
-The offline calculator exits with status 2 while per-replica throughput is missing, leaves replica estimates unset and provisions no resources. Supply measured sustainable throughput at the required latency/error budget before using replica arithmetic. A calculated replica count alone does not prove capacity.
+It leaves the number of copies open until a measured value per copy is entered.
 
-## Target deployment: regional cells
+## The design: cells
 
 ```mermaid
 flowchart TD
-    Edge[CDN / WAF / public content] --> Router[Region and cell routing]
-    Router --> US[US data plane]
-    Router --> EU[EU data plane]
-    US --> USC[Independent US cells]
-    EU --> EUC[Independent EU cells]
-    USC --> USD[US stores / queues / caches / audit]
-    EUC --> EUD[EU stores / queues / caches / audit]
+    People[People] --> Edge[Content network and firewall]
+    Edge --> Router[Region and cell routing]
+    Router --> US1[US cell 1]
+    Router --> US2[US cell 2 ... n]
+    Router --> EU1[EU cell 1]
+    Router --> EU2[EU cell 2 ... n]
+    US1 --> USD[US data, queues, cache, audit]
+    US2 --> USD2[Own data, queues, cache, audit]
+    EU1 --> EUD[EU data, queues, cache, audit]
+    EU2 --> EUD2[Own data, queues, cache, audit]
 ```
 
-Each cell has an explicitly measured maximum workload and contains bounded API, worker, connection, cache and queue capacity. Account/tenant placement is stable inside its authorized region. Expansion adds tested cells and reserves enough capacity for a cell or zone failure; it does not depend on a universal users-per-cell assumption.
+A cell is a complete copy of the platform for a fixed group of clinics. A fault stays inside its cell, and growth means adding a tested cell. As a planning size, a cell for 100,000 simultaneous people handles 10,000 requests per second and 15,000 at its peak: ten cells plus two spare ones for the target. The real size comes from stage 4 below. A person's cell never changes the data region.
 
-Cell routing, quotas, orchestration and multi-zone failure behavior are future operating work. The current isolated VPS knowledge footprint is not the million-user serving tier.
+## What changes in the code and platform
 
-## Scale each layer
-
-| Layer | Required design | Validation and limiting metric |
+| Area | Today | Needed before growth |
 |---|---|---|
-| Edge/content | Cache public immutable assets; bounded publication invalidation and origin protection | Hit ratio, origin RPS, cache stampedes, invalidation lag and regional user latency |
-| Identity | Local JWT verification with bounded key caching; distinct sign-in/refresh quotas | Sign-in bursts, refresh synchronization, key rotation, revocation and provider limits |
-| API | Stateless workers, bounded connection pools, horizontal scaling and admission control | Sustainable per-replica RPS at p95/p99 latency, CPU/memory, bootstrap and dependency limits |
-| Real-time | Dedicated connection workers, drain/reconnect controls and tenant-aware fan-out | Connections/worker, messages/second, memory/connection and reconnect storms |
-| Transactional data | High-cardinality ownership/region keys, conditional writes and paginated access | Item size/consistency cost, hot keys, conflict rates, throttling and lock contention |
-| Cache/search | Tenant/region-safe keys, coalesced fills, expiry jitter and searchable indexes | Hit ratio, stale reads, eviction, index freshness and privacy isolation |
-| Background work | Durable queues, idempotent consumers, bounded retries and dead-letter handling | Oldest queue age, lag, duplicate processing, retry storms and recovery throughput |
-| Payments | Provider idempotency, signed/replay-safe events, reconciliation and controlled refunds | Sandbox lost-reply/duplicate/reordered-event tests and provider request quotas |
-| Files/imaging | Authorized direct upload, quarantine/scanning and asynchronous processing | Size limits, upload rates, object access, scan backlog and malware/de-identification gates |
-| Video | Separate approved media plane and short-lived authorized join grants | Participant concurrency, reconnects, regional handling, bandwidth and participant-minute cost |
-| Knowledge/AI | Independent retrieval/inference workers, bounded queues and per-tenant fairness | Context/token budgets, model memory, throughput/latency, grounding, refusal and queue saturation |
+| Copies | One at most, none when idle | At least two in different zones, automatic growth, warm start |
+| Request limits | Counted in each copy unless a shared store is set | Shared store for all copies |
+| Unusual-access counter | In the memory of one copy | Shared store and delivered alerts |
+| Large reports, bulk export, duplicate search | Read whole tables; for small data only | Background jobs with an index and a result file |
+| Chat connections | One gateway per region | Per cell, with controlled reconnects after a fault |
+| Keys for busy doctors and clinics | One key per doctor | Spread keys, tested with uneven load |
+| Public pages | One server | Content network with several locations |
+| Assistant | Daily spending limit for all | Queue, limit per clinic, second provider under contract |
+| Events between services | Direct writes; an event stream is present and off | Queue with repeat, order and dead-letter handling |
+| Database copies | One region per person, point-in-time recovery | The same per cell, plus tested restore times |
 
-Use [official DynamoDB partition guidance](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html) when sizing data access; item size and consistency change capacity consumption. Do not translate capacity units directly into arbitrary application request rates.
+## Proof in five stages
 
-## Progressive proof
+| Stage | Simultaneous people | What is tested | Passed when |
+|---|---|---|---|
+| 1 | One service at a time | Requests per copy, memory, speed | Repeatable numbers entered in the calculator |
+| 2 | 1,000 | All journeys with synthetic people | Right person, right region, no double booking or payment |
+| 3 | 10,000 | Sign-in waves, busy doctors, reconnects | Targets held, limits of vendors known |
+| 4 | 100,000 | One full cell, loss of a zone | Size of a cell measured, safe release and return |
+| 5 | 1,000,000+ | Several cells for at least four hours, then loss of a cell, the cache, the assistant | Targets held, stable memory, no lost or repeated payment, cost recorded |
 
-| Milestone | Exercise | Acceptance |
-|---|---|---|
-| Service baseline | Each endpoint and background worker under controlled concurrency | Repeatable throughput, p95/p99, memory/CPU, validation and privacy results |
-| 1,000 concurrent | Full journey mix with controlled data | Auth/ownership/region correctness, no duplicate mutations and bounded queues |
-| 10,000 concurrent | Identity refresh, connections and skewed practitioner demand | SLOs held; throttling, dependency quotas and admission behavior verified |
-| 100,000 concurrent | Complete regional cell and cell-router expansion | Measured cell limit, no cross-tenant/region access and safe canary/rollback |
-| 1,000,000+ concurrent | Multiple cells and independent load generators; at least four-hour soak | Journey SLOs, stable memory, bounded lag, no lost/duplicate transactions and recorded cost |
-| Failure envelope | Zone/cell/cache/identity/media/AI loss at target demand | Critical journeys protected, regional handling preserved and recovery objectives met |
+Speed targets for ordinary requests are 300 ms for 95% and 800 ms for 99% of them. Journey targets are in [reliability](RELIABILITY.md).
 
-Planning latency objectives for API benchmarks are p95 below 300 ms and p99 below 800 ms for endpoints whose workload permits them; journey-specific objectives in [reliability](RELIABILITY.md) govern actual acceptance. Record payload distribution and provider latency rather than hiding slow journeys inside an aggregate.
+## Cost and approval
 
-## Cost, quotas and operating ownership
+Each stage has a priced plan first: compute, storage, transfer, sign-in, media minutes, messages, assistant, monitoring and the load generators, from current price lists. A spending limit and a stop procedure exist before the test starts, and the owner approves it in writing. This page approves nothing. The factors are in [cost and capacity](COST-AND-CAPACITY.md).
 
-Before provisioning or a large load test, produce a priced plan from current provider pricing and verified account allowances. Include compute, storage, transfer, identity, media, notifications, AI, observability and the load generators. Set hard budgets and a stop procedure, obtain explicit approval, and test the generator's own capacity.
-
-No quota increase, paid inference, scale-out deployment or cloud creation is authorized by this document. Prioritize correctness and recovery before higher traffic. See the [roadmap](ROADMAP.md) and [AWS scalability testing guidance](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel_testing_resiliency_test_non_functional.html).
+Sources: [DynamoDB partition design](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html) · [AWS cell-based architecture](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/reducing-scope-of-impact-with-cell-based-architecture.html) · [roadmap](ROADMAP.md)

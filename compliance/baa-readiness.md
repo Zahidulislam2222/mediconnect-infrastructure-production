@@ -1,61 +1,36 @@
-# Business Associate Agreement (BAA) Readiness
+# Vendors and agreements
 
-> ⚠️ *Status note 2026-09-24: “IMPLEMENTED” below means present in source code, not verified in operation. No Business Associate Agreements have been signed. The subprocessor list reflects the retained multi-cloud design. Current position: [docs/COMPLIANCE-AND-LAW.md](../docs/COMPLIANCE-AND-LAW.md).*
+Reviewed 2026-12-25. Every outside company the code can call, what it receives, and the agreement needed before real health data. **No business associate or data processing agreement has been signed for health data.** Until then only synthetic data may be used.
 
-## HIPAA §164.502(e) — Business Associate Contracts
+The role of the operator (covered entity, business associate, controller or processor) is a legal decision for each contract. In the usual case a clinic is the responsible party and the platform company works for it.
 
-### Covered Entity Obligations
-MediConnect acts as a **Business Associate** processing PHI on behalf of Covered Entities (healthcare providers).
+| Vendor or service | Used for | What it receives | Place | State | Agreement before real data |
+| --- | --- | --- | --- | --- | --- |
+| Amazon Web Services | Sign-in, records, files, messages, queues, identity photos, diploma text | Health and account data, encrypted in storage | US accounts in the US, EU accounts in the EU | In use, US and EU regions | US: business associate agreement. EU: processing terms |
+| Amazon Chime SDK | Video visits | Live audio and video; a recording only with consent | US calls in the US, EU calls in the EU | In use | Covered service check in the AWS agreement |
+| Google Cloud | Runs the services; figures for the dashboards | Requests in transit; figures with replaced patient numbers | US accounts in the US, EU accounts in the EU | In use, US and EU regions | US: business associate agreement. EU: processing terms |
+| Stripe | Card payments and plans | Payment data typed at Stripe; reference numbers from us | Decided by Stripe; not fixed to a region by us | In use, test mode only | Processing terms; keep health details out of descriptions |
+| Anthropic, with OpenRouter as the backup | Assistant, symptom checker, visit summary, picture description | Typed text after removal of recognised personal details; pictures for the description function | Not fixed to a region yet, so assume outside the EU | In use for synthetic data | Agreement that covers health data, no training use, region. OpenRouter must be off without one |
+| Google Calendar | A doctor's own calendar, if connected | Patient name, reason and time of a visit | Decided by Google | Optional per doctor | Agreement, or leave the names out |
+| CMS Blue Button | A patient's own Medicare data | The patient's permission | US | Code present, not set up | CMS production approval |
+| RxNorm, NDC, NPI, SNOMED CT browser, ICD-11 | Looking up medicines, codes and clinicians | Search words, no patient | US and international registers | In use | Licence check for SNOMED CT |
+| Imaging archive (PACS) | Copy of a scan | Cleaned scan | Chosen by its operator | Off unless a server is set | Depends on who runs it |
 
-### Technical Safeguards Implemented
+## What the platform does for the agreements
 
-| Requirement | Implementation | Status |
-|------------|---------------|--------|
-| PHI Encryption at Rest | AES-256-GCM field encryption (`encryptPHI`/`decryptPHI`) with `phi:aes1:` prefix; data key in an SSM SecureString (aws/ssm key); an IAM Deny keeps non-PHI MediConnect roles from reading it (administrators excepted); no key-rotation procedure yet; legacy `phi:kms:` values still decrypt | IMPLEMENTED (code; live deploy pending) |
-| PHI Encryption in Transit | TLS 1.2+ enforced via Helmet HSTS, CSP headers | IMPLEMENTED |
-| Access Controls | Cognito JWT auth, role-based access (patient/doctor/admin/staff) | IMPLEMENTED |
-| Audit Controls | FHIR AuditEvent format, 7-year TTL, immutable DynamoDB logs | IMPLEMENTED |
-| Breach Notification | Automated detection (50 PHI ops/5min threshold), 9 security event types, SNS alerting | IMPLEMENTED |
-| Minimum Necessary | Per-endpoint rate limiting, role-based data filtering | IMPLEMENTED |
-| De-identification | HIPAA Safe Harbor (DICOM PS3.15 Annex E), SHA-256 pseudonymization in analytics | IMPLEMENTED |
-| Emergency Access | Break-glass override with 6 reason codes, time-limited (120min max), full audit trail | IMPLEMENTED |
-| Session Management | 15-minute inactivity timeout, auto-logout, tab-blur protection | IMPLEMENTED |
-| PII Masking in Logs | Winston PII masking (email, SSN, phone, passwords, base64), Python SafeFormatter | IMPLEMENTED |
+| Requirement | Implementation | Limit to know |
+|---|---|---|
+| Encryption in storage | Storage encryption by the cloud, plus AES-256-GCM on names, birth dates, contact data, chat text and connected-account tokens | One active data key; changing the key is not built yet |
+| Encryption on the way | HTTPS only | |
+| Access control | Sign-in with a second factor, roles, ownership and care relationship | |
+| Audit records | Who, whom, what and when, kept for 7 years in most services | The administration service writes a simpler record without an end date; write-once storage is on the roadmap |
+| Unusual access | More than about 50 record actions by one person in 5 minutes raise an event | Counted in each running copy; delivery of the alert to a person has not been proven |
+| Emergency access | Reason required, 60 minutes by default and 120 at most, recorded | Opens only the list of scans |
+| Return and deletion | Export for the patient, reviewed erasure | See [retention](data-retention-policy.md) for what stays |
+| Private log lines | Contact data, identity numbers, tokens and secrets are masked | Access lines hold the user number and network address |
 
-### Data Stores with PHI
+## Clauses the operator needs
 
-| Store | Encryption | Access Control | Audit Logged |
-|-------|-----------|---------------|-------------|
-| DynamoDB (27 tables) | AWS managed encryption + AES-256-GCM field-level | IAM roles per service | Yes (writeAuditLog) |
-| S3 (7 bucket families) | AES-256 ServerSideEncryption | IAM + bucket policies | Yes |
-| BigQuery Analytics | Google-managed encryption | Service account + WIF | Yes (pseudonymized IDs) |
-| Redis (session cache) | In-transit TLS | VPC-internal only | No (ephemeral, no PHI) |
+Permitted uses, safeguards, subcontractors, reporting times, help with access and deletion requests, return or destruction at the end, inspection, storage regions, support access from other countries, and no use of data for training models.
 
-### Subprocessor List
-
-| Subprocessor | Purpose | PHI Access | BAA Required |
-|-------------|---------|-----------|-------------|
-| AWS | Infrastructure, DynamoDB, S3, KMS, Cognito, Lambda | Yes | Yes (AWS BAA) |
-| GCP | BigQuery analytics, Cloud Run | Pseudonymized only | Yes (GCP BAA) |
-| Anthropic (first choice), OpenRouter (backup) | Answers of the assistant, result of the symptom checker | Text a person typed, after pattern-based removal of personal details; details can remain | Yes. Not in place: synthetic data only until it is |
-| Azure | Backup infrastructure (AKS) | During failover only | Yes (Azure BAA) |
-| Stripe | Payment processing | No PHI (billing only) | No (PCI DSS instead) |
-| Orthanc (self-hosted) | DICOM PACS | Yes (medical images) | Self-hosted, no BAA needed |
-
-### Incident Response
-
-- **Breach Detection**: Automated via `breach-detection.ts` (Node.js) and `breach_detection.py` (Python)
-- **Alert Channel**: SNS → configured email/SMS endpoints
-- **Response Time**: Automated detection < 5 minutes, human review SLA per BAA terms
-- **72-hour Notification**: GDPR Art 33 compliance (EU users)
-
-### BAA Template Provisions Required
-
-1. Permitted uses and disclosures of PHI
-2. Safeguards obligation (technical, administrative, physical)
-3. Reporting obligations for unauthorized use/disclosure
-4. Subcontractor requirements (flow-down)
-5. Individual rights access (supported via FHIR $export)
-6. Return/destruction of PHI on termination (supported via GDPR erasure cascade)
-7. HHS audit cooperation
-8. Breach notification procedures
+Related: [law](../docs/COMPLIANCE-AND-LAW.md), [privacy](../docs/PRIVACY-AND-DATA.md), [incident procedure](incident-and-breach-response.md).

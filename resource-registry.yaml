@@ -15,7 +15,7 @@
 #   ORPHANED    = In Terraform but confirmed unused
 #   CODE_READY  = Terraform code written but not yet applied
 # Registry status describes source coverage, not current cloud existence. The owner intentionally
-# retired costly cloud resources; retained entries are portfolio/showcase evidence unless a fresh
+# retired costly cloud resources; retained entries are reference definitions unless a fresh
 # native inventory proves them live.
 # ============================================================================
 
@@ -39,7 +39,7 @@ operations_continuation_20260928:
   deployed: false
   paid_calls: 0
 
-operating_mode: "SHOWCASE_REFERENCE; exact owner-approved Phase2 tables/policy and two booking releases verified; other infrastructure retirement and real clinical/provider readiness remain unestablished"
+operating_mode: "REFERENCE_DEFINITIONS; exact owner-approved Phase2 tables/policy and two booking releases verified; other infrastructure retirement and real clinical/provider readiness remain unestablished"
 booking_provenance_verification:
   recorded_date: "2026-09-11"
   inventory: "GCP Cloud Asset Inventory770; billing read succeeded; two known booking services confirmed"
@@ -1182,7 +1182,7 @@ clinical_route_access_recovery:
 
 local_source_recheck_20260913:
   terraform_validate: "PASS — installed Windows Terraform, local configuration only"
-  showcase_verifier: "Local source/trigger guards PASS; live parity not checked"
+  reference_verifier: "Local source/trigger guards PASS; live parity not checked"
   app_vs_iac: "129 PASS / 0 FAIL / 0 WARN"
   evidence: "Private project memory: resume-app-vs-iac-20260913.log"
   scope: "Local source coverage only; no new live inventory, provenance proof, migration or deployment"

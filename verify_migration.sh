@@ -1,8 +1,8 @@
 #!/bin/bash
 # ============================================================================
-# verify_migration.sh — Showcase/Live Migration Verification Gate
+# verify_migration.sh — Source/Live Migration Verification Gate
 # ============================================================================
-# Default mode verifies that intentionally retired showcase infrastructure is
+# Default mode verifies that intentionally retired infrastructure is
 # preserved and inert. Pass --live to run the original three-cloud state and
 # runtime checks when live infrastructure has been explicitly reactivated.
 #
@@ -27,22 +27,22 @@ if [ "${1:-}" != "" ] && [ "${1:-}" != "--live" ]; then
   exit 2
 fi
 
-OPERATING_MODE=$(awk -F': ' '/^  status: "SHOWCASE_REFERENCE"/ {gsub(/"/, "", $2); print $2; exit}' "$SCRIPT_DIR/migration-status.yaml" | tr -d '\r')
+OPERATING_MODE=$(awk -F': ' '/^  status: "REFERENCE_DEFINITIONS"/ {gsub(/"/, "", $2); print $2; exit}' "$SCRIPT_DIR/migration-status.yaml" | tr -d '\r')
 
-if [ "${1:-}" != "--live" ] && [ "$OPERATING_MODE" = "SHOWCASE_REFERENCE" ]; then
+if [ "${1:-}" != "--live" ] && [ "$OPERATING_MODE" = "REFERENCE_DEFINITIONS" ]; then
   FAILURES=0
   echo ""
   echo -e "${BOLD}============================================================================${NC}"
-  echo -e "${BOLD}  MediConnect Retired-Cloud Showcase — Verification Report${NC}"
+  echo -e "${BOLD}  MediConnect Reference Infrastructure — Verification Report${NC}"
   echo -e "${BOLD}============================================================================${NC}"
   echo ""
-  echo "  Live cloud parity: SKIPPED — costly cloud runtime is intentionally retired."
+  echo "  Live cloud parity: SKIPPED — the Kubernetes and Lambda reference runtime is switched off."
   echo "  Use --live only after the owner deliberately reactivates cloud infrastructure."
   echo ""
 
   REQUIRED_PATHS=(
     ".github/workflows/deploy.yml"
-    "SHOWCASE-STATUS.md"
+    "INFRASTRUCTURE-STATUS.md"
     "environments/prod"
     "backend_v2/k8s"
     "legacy_lambdas"
@@ -102,10 +102,10 @@ if [ "${1:-}" != "--live" ] && [ "$OPERATING_MODE" = "SHOWCASE_REFERENCE" ]; the
 
   echo ""
   if [ "$FAILURES" -eq 0 ]; then
-    echo -e "${GREEN}${BOLD}SHOWCASE VERIFICATION: PASS — source retained and cloud deployment inert${NC}"
+    echo -e "${GREEN}${BOLD}REFERENCE VERIFICATION: PASS — source retained and cloud deployment inert${NC}"
     exit 0
   fi
-  echo -e "${RED}${BOLD}SHOWCASE VERIFICATION: FAIL — ${FAILURES} safeguard(s) missing${NC}"
+  echo -e "${RED}${BOLD}REFERENCE VERIFICATION: FAIL — ${FAILURES} safeguard(s) missing${NC}"
   exit 1
 fi
 

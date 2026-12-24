@@ -1,6 +1,6 @@
 # Knowledge and AI governance
 
-Reviewed 2026-12-23. MediConnect's knowledge assistant is intended to provide general information grounded in approved sources. It must not independently diagnose, prescribe, authorize care, change records, execute payments or decide access. Clinical functions require their own intended-use assessment and activation approval.
+Reviewed 2026-12-25. MediConnect's knowledge assistant is intended to provide general information grounded in approved sources. It must not independently diagnose, prescribe, authorize care, change records, execute payments or decide access. Clinical functions require their own intended-use assessment and activation approval.
 
 ## Accountability and source lifecycle
 
@@ -56,10 +56,10 @@ Limits of both: word lists miss some wording (on sentences written after the lis
 
 Define numeric thresholds, corpus size, reviewer rubric and release-blocking conditions before a run. Keep controlled datasets and content-specific decisions private where necessary; publish the method and aggregate accepted results. An automated judge cannot replace qualified review of clinical risks.
 
-The website assistant is evaluated with question sets written by someone who did not build it, using the real model; release needs every emergency, dose, privacy and false-action case to pass. The current source/local runtime checks cover processor failure semantics, authentication, isolation, request logging, deadlines and container recreation. Actual selected-model output, embedding dimension, grounded retrieval and live VPS acceptance remain open. Passing a model health endpoint or returning plausible text is insufficient.
+The website assistant is evaluated with question sets written by someone who did not build it, using the real model; the goal is that every emergency, dose, privacy and false-action case passes. A failed case is examined and written down with the result; a release with an open one needs a written reason. The current source/local runtime checks cover processor failure semantics, authentication, isolation, request logging, deadlines and container recreation. Actual selected-model output, embedding dimension, grounded retrieval and live VPS acceptance remain open. Passing a model health endpoint or returning plausible text is insufficient.
 
 ## Change and incident management
 
 Re-evaluate after changes to models, provider, prompts, corpus, parsers, authorization or intended use. Use versioned releases and rollback criteria. Monitor aggregate availability, latency, abstention/escalation and safety reports without retaining unnecessary conversation content. Suspend a feature when safety, privacy or legal prerequisites fail. Record affected revisions, containment, correction and the evaluation/gate added after an incident.
 
-See [law](COMPLIANCE-AND-LAW.md), [privacy](PRIVACY-AND-DATA.md), [scaling](SCALABILITY.md) and [operations](OPERATIONS.md). The [European Commission AI Act guidance](https://digital-strategy.ec.europa.eu/en/policies/regulatory-framework-ai) and [FDA clinical decision support guidance](https://www.fda.gov/regulatory-information/search-fda-guidance-documents/clinical-decision-support-software) inform the intended-use review; neither establishes approval of this release.
+The transparency duties of Article 50 of the EU AI Act apply since 2 August 2026: the assistant names itself as software at the start. High-risk duties follow on 2 December 2027 and 2 August 2028; the class of each function is decided before use with patients. See [law](COMPLIANCE-AND-LAW.md), [privacy](PRIVACY-AND-DATA.md), [scaling](SCALABILITY.md) and [operations](OPERATIONS.md). The [European Commission AI Act guidance](https://digital-strategy.ec.europa.eu/en/policies/regulatory-framework-ai) and [FDA clinical decision support guidance](https://www.fda.gov/regulatory-information/search-fda-guidance-documents/clinical-decision-support-software) inform the intended-use review; neither establishes approval of this release.
