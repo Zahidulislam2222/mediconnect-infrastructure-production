@@ -8,7 +8,7 @@ Read from the hosting platforms on 2026-12-24 unless a date is given.
 
 | Component | Version in service | Still open |
 |---|---|---|
-| Public website (showcase, no sign-in by design) | [`ccafd19`](https://github.com/Zahidulislam2222/mediconnect-hub/commit/ccafd19cc6c16526290b4207f4aaecb2d3dee681), released 2026-12-06 | Newer reviewed work is waiting for a release |
+| Public website (showcase, no sign-in by design) | [`f001270`](https://github.com/Zahidulislam2222/mediconnect-hub/commit/f0012701e36ff7596f2f3de49ecfb982a6cbc98d), 2026-12-24 | The signed-in version is tested locally and is not a public site |
 | All seven backend services (booking, patient, doctor, admin, communication, staff, imaging), US and EU | [`d140037`](https://github.com/Zahidulislam2222/mediconnect-infrastructure-production/commit/d1400377de27e9b89125b4a01eae91bb72aa2d89), 2026-12-24 | Signed-in checks on this version; a complete erasure on the live system; payments run in the provider's test mode only |
 | Content system | [`a441ef7`](https://github.com/Zahidulislam2222/mediconnect-cms/commit/a441ef7ab2998375bf6bb65ea288263be4ace0b4), 2026-10-13 record | Framework upgrade and backup procedure rehearsed locally, not run on the server; two legacy cover images are missing |
 | Knowledge service (retrieval) | Runs locally | No live deployment |
