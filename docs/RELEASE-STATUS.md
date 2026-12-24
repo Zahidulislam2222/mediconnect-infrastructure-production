@@ -9,11 +9,12 @@ Read from the hosting platforms on 2026-12-24 unless a date is given.
 | Component | Version in service | Still open |
 |---|---|---|
 | Public website (showcase, no sign-in by design) | [`40cd8dc`](https://github.com/Zahidulislam2222/mediconnect-hub/commit/40cd8dc5c5bd317ed25a843cccba43f8e2b1caf0), 2026-12-24 | The signed-in version is tested locally and is not a public site |
-| All seven backend services (booking, patient, doctor, admin, communication, staff, imaging), US and EU | [`00b4167`](https://github.com/Zahidulislam2222/mediconnect-infrastructure-production/commit/00b4167), 2026-12-24 | Booking and doctor journeys in the EU; an erasure in the EU and of an account with visits, payments and files; live chat push (the gateway needs a change, the call chat asks every 15 seconds instead); payments run in the provider's test mode only |
+| Backend services, US and EU | Patient, doctor and communication [`7fdaeba`](https://github.com/Zahidulislam2222/mediconnect-infrastructure-production/commit/7fdaeba), staff [`2022ea2`](https://github.com/Zahidulislam2222/mediconnect-infrastructure-production/commit/2022ea2), booking, admin and imaging [`00b4167`](https://github.com/Zahidulislam2222/mediconnect-infrastructure-production/commit/00b4167), all 2026-12-24 | Booking, doctor journeys and a chat between two accounts in the EU (its test accounts have not done the photo ID check); an erasure in the EU and of an account with visits, payments and files; payments run in the provider's test mode only |
+| Chat gateway and its two functions, US and EU | `7fdaeba`, 2026-12-24 | Rows of connections from before this release have no end date the table reads; a push to one removes it |
 | Content system | [`a441ef7`](https://github.com/Zahidulislam2222/mediconnect-cms/commit/a441ef7ab2998375bf6bb65ea288263be4ace0b4), 2026-10-13 record | Framework upgrade and backup procedure rehearsed locally, not run on the server; two legacy cover images are missing |
 | Knowledge service (retrieval) | Runs locally | No live deployment |
-| Android and iOS apps | Source on the main branch | No store release and no acceptance on real devices |
-| Windows app | Source; built, installed and driven by automated tests | Not signed and not published; printing, the real camera question and card payments with 3-D Secure not checked in the app |
+| Android and iOS apps | Downloads on the [release page](https://github.com/Zahidulislam2222/mediconnect-hub/releases) of the website repository: Android installed by hand, iOS for Apple's simulator only | No store release and no acceptance on real devices |
+| Windows app | Installer on the same release page | Not signed; printing, the real camera question and card payments with 3-D Secure not checked in the app |
 
 ## Phase acceptance
 
@@ -29,9 +30,16 @@ Read from the hosting platforms on 2026-12-24 unless a date is given.
 | 6. Assistant and symptom checker | Current version live since 2026-12-24 and reviewed. On 150 questions it had not seen, 136 answers passed the automatic grading, including all 48 on emergencies and self-harm (2026-12-23) | Live check, clinical review of the emergency texts before real patients |
 | 7. Integrated journeys | Tested on a local copy of the whole platform with synthetic accounts (that tooling is kept by the maintainer, not in this repository) | The same journeys on the released version |
 | 8. Security, recovery and handover | In progress | Off-server restore, alert delivery, handover review |
-| 9. Android app | Built | Remaining keyboard tests, device acceptance, signing |
-| 10. iOS app | Built; unit and interface tests passed on simulators for both regions | Device acceptance, signing |
-| 11. Windows app | Built. On a clean GitHub machine it installs, updates an older version, passes 14 tests of the running app (a 15th, phone links, is skipped because that machine cannot show it) and is removed again ([run](https://github.com/Zahidulislam2222/mediconnect-hub/actions/runs/51526356127)) | Decision on publishing and signing, the by-hand checks named above |
+| 9. Android app | Built, signed with a demonstration key; unit and screen tests pass on an emulator for both regions; the signed files reach the live sign-in service | Device acceptance, store account |
+| 10. iOS app | Built; unit and interface tests pass on simulators for both regions; the packed apps reach the live sign-in service | Device acceptance, signing (paid membership) |
+| 11. Windows app | Built. On a clean GitHub machine it installs, updates an older version, passes 14 tests of the running app (a 15th, phone links, is skipped because that machine cannot show it) and is removed again ([run](https://github.com/Zahidulislam2222/mediconnect-hub/actions/runs/51526356127)) | Signing, the by-hand checks named above |
+
+## Third release of 2026-12-24
+
+- **Chat messages are announced.** With two signed-in accounts in the US a message was on the other screen after 1.0 and 0.8 seconds, without any request for new messages in between; one written while the other side was offline appeared 3.7 seconds after it came back. The gateway refuses a connection without a ticket, with a made-up one, with a used one and with one of the other region. In both regions the way from ticket to delivery and clean-up was also run with a made-up person.
+- **Staff see doctors' names** in both regions; erased accounts are not listed. The staff service can read the data key and not the signing key.
+- **An erasure keeps no address.** The address was also removed from the consent of the six accounts erased earlier; acceptance, version and time are still there.
+- **Accounts are by invitation.** Public registration is off in both user pools; an attempt is refused for all eight app clients.
 
 ## Second release of 2026-12-24
 
