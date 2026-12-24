@@ -128,7 +128,7 @@ test('demographics (d): ages come from the decrypted date of birth; an unreadabl
   assert.equal(failed.status, 503, 'every value unreadable: no false empty chart');
 });
 
-test('staff directory (f): encrypted names are read; one that cannot be read is null, never ciphertext, and hides no one else', async () => {
+test('staff directory (f): encrypted names are read; one that cannot be read is null, never ciphertext, and hides no one else; erased accounts are left out', async () => {
   reapplyAuditMocks();
   const rows = [
     { doctorId: 'd1', name: enc('Dr Encrypted'), specialization: 'Cardiology', verificationStatus: 'APPROVED' },
@@ -136,6 +136,8 @@ test('staff directory (f): encrypted names are read; one that cannot be read is 
     { doctorId: 'd3', name: 'phi:aes1:otherkey:broken', verificationStatus: 'APPROVED' },
     { doctorId: 'd4', verificationStatus: 'PENDING' },
     { doctorId: 'd5', name: enc(enc('Dr Twice')), verificationStatus: 'APPROVED' },
+    { doctorId: 'd6', name: 'ANONYMIZED_GDPR', verificationStatus: 'DELETED' },
+    { doctorId: 'd7', name: enc('Dr Leaving'), verificationStatus: 'APPROVED', erasureStartedAt: '2026-12-24T00:00:00.000Z' },
   ];
   const regions = new Set();
   mock.method(staffShared.kms, 'decryptPHI', async (fields, region) => {

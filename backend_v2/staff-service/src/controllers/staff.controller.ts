@@ -18,6 +18,7 @@ import { randomUUID } from 'crypto';
 import { setting } from '../../../shared/settings';
 import { decryptPHI, isEncrypted, isPhiCiphertext } from '../../../shared/kms-crypto';
 import { safeError } from '../../../shared/logger';
+import { doctorErasureConfirmed } from '../../../shared/erasure';
 
 // ─── Configuration ──────────────────────────────────────────────────────
 const TABLE_SHIFTS = setting("TABLE_SHIFTS");
@@ -491,12 +492,13 @@ export const getStaffDirectory = catchAsync(async (req: Request, res: Response) 
     // Staff directory pulls from doctors table (doctors are clinical staff)
     const response = await docClient.send(new ScanCommand({
         TableName: TABLE_DOCTORS,
-        ProjectionExpression: "doctorId, #n, specialization, verificationStatus",
+        ProjectionExpression: "doctorId, #n, specialization, verificationStatus, erasureStartedAt",
         ExpressionAttributeNames: { "#n": "name" },
         Limit: 100,
     }));
 
-    const staff = await Promise.all((response.Items || []).map(async (doc: any) => ({
+    // An erased account is nobody's colleague; its row holds only the marks of the erasure.
+    const staff = await Promise.all((response.Items || []).filter(doc => !doctorErasureConfirmed(doc)).map(async (doc: any) => ({
         id: doc.doctorId,
         name: await readableName(doc.name, region),
         department: doc.specialization || "General",
