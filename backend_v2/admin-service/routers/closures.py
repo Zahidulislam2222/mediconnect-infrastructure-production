@@ -41,18 +41,20 @@ async def list_pending_closures(
 
     response = table.scan(
         FilterExpression="closureStatus = :status",
-        ExpressionAttributeValues={":status": "PENDING_CLOSURE"},
+        ExpressionAttributeValues={":status": PENDING_CLOSURE_STATUS},
     )
+    # Doctors erased by an older version kept their closureStatus; there is nothing left to approve.
+    pending = [item for item in response.get("Items", []) if not is_erased(item)]
 
     await write_audit_log(
         admin["id"], "SYSTEM", "ADMIN_LIST_PENDING_CLOSURES",
-        f"Listed {len(response.get('Items', []))} pending closures",
+        f"Listed {len(pending)} pending closures",
         region,
     )
 
     return {
-        "pendingClosures": [readable(item, region) for item in response.get("Items", [])],
-        "count": len(response.get("Items", [])),
+        "pendingClosures": [readable(item, region) for item in pending],
+        "count": len(pending),
     }
 
 

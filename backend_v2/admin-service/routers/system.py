@@ -4,6 +4,7 @@ Admin System Router
 Platform health monitoring and system management endpoints.
 """
 
+import asyncio
 import os
 import logging
 from typing import Dict, Any
@@ -16,7 +17,7 @@ from utils.audit import write_audit_log
 logger = logging.getLogger("admin-system")
 router = APIRouter()
 
-# ─── Service Registry (matches K8s service discovery) ────────────────────
+# ─── Service Registry ────────────────────
 SERVICES = [
     {"name": "patient-service", "port": 8081, "type": "node"},
     {"name": "doctor-service", "port": 8082, "type": "node"},
@@ -39,47 +40,39 @@ async def list_services(
     }
 
 
+def address_setting(service: str) -> str:
+    """The setting that holds a service's address, e.g. PATIENT_SERVICE_URL."""
+    return f"{service.upper().replace('-', '_')}_URL"
+
+
+def health_check_timeout() -> float:
+    """Services that start on demand can need many seconds for the first answer."""
+    return float(os.getenv("HEALTH_CHECK_TIMEOUT_SECONDS", "20"))
+
+
+async def _check(svc: Dict[str, Any]) -> Dict[str, Any]:
+    import httpx
+
+    address = os.getenv(address_setting(svc["name"]), "").strip().rstrip("/")
+    status, latency_ms = "NOT_CONFIGURED", 0  # Nobody is asked, so nothing is said about the service.
+    if address:
+        try:
+            async with httpx.AsyncClient(timeout=health_check_timeout()) as client:
+                start = datetime.now(timezone.utc)
+                resp = await client.get(f"{address}/health")
+                latency_ms = int((datetime.now(timezone.utc) - start).total_seconds() * 1000)
+                status = "UP" if resp.status_code == 200 else "DEGRADED"
+        except Exception:
+            status = "DOWN"
+    return {"name": svc["name"], "port": svc["port"], "status": status, "latencyMs": latency_ms}
+
+
 @router.get("/health-check")
 async def check_all_services(
     admin: Dict[str, Any] = Depends(require_admin),
 ):
-    """
-    Check health of all internal services.
-    Uses K8s internal DNS for service discovery.
-    """
-    import httpx
-
-    results = []
-    for svc in SERVICES:
-        # K8s internal URL: http://<service-name>.<namespace>.svc.cluster.local/health
-        # Fallback to localhost for development
-        base_url = os.getenv(
-            f"{svc['name'].upper().replace('-', '_')}_URL",
-            f"http://{svc['name']}:{ svc['port']}"
-        )
-
-        status = "UNKNOWN"
-        latency_ms = 0
-
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                start = datetime.now(timezone.utc)
-                resp = await client.get(f"{base_url}/health")
-                latency_ms = int((datetime.now(timezone.utc) - start).total_seconds() * 1000)
-
-                if resp.status_code == 200:
-                    status = "UP"
-                else:
-                    status = "DEGRADED"
-        except Exception:
-            status = "DOWN"
-
-        results.append({
-            "name": svc["name"],
-            "port": svc["port"],
-            "status": status,
-            "latencyMs": latency_ms,
-        })
+    """Check health of all services at their configured addresses, all at the same time."""
+    results = await asyncio.gather(*(_check(svc) for svc in SERVICES))
 
     await write_audit_log(
         admin["id"], "SYSTEM", "ADMIN_HEALTH_CHECK",

@@ -71,6 +71,9 @@ These hold for the current source; an older live version may not send all of the
 | `POST /subscriptions/create` | 409 `SUBSCRIPTION_EXISTS` | Use `POST /subscriptions/upgrade` |
 | `POST /subscriptions/upgrade` | 202 `payment_required` with `clientSecret`, 409 `PLAN_CHANGE_PENDING` | Confirm the payment. The same request again returns the same open payment; another plan has to wait until it is paid or has expired |
 | `DELETE /me` | 202 `REVIEW_REQUIRED`, the same with `approved: true`, 409 `IN_PROGRESS`, 200 | Asked for and waiting for a decision; approved, but uploads from before must end first: again after `retryAfterSeconds`; running; done |
+| `GET /chat/history` | list of messages | The last 50 of the conversation with `recipientId`, oldest first |
+| | `since` (date and time): `messages`, `checkedAt` | Only what was stored since then. Send `checkedAt` back the next time and expect a line twice: recognise it by `messageId`. An answer without messages is not recorded as a reading. 400: `since` is not a date |
+| `GET /api/v1/admin/system/health-check` | per service `UP`, `DEGRADED`, `DOWN`, `NOT_CONFIGURED` | Not configured: the administration service has no `<NAME>_SERVICE_URL` for it. The answer can take as long as `HEALTH_CHECK_TIMEOUT_SECONDS`, because services start on demand |
 | `POST /chatbot/message` | 429 `TOO_MANY_REQUESTS` | More than five messages in a minute; try again after the time in `RateLimit-Reset`. An emergency is still answered |
 | | 429 `RATE_LIMIT_EXCEEDED` | Today's messages are used up. An answer with `cached: true` does not count, and neither does a question no model could answer, so `remaining` stays the same |
 | | 200 `message` | Plain text: show it as text, never as HTML. Links are already removed unless approved |

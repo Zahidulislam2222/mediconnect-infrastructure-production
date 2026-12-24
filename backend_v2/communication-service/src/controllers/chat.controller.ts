@@ -71,6 +71,18 @@ const generateConversationId = (userA: string, userB: string): string => {
 // Use only the authenticated regional context.
 export const extractRegion = (req: Request): string => requestJurisdiction(req);
 
+// An answer to "anything new?" reaches back this far: a line gets its time before it is written, and a write that is tried
+// again can take over ten seconds. It also covers small clock differences between two running copies of this service.
+const NEW_LINES_OVERLAP_MS = 30000;
+const HISTORY_PAGE = 50;
+
+/**
+ * GET /chat/history?recipientId=...            the last 50 messages, as a list
+ * GET /chat/history?recipientId=...&since=...  only what was stored since then, as { messages, checkedAt }; the caller sends
+ *   checkedAt back the next time and may get a line twice; when there are more than one answer holds, checkedAt continues after
+ *   the last line sent. Used beside a video call, which asks every few seconds: an answer
+ *   without messages shows nothing of the record, so it is not written to the audit log as a reading of it.
+ */
 export const getChatHistory = catchAsync(async (req: Request, res: Response) => {
     try {
         const region = extractRegion(req);
@@ -80,6 +92,10 @@ export const getChatHistory = catchAsync(async (req: Request, res: Response) => 
         const requesterId = (req as any).user?.sub;
 
         if (!requesterId || !recipientId) return res.status(400).json({ error: "Missing recipientId or authentication." });
+        const { since } = req.query;
+        const sinceMs = since === undefined ? undefined : Date.parse(String(since));
+        if (sinceMs !== undefined && Number.isNaN(sinceMs)) return res.status(400).json({ error: "since must be a date and time." });
+        const askedAt = new Date().toISOString();
 
         const conversationId = generateConversationId(requesterId, String(recipientId));
         // T8-54 fix: the auth middleware sets isDoctor (there is no role field), so doctors used the patient edge and got 403.
@@ -100,19 +116,24 @@ export const getChatHistory = catchAsync(async (req: Request, res: Response) => 
 
         const history = await regionalDb.send(new QueryCommand({
             TableName: DB_TABLES.HISTORY,
-            KeyConditionExpression: "conversationId = :cid",
-            ExpressionAttributeValues: { ":cid": conversationId },
-            Limit: 50,
-            ScanIndexForward: false
+            ...(sinceMs === undefined ? { KeyConditionExpression: "conversationId = :cid", ExpressionAttributeValues: { ":cid": conversationId } } : {
+                KeyConditionExpression: "conversationId = :cid AND #at > :since", ExpressionAttributeNames: { "#at": "timestamp" }, ConsistentRead: true,
+                ExpressionAttributeValues: { ":cid": conversationId, ":since": new Date(sinceMs - NEW_LINES_OVERLAP_MS).toISOString() } }),
+            Limit: HISTORY_PAGE,
+            ScanIndexForward: sinceMs !== undefined
         }));
 
-        await writeAuditLog(requesterId, String(recipientId), "READ_CHAT_HISTORY", "History accessed", { region, ipAddress: req.ip });
+        if (sinceMs === undefined || history.Items?.length) {
+            await writeAuditLog(requesterId, String(recipientId), "READ_CHAT_HISTORY", "History accessed", { region, ipAddress: req.ip });
+        }
 
         // Decrypt PHI-encrypted message text (migration-safe: plaintext passes through)
-        const items = (history.Items || []).reverse();
+        const items = sinceMs === undefined ? (history.Items || []).reverse() : history.Items || [];
         const decryptedItems = await Promise.all(items.map((item: any) => readableHistoryItem(item, region)));
 
-        res.json(decryptedItems);
+        if (sinceMs === undefined) return res.json(decryptedItems);
+        const more = history.LastEvaluatedKey && items.length;
+        res.json({ messages: decryptedItems, checkedAt: more ? new Date(Date.parse(items[items.length - 1].timestamp) + NEW_LINES_OVERLAP_MS).toISOString() : askedAt });
 
     } catch (error: any) {
         safeError("[CHAT] Failed to fetch chat history", { error: error.message });

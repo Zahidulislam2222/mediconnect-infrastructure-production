@@ -164,3 +164,16 @@ def test_reject_closure_keeps_an_admin_suspension(mock_get_table, mock_audit, be
     else:
         assert "statusBeforeSuspension = if_not_exists(statusBeforeSuspension, :before)" in set_part
         assert kwargs["ExpressionAttributeValues"][":before"] == kept
+
+
+@patch("routers.closures.write_audit_log")
+@patch("routers.closures.get_table")
+def test_an_erased_doctor_is_not_waiting_for_a_closure(mock_get_table, mock_audit, client, mock_require_admin):
+    """Doctors erased by an older version keep closureStatus PENDING_CLOSURE; the live list still offered to approve them."""
+    mock_get_table.return_value.scan.return_value = {"Items": [
+        {"doctorId": "waiting", "closureStatus": "PENDING_CLOSURE", "verificationStatus": "APPROVED"},
+        {"doctorId": "deleted", "closureStatus": "PENDING_CLOSURE", "verificationStatus": "DELETED"},
+        {"doctorId": "started", "closureStatus": "PENDING_CLOSURE", "erasureStartedAt": "2026-12-01T00:00:00Z"},
+    ]}
+    data = client.get("/api/v1/admin/closures/pending").json()
+    assert [d["doctorId"] for d in data["pendingClosures"]] == ["waiting"] and data["count"] == 1

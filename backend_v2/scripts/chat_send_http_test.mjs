@@ -51,7 +51,12 @@ function database() {
       const [name, value] = input.TableName === HISTORY ? ['conversationId', ':cid'] : ['userId', ':uid'];
       const found = rows(input.TableName).filter(row => row[name] === input.ExpressionAttributeValues[value]);
       if (input.TableName === HISTORY) found.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
-      return { Items: structuredClone(found) };
+      const since = input.ExpressionAttributeValues[':since'];
+      if (since) assert.equal(input.KeyConditionExpression, 'conversationId = :cid AND #at > :since');
+      const wanted = since ? found.filter(row => row.timestamp > since) : found;
+      if (input.TableName === HISTORY && input.ScanIndexForward) wanted.reverse();
+      const page = wanted.slice(0, input.Limit ?? wanted.length);
+      return { Items: structuredClone(page), ...(page.length < wanted.length && { LastEvaluatedKey: {} }) };
     }
     assert.ok(['PutCommand', 'TransactWriteCommand'].includes(kind), kind);
     const puts = kind === 'PutCommand' ? [input] : input.TransactItems.map(entry => { assert.ok(entry.Put); return entry.Put; });
@@ -268,4 +273,36 @@ test('a suspended patient sends nothing and still reads; the doctor can still wr
   assert.equal((await send(DOCTOR, PATIENT, 'Synthetic answer')).status, 200);
   const history = await fetch(`${base}/chat/history?recipientId=${DOCTOR}`, { headers: { 'x-user-region': 'US', 'x-test-user': PATIENT } });
   assert.equal(history.status, 200);
+});
+
+// Beside a video call the page asks "anything new?" every few seconds.
+const newLines = async (since, user = PATIENT, other = DOCTOR) => fetch(`${base}/chat/history?recipientId=${other}&since=${encodeURIComponent(since)}`,
+  { headers: { 'x-user-region': 'US', 'x-test-user': user } });
+test('"anything new?" returns only newer messages, and writes a reading to the audit log only when it shows one', async () => {
+  const actions = []; mock.method(audit, 'writeAuditLog', async (_actor, _patient, action) => { actions.push(action); });
+  const reads = () => actions.filter(action => action === 'READ_CHAT_HISTORY').length;
+  const { body } = await send(DOCTOR, PATIENT, 'Synthetic old line', { messageId: ID });
+  const stored = Date.parse(body.timestamp), after = ms => new Date(stored + ms).toISOString();
+  const nothing = await (await newLines(after(60_000))).json();
+  assert.deepEqual(nothing.messages, []); assert.ok(!Number.isNaN(Date.parse(nothing.checkedAt)));
+  assert.equal(reads(), 0, 'nothing was shown');
+  // Its time was set 20 seconds before the last answer, but it was written later: the overlap still finds it.
+  const again = await (await newLines(after(20_000))).json();
+  assert.deepEqual(again.messages.map(message => message.text), ['Synthetic old line']);
+  assert.equal(reads(), 1);
+});
+test('"anything new?" sends more than fifty new messages in several answers and leaves none out', async () => {
+  const at = second => new Date(NOW + second * 1000).toISOString();
+  for (let i = 1; i <= 120; i++) store[HISTORY].set(`row-${i}`, { conversationId: `CONV#${[DOCTOR, PATIENT].sort().join('#')}`, timestamp: at(i), messageId: `m${i}`, senderId: DOCTOR, text: `Synthetic ${i}` });
+  const seen = new Set(); let since = at(0), answers = 0;
+  for (; answers < 6; answers++) {
+    const { messages: lines, checkedAt } = await (await newLines(since)).json();
+    lines.forEach(line => seen.add(line.messageId)); since = checkedAt;
+    if (seen.size === 120) break;
+  }
+  assert.equal(seen.size, 120); assert.equal(answers, 2, 'three answers');
+});
+test('"anything new?" keeps the rules of the history: a care link, and a real date', async () => {
+  assert.equal((await newLines(new Date(NOW).toISOString(), STRANGER)).status, 403);
+  assert.equal((await newLines('yesterday')).status, 400);
 });
