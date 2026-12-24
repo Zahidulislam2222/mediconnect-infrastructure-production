@@ -30,7 +30,7 @@ import axios from 'axios';
 import { publishEvent, EventType } from '../../../shared/event-bus';
 import { TABLE_NAMES, regionalBucket, requiredEnv, requiredResourceName, setting, getPrivacySettings, getPrivacyAnalyticsSettings } from '../../../shared/settings';
 import { PATIENT_ROWS_TABLES, allItems, patientRowsCommand, patientRowsTableName, rowPrimaryKey } from '../../../shared/patient-data-tables';
-import { ACCOUNT_CLOSING, ERASED_MARKER, PATIENT_NOT_ERASED, PATIENT_OPEN, closedAccount } from '../../../shared/erasure';
+import { ACCOUNT_CLOSING, ERASED_MARKER, PATIENT_NOT_ERASED, PATIENT_OPEN, closedAccount, keptConsent } from '../../../shared/erasure';
 import { requirePatientClinicalAccess } from '../../../shared/patient-access-http';
 import { ageInYears } from '../../../shared/patient-age';
 
@@ -1319,6 +1319,15 @@ await workflow.stage('ehr-objects', async () => {
     await eraseS3Versions(storage, setting(region === 'EU' ? 'EHR_BUCKET_EU' : 'EHR_BUCKET_US'), `${userId}/`, config);
     await eraseS3Versions(storage, setting(region === 'EU' ? 'S3_BUCKET_UPLOADS_EU' : 'S3_BUCKET_UPLOADS'), `ehr/${userId}/`, config);
 });
+// The consent list stays as proof of what was agreed and when; the address and the browser it was given from do not.
+await workflow.stage('consent-ledger', async () => {
+    const consents = await allItems(dynamicDb, startKey => new QueryCommand({ TableName: TABLE_NAMES.consentLedger,
+        KeyConditionExpression: 'patientId = :pid', ExpressionAttributeValues: { ':pid': userId }, ExclusiveStartKey: startKey }));
+    for (const consent of consents) {
+        await dynamicDb.send(new UpdateCommand({ TableName: TABLE_NAMES.consentLedger, Key: { patientId: userId, consentId: consent.consentId },
+            UpdateExpression: 'REMOVE ipAddress, userAgent', ConditionExpression: 'attribute_exists(consentId)' }));
+    }
+});
         await workflow.stage('completion-audit', async () => {
             await writeAuditLog(userId, userId, 'ERASURE_DATA_STAGES_COMPLETE', 'Approved erasure stages complete; retained records remain subject to the reviewed retention policy', { region, requirePersistence: true });
         });
@@ -1334,9 +1343,9 @@ await workflow.stage('ehr-objects', async () => {
         await workflow.stage('connections-after-identity', async () => { await eraseConnectionRows(); await eraseAssistantRows(); });
         await workflow.stage('profile', async () => {
             await rawDb.send(new UpdateCommand({ TableName: CONFIG.DYNAMO_TABLE, Key: { patientId: userId },
-                UpdateExpression: 'SET #s = :status, #n = :name, email = :null, avatar = :null, phone = :null, address = :null, dob = :null, #resource = :empty, preferences = :empty, fcmToken = :null, isIdentityVerified = :false REMOVE suspendReason',
+                UpdateExpression: 'SET #s = :status, #n = :name, email = :null, avatar = :null, phone = :null, address = :null, dob = :null, #resource = :empty, preferences = :empty, fcmToken = :null, isIdentityVerified = :false, consent = :consent REMOVE suspendReason',
                 ConditionExpression: 'erasureOwner = :owner', ExpressionAttributeNames: { '#s': 'status', '#n': 'name', '#resource': 'resource' },
-                ExpressionAttributeValues: { ':status': 'ERASED_WITH_RETENTION', ':name': 'REMOVED', ':null': null, ':empty': {}, ':false': false, ':owner': owner } }));
+                ExpressionAttributeValues: { ':status': 'ERASED_WITH_RETENTION', ':name': 'REMOVED', ':null': null, ':empty': {}, ':false': false, ':consent': keptConsent(userCheck.Item!.consent), ':owner': owner } }));
         });
         await persist({ ...workflow.progress, state: 'COMPLETED' });
         completed = true;

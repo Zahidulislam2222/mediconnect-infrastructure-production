@@ -21,6 +21,7 @@ import { SendEmailCommand } from "@aws-sdk/client-ses";
 import { AdminDeleteUserCommand } from "@aws-sdk/client-cognito-identity-provider";
 import { createHash, randomUUID } from 'crypto';
 import { safeLog, safeError } from '../../../shared/logger';
+import { keptConsent } from '../../../shared/erasure';
 import { ownAvatarKey, readableAvatar } from '../../../shared/avatar-key';
 import { publishEvent, EventType } from '../../../shared/event-bus';
 import { TABLE_NAMES, requiredEnv, regionalBucket, requiredPositiveInteger, setting } from '../../../shared/settings';
@@ -1129,11 +1130,11 @@ export async function eraseDoctor(req: Request, res: Response, { retriedBy }: { 
         await docClient.send(new UpdateCommand({
             TableName: CONFIG.DYNAMO_TABLE,
             Key: { doctorId: id },
-            UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, identitySelfieKey = :null, bio = :null, phone = :null, address = :null, gender = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, practitionerRole = :null, erasureIncompleteSteps = :running, erasureStartedAt = :started, erasurePhotoKeys = :photos",
+            UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, identitySelfieKey = :null, bio = :null, phone = :null, address = :null, gender = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, practitionerRole = :null, consent = :consent, erasureIncompleteSteps = :running, erasureStartedAt = :started, erasurePhotoKeys = :photos",
             ConditionExpression: "attribute_not_exists(erasureStartedAt) OR erasureStartedAt < :stale",
             ExpressionAttributeNames: { "#v": "verificationStatus", "#res": "resource", "#n": "name", "#e": "email", "#a": "avatar" },
             ExpressionAttributeValues: {
-                ":status": ERASED_STATUS, ":safeFhir": anonymizedResource, ":del": "ANONYMIZED_GDPR", ":null": null,
+                ":status": ERASED_STATUS, ":safeFhir": anonymizedResource, ":del": "ANONYMIZED_GDPR", ":null": null, ":consent": keptConsent(userCheck.Item.consent),
                 ":photos": photoKeys, ":running": ["IN_PROGRESS"], ":started": erasureStartedAt, ":stale": erasureStartedAt - requiredPositiveInteger("DOCTOR_ERASURE_STALE_MINUTES") * 60_000
             }
         }));
@@ -1672,9 +1673,9 @@ export async function eraseDoctor(req: Request, res: Response, { retriedBy }: { 
         await docClient.send(new UpdateCommand({
             TableName: CONFIG.DYNAMO_TABLE,
             Key: { doctorId: id },
-            UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, identitySelfieKey = :null, bio = :null, phone = :null, address = :null, gender = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, practitionerRole = :null, erasureIncompleteSteps = :inc, erasurePhotoKeys = :photos",
+            UpdateExpression: "SET #v = :status, #res = :safeFhir, #n = :del, #e = :del, #a = :null, identitySelfieKey = :null, bio = :null, phone = :null, address = :null, gender = :null, aiExtractedText = :null, licenseNumber = :null, googleRefreshToken = :null, practitionerRole = :null, consent = :consent, erasureIncompleteSteps = :inc, erasurePhotoKeys = :photos",
             ExpressionAttributeNames: { "#v": "verificationStatus", "#res": "resource", "#n": "name", "#e": "email", "#a": "avatar" },
-            ExpressionAttributeValues: { ":status": ERASED_STATUS, ":safeFhir": anonymizedResource, ":del": "ANONYMIZED_GDPR", ":null": null, ":inc": incompleteSweeps, ":photos": incompleteSweeps.length > 0 ? photoKeys : [] }
+            ExpressionAttributeValues: { ":status": ERASED_STATUS, ":safeFhir": anonymizedResource, ":del": "ANONYMIZED_GDPR", ":null": null, ":consent": keptConsent(userCheck.Item.consent), ":inc": incompleteSweeps, ":photos": incompleteSweeps.length > 0 ? photoKeys : [] }
         }));
     } catch (finalErr) {
         safeError("Doctor erasure final record failed", finalErr);

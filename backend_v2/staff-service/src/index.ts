@@ -24,6 +24,7 @@ import { GetParametersCommand } from "@aws-sdk/client-ssm";
 import staffRoutes from './routes/staff.routes';
 import { getRegionalSSMClient } from '../../shared/aws-config';
 import { createRateLimitStore } from '../../shared/rate-limit-store';
+import { assertDataKeysReadable } from '../../shared/kms-crypto';
 import { safeLog, safeError } from '../../shared/logger';
 import { setting } from '../../shared/settings';
 
@@ -133,6 +134,7 @@ async function loadSecrets() {
 const startServer = async () => {
     try {
         await loadSecrets();
+        await assertDataKeysReadable(); // reads the key: a missing parameter or permission fails here, not as a directory without names
         app.listen(Number(PORT), '0.0.0.0', () => {
             isAppReady = true;
             safeLog(`Staff Service Production Ready on port ${PORT}`);

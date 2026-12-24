@@ -7,7 +7,7 @@
 // Checks:
 //   1. Health endpoint declarations across all 7 services
 //   2. Failover URL configuration (primary + backup pattern)
-//   3. WebSocket failover proxy Lambda (failover-proxy/index.mjs)
+//   3. Chat connection Lambda (failover-proxy/index.mjs)
 //   4. Multi-region AWS config (us-east-1 + eu-central-1)
 //   5. Service health check implementation (/health + /ready)
 //   6. Kubernetes liveness/readiness probes
@@ -165,10 +165,10 @@ function checkFailoverUrlConfig() {
     }
 }
 
-// ─── CHECK 3: WebSocket Failover Proxy Lambda ───────────────────────────────
+// ─── CHECK 3: Chat Connection Lambda (failover-proxy) ───────────────────────────────
 
 function checkFailoverProxy() {
-    console.log('\n\u2501\u2501\u2501 CHECK 3: WebSocket Failover Proxy Lambda \u2501\u2501\u2501');
+    console.log('\n\u2501\u2501\u2501 CHECK 3: Chat Connection Lambda (failover-proxy) \u2501\u2501\u2501');
 
     const proxyPath = path.join(BACKEND_DIR, 'failover-proxy', 'index.mjs');
     const content = readFile(proxyPath);
@@ -178,28 +178,17 @@ function checkFailoverProxy() {
         return;
     }
 
-    if (content.includes('PRIMARY_BACKEND_URL')) {
-        pass('Failover proxy PRIMARY_BACKEND_URL', 'reads primary endpoint from env');
+    // Since 2026-12-24 the function records chat connections itself and calls no backend (scripts/chat_connection_test.mjs).
+    if (content.includes('storeConnection') && content.includes('removeConnection')) {
+        pass('Chat connection function', 'records and removes connections');
     } else {
-        fail('Failover proxy PRIMARY_BACKEND_URL', 'missing primary URL config');
+        fail('Chat connection function', 'connections are not recorded');
     }
 
-    if (content.includes('BACKUP_BACKEND_URL')) {
-        pass('Failover proxy BACKUP_BACKEND_URL', 'reads backup endpoint from env');
+    if (/https?:\/\/|_BACKEND_URL/.test(content)) {
+        fail('Chat connection function', 'forwards events to a backend address');
     } else {
-        fail('Failover proxy BACKUP_BACKEND_URL', 'missing backup URL config');
-    }
-
-    if (content.includes('catch') || content.includes('.catch')) {
-        pass('Failover proxy error handling', 'try/catch wraps primary request');
-    } else {
-        fail('Failover proxy error handling', 'no error handling found');
-    }
-
-    if (content.includes('statusCode') || content.includes('response')) {
-        pass('Failover proxy response forwarding', 'returns response to API Gateway');
-    } else {
-        warn('Failover proxy response forwarding', 'response pattern not verified');
+        pass('Chat connection function', 'calls no backend address');
     }
 }
 

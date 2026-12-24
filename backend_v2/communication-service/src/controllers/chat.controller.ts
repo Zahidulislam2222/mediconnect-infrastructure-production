@@ -5,7 +5,7 @@ import {
     ApiGatewayManagementApi,
     PostToConnectionCommand
 } from "@aws-sdk/client-apigatewaymanagementapi";
-import { PutCommand, QueryCommand, GetCommand, DeleteCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
+import { QueryCommand, GetCommand, DeleteCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
 import { getRegionalClient } from '../../../shared/aws-config';
 import { mapToFHIRCommunication } from "../utils/fhir-mapper";
 import { scrubChatText } from "../utils/pii-scrubber";
@@ -13,7 +13,7 @@ import { writeAuditLog } from "../../../shared/audit";
 import { ACCOUNT_SUSPENDED, isPatientSuspended } from "../../../shared/account-status";
 import { safeLog, safeError } from "../../../shared/logger";
 import { encryptPHI, decryptPHI, isEncrypted, isPhiCiphertext } from '../../../shared/kms-crypto';
-import { TABLE_NAMES, setting } from '../../../shared/settings';
+import { TABLE_NAMES, chatPushEndpoint, setting } from '../../../shared/settings';
 
 const catchAsync = (fn: any) => (req: Request, res: Response, next: NextFunction) => {
     Promise.resolve(fn(req, res, next)).catch(next);
@@ -78,9 +78,9 @@ const HISTORY_PAGE = 50;
 
 /**
  * GET /chat/history?recipientId=...            the last 50 messages, as a list
- * GET /chat/history?recipientId=...&since=...  only what was stored since then, as { messages, checkedAt }; the caller sends
- *   checkedAt back the next time and may get a line twice; when there are more than one answer holds, checkedAt continues after
- *   the last line sent. Used beside a video call, which asks every few seconds: an answer
+ * GET /chat/history?recipientId=...&since=...  only what was stored since then, as { messages, checkedAt, more }; the caller sends
+ *   checkedAt back the next time and may get a line twice; when there are more than one answer holds (more: true), checkedAt
+ *   continues after the last line sent. Used beside a video call, which asks every few seconds: an answer
  *   without messages shows nothing of the record, so it is not written to the audit log as a reading of it.
  */
 export const getChatHistory = catchAsync(async (req: Request, res: Response) => {
@@ -132,8 +132,8 @@ export const getChatHistory = catchAsync(async (req: Request, res: Response) => 
         const decryptedItems = await Promise.all(items.map((item: any) => readableHistoryItem(item, region)));
 
         if (sinceMs === undefined) return res.json(decryptedItems);
-        const more = history.LastEvaluatedKey && items.length;
-        res.json({ messages: decryptedItems, checkedAt: more ? new Date(Date.parse(items[items.length - 1].timestamp) + NEW_LINES_OVERLAP_MS).toISOString() : askedAt });
+        const more = Boolean(history.LastEvaluatedKey && items.length);
+        res.json({ messages: decryptedItems, more, checkedAt: more ? new Date(Date.parse(items[items.length - 1].timestamp) + NEW_LINES_OVERLAP_MS).toISOString() : askedAt });
 
     } catch (error: any) {
         safeError("[CHAT] Failed to fetch chat history", { error: error.message });
@@ -192,13 +192,17 @@ async function isSameMessage(db: any, conversationId: string, timestamp: string,
     return decryptPHI({ text: Item.text }, region).then(stored => stored.text === text, () => true);
 }
 
+/** The gateway gives its connect step at most 30 seconds (API Gateway integration limit). */
+const CONNECTION_OPENING_SECONDS = 30;
+
 /**
  * T7-26: live push is a courtesy after the message is stored; the recipient also reads it from history. Nothing here may
- * fail the send, including a missing gateway endpoint (no WebSocket gateway is configured today).
+ * fail the send, including a missing gateway endpoint. Connections are recorded by the gateway's own function
+ * (backend_v2/failover-proxy), never here.
  */
 async function pushToRecipient(db: any, region: string, recipientId: string, data: object): Promise<void> {
     const isEU = region.toUpperCase() === 'EU' || region === 'eu-central-1';
-    const endpoint = isEU ? process.env.AWS_WS_GATEWAY_ENDPOINT_EU : process.env.AWS_WS_GATEWAY_ENDPOINT_US;
+    const endpoint = chatPushEndpoint(isEU ? 'EU' : 'US');
     if (!endpoint) return safeLog("[CHAT] Live push is not configured; message stored without push", { region });
     const failed = (error: any) => safeError("[CHAT] Live push failed; the message is stored", { region, reason: error?.name });
     try {
@@ -216,7 +220,11 @@ async function pushToRecipient(db: any, region: string, recipientId: string, dat
                 await apigw.send(new PostToConnectionCommand({ ConnectionId: conn.connectionId, Data: JSON.stringify(data) }));
             } catch (error: any) {
                 if (error?.name !== 'GoneException' && error?.statusCode !== 410) return failed(error);
-                await db.send(new DeleteCommand({ TableName: DB_TABLES.CONNECTIONS, Key: { connectionId: conn.connectionId } }));
+                // The gateway also answers "gone" for a connection it is still opening, so only an older row is removed.
+                await db.send(new DeleteCommand({ TableName: DB_TABLES.CONNECTIONS, Key: { connectionId: conn.connectionId },
+                    ConditionExpression: 'attribute_not_exists(connectedAt) OR connectedAt < :settled',
+                    ExpressionAttributeValues: { ':settled': Math.floor(Date.now() / 1000) - CONNECTION_OPENING_SECONDS } }))
+                    .catch((reason: any) => { if (reason?.name !== 'ConditionalCheckFailedException') throw reason; });
             }
         }));
     } catch (error: any) {
@@ -245,28 +253,10 @@ export const handleWsEventHttp = catchAsync(async (req: Request, res: Response) 
 });
 
 export const handleWebSocketEvent = async (event: any) => {
-    const { routeKey, connectionId, userId, userRole, body, region } = event;
+    const { routeKey, userId, userRole, body, region } = event;
     const regionalDb = getRegionalClient(region);
 
     switch (routeKey) {
-        case "$connect":
-            if (!connectionId) return { statusCode: 200, body: { message: "REST Bridge Active" } };
-
-            try {
-                await writeAuditLog(userId, "SYSTEM", "WS_CONNECT", "Secure Session", { region });
-            } catch (auditErr) {
-                safeError("[CHAT] Audit log failed for WS_CONNECT", auditErr);
-            }
-            try {
-                await regionalDb.send(new PutCommand({
-                    TableName: DB_TABLES.CONNECTIONS,
-                    Item: { connectionId, userId, ttl: Math.floor(Date.now() / 1000) + 7200 }
-                }));
-            } catch (connErr) {
-                safeError("[CHAT] Failed to write connection record", connErr);
-            }
-            return { statusCode: 200, body: {} };
-
         case "sendMessage":{
             const data = body.body || body; 
             const { recipientId, text } = data;
@@ -328,13 +318,6 @@ export const handleWebSocketEvent = async (event: any) => {
             await pushToRecipient(regionalDb, region, recipientId, { type: "message", senderId: userId, text: scrubbedText, conversationId, timestamp, messageId });
             return { statusCode: 200, body: { status: "Sent", conversationId, messageId, timestamp } };
 }
-
-        case "$disconnect":
-            await regionalDb.send(new DeleteCommand({ TableName: DB_TABLES.CONNECTIONS, Key: { connectionId } }));
-            try {
-                await writeAuditLog(userId || "unknown", "SYSTEM", "WS_DISCONNECT", `WebSocket disconnected: ${connectionId}`, { region, connectionId });
-            } catch { /* Non-blocking audit */ }
-            return { statusCode: 200, body: {} };
 
         default:
             return { statusCode: 400, body: { error: "Unknown Route" } };

@@ -112,6 +112,8 @@ test('linking an insurance account and a new consent: not for an account being c
       assert.deepEqual(await call(requireOpenAccount), link === true ? [200, true, 0] : [403, link, 0]);
       assert.deepEqual(await call(consent.updateConsent, 'PUT'), grant ? [201, 'done', 1] : [403, 'ACCOUNT_CLOSING', 0]);
       assert.deepEqual(await call(consent.withdrawConsent, 'DELETE'), withdraw ? [200, 'done', 1] : [403, 'ACCOUNT_CLOSING', 0]);
+      // The erasure cleans the consent list, so a withdrawal during it must not bring the address or browser back.
+      if (withdraw) assert.equal(stored[0].ipAddress !== undefined && stored[0].userAgent !== undefined, grant === 1);
     }
     assert.equal((await call(requireIdentityVerification, 'PUT'))[1], 'ACCOUNT_CLOSING', 'an erased person is not asked for a photo ID');
     const routes = readFileSync(new URL('../patient-service/src/routes/patient.routes.ts', import.meta.url), 'utf8');

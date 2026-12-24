@@ -45,7 +45,7 @@ Primary: AWS us-east-1 (US) + eu-central-1 (EU)
 **Automatic Response**:
 - Frontend `api.ts` failover: primary (5s timeout) → backup (15s timeout)
 - Backup URLs point to separate Cloud Run deployment or K8s cluster
-- Lambda failover-proxy routes WebSocket events to backup
+- Chat: no automatic change. Messages are stored and read through the services; only the instant announcement stops
 
 **Manual Steps**:
 1. Verify backup is receiving traffic (check Cloud Run metrics)

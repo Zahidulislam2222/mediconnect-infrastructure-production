@@ -53,6 +53,8 @@ spec:
               value: "__ALLOWED_ORIGINS__"
             - name: AWS_REGION
               value: "__AWS_REGION__"
+            - name: PHI_DATA_KEY_PARAMETER
+              value: "/mediconnect/prod/crypto/phi_data_key"
             - name: AWS_ROLE_ARN
               value: "__AWS_ROLE_ARN__"
             - name: AWS_WEB_IDENTITY_TOKEN_FILE

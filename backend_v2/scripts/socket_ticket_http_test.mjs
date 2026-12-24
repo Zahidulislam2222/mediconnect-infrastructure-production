@@ -18,12 +18,12 @@ const { requireIdentityVerification } = require('./dist/communication-service/sr
 
 test('HTTP ticket issuance stores a hash with expiry; missing identity, verification and active erasure prevent issuance', async () => {
   let user = { id: 'test-patient', region: 'EU', isDoctor: false };
-  let patient = { isIdentityVerified: true }; const writes = [];
+  let patient = { isIdentityVerified: true }; const writes = []; const audits = [];
   mock.method(aws, 'getRegionalClient', region => {
     assert.equal(region, 'EU');
     return { send: async command => {
       if (command.constructor.name === 'GetCommand') return { Item: patient };
-      writes.push(command.input.Item); return {};
+      (command.input.TableName === 'mediconnect-audit-logs' ? audits : writes).push(command.input.Item); return {};
     } };
   });
   const app = express(); app.use(express.json());
@@ -40,9 +40,15 @@ test('HTTP ticket issuance stores a hash with expiry; missing identity, verifica
     assert.equal(writes[0].userId, undefined, 'Tickets must not populate the live-connection index');
     assert.equal(writes[0].ticketExpiresAt, result.expiresAt);
     assert.equal(JSON.stringify(writes[0]).includes(result.ticket), false);
+    assert.deepEqual(audits.map(({ actorId, action }) => [actorId, action]), [['test-patient', 'CHAT_CONNECTION_TICKET']]);
+    assert.equal(JSON.stringify(audits).includes(result.ticket), false);
+    assert.equal(result.push, true, 'the gateway of this region is configured');
+    const endpoint = process.env.AWS_WS_GATEWAY_ENDPOINT_EU; delete process.env.AWS_WS_GATEWAY_ENDPOINT_EU;
+    try { assert.equal((await (await fetch(url, { method: 'POST' })).json()).push, false, 'the other region does not count'); }
+    finally { process.env.AWS_WS_GATEWAY_ENDPOINT_EU = endpoint; }
     patient = { isIdentityVerified: false }; assert.equal((await fetch(url, { method: 'POST' })).status, 403);
     patient = { isIdentityVerified: true, erasure: { state: 'IN_PROGRESS' } }; assert.equal((await fetch(url, { method: 'POST' })).status, 403);
     user = null; assert.equal((await fetch(url, { method: 'POST' })).status, 401);
-    assert.equal(writes.length, 1);
+    assert.equal(writes.length, 2);
   } finally { await new Promise(resolve => server.close(resolve)); mock.restoreAll(); }
 });

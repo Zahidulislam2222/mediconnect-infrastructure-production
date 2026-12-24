@@ -91,6 +91,24 @@ The version that was live on 2026-12-23 (`5fd7117`) does not know this switch; t
 
 43 tables per region have point-in-time recovery. `aws dynamodb restore-table-to-point-in-time --source-table-name <table> --target-table-name <table>-restored --use-latest-restorable-time --region us-east-1` makes a new table and costs money. Expiry settings, alarms and permissions are not copied. Compare the counts, apply erasures that were made after that moment again, and only then copy rows back or point the table setting at the new table. This has not been exercised on the live system.
 
+### Invite a person
+
+Public registration is off in both user pools (`invitation_only` in `modules/aws/cognito`), and the website and apps are built with it closed (`VITE_SIGN_UP=closed`, `signUp: "closed"`). An operator creates the account in the pool of the person's region and puts it in exactly one group (`patient`, `doctor`, `staff` or `admin`). The group is not set by itself: the confirmation function only runs for public registrations.
+
+```
+aws cognito-idp admin-create-user --region <region> --user-pool-id <pool> --username <email> \
+  --user-attributes Name=email,Value=<email> Name=email_verified,Value=true Name=name,Value="<full name>"
+aws cognito-idp admin-add-user-to-group --region <region> --user-pool-id <pool> --username <email> --group-name <group>
+```
+
+Cognito sends a temporary password that is valid for seven days. A patient or doctor chooses an own password at the first sign-in on the website, connects an authenticator app and accepts the terms. The admin and staff sign-in page has no set-up steps: for these two groups the operator also sets the final password (`admin-set-user-password --permanent`) and connects the authenticator (`initiate-auth`, `associate-software-token`, `verify-software-token`, `respond-to-auth-challenge` with `MFA_SETUP`) before handing the account over. To open registration again, change the pool setting and build the website and the apps with the open value.
+
+### The chat connection
+
+A signed-in page asks the communication service for a ticket (valid once, for a short time) and opens the regional WebSocket with it. `ws-authorizer` uses the ticket up; `failover-proxy` (the old name stayed) records the connection in `mediconnect-chat-connections` and removes it at the end. The communication service pushes a stored message to the recipient's connections. The ticket answer says `push: true` only where `AWS_WS_GATEWAY_ENDPOINT_US` or `_EU` is set. Without push nothing is lost: messages are stored, and pages read them when opened, on request and, during a call, every 15 seconds.
+
+If messages do not arrive by themselves: look for `Live push failed` in the communication service and for errors of the two functions in CloudWatch. To switch push off, remove the two settings.
+
 ## Recovery from interrupted maintenance
 
 Maintain a durable active checkpoint before work, at each milestone and during long gates. Include exact unfinished edits, commands, last verified results, evidence paths, next action and restrictions. Use atomic writes and preserve earlier checkpoints. The next operator must inspect actual process/target state before resuming; never automatically repeat an uncertain upload, activation or mutation.

@@ -7,13 +7,14 @@ import { writeAuditLog } from '../../../../shared/audit';
 import { safeError } from '../../../../shared/logger';
 import { publishEvent, EventType } from '../../../../shared/event-bus';
 import { TABLE_NAMES, setting } from '../../../../shared/settings';
-import { ACCOUNT_CLOSING, PATIENT_ERASED_STATUS, PATIENT_NOT_ERASED } from '../../../../shared/erasure';
+import { ACCOUNT_CLOSING, PATIENT_ERASED_STATUS, PATIENT_NOT_ERASED, patientErasureConfirmed } from '../../../../shared/erasure';
 
 // =============================================================================
 // GDPR Consent Versioning (Article 7 - Conditions for Consent)
 // =============================================================================
 // Uses the configured append-only consent ledger so that no consent
-// record is ever mutated or deleted. Every change creates a new row, giving a
+// record is ever deleted, and only an erasure changes one (it removes the address and
+// browser of the person). Every change creates a new row, giving a
 // complete, tamper-evident history that satisfies GDPR Article 7(1) proof-of-
 // consent and Article 5(2) accountability obligations.
 // =============================================================================
@@ -27,8 +28,9 @@ interface ConsentRecord {
     consentType: string;
     status: 'granted' | 'withdrawn' | 'expired';
     timestamp: string;
-    ipAddress: string;
-    userAgent: string;
+    /** Where the choice came from. Not kept once the account is being erased. */
+    ipAddress?: string;
+    userAgent?: string;
     expiresAt?: string; // ISO 8601 — GDPR Art 7: consent must not be indefinite
 }
 
@@ -242,8 +244,10 @@ export const withdrawConsent = async (req: Request, res: Response) => {
 
         // Withdrawing stays possible until the account is erased; after that nothing is active and nothing is stored again.
         const { Item: account } = await dynamicDb.send(new GetCommand({ TableName: setting('DYNAMO_TABLE'), Key: { patientId }, ConsistentRead: true,
-            ProjectionExpression: '#status', ExpressionAttributeNames: { '#status': 'status' } }));
+            ProjectionExpression: '#status, erasure, erasureApproval', ExpressionAttributeNames: { '#status': 'status' } }));
         if (account?.status === PATIENT_ERASED_STATUS) return res.status(403).json(ACCOUNT_CLOSING);
+        // An approved erasure may already have cleaned the list, so a late withdrawal brings no address or browser back.
+        const origin = patientErasureConfirmed(account) ? {} : { ipAddress: req.ip || '0.0.0.0', userAgent: req.headers['user-agent'] || 'unknown' };
 
         const { consentType } = req.body || {};
 
@@ -270,8 +274,7 @@ export const withdrawConsent = async (req: Request, res: Response) => {
                 consentType: active.consentType,
                 status: 'withdrawn',
                 timestamp: now,
-                ipAddress: req.ip || '0.0.0.0',
-                userAgent: req.headers['user-agent'] || 'unknown'
+                ...origin
             };
 
             await dynamicDb.send(new PutCommand({

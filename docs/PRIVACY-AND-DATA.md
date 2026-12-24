@@ -36,6 +36,8 @@ Rights handling must verify identity with proportionate checks, locate data acro
 
 An approved erasure of a patient starts at the earliest `PRIVACY_UPLOAD_SETTLE_SECONDS` after the approval, so that a file whose upload began before it cannot stay behind; from the approval on, no new upload link is given out. The treating doctors can read the records until the erasure starts; it does not start by itself, the person asks for it again. It also stops while a failed refund is still owed to the person; as long as nothing but the membership has ended, the doctors can still read. The export links the stored scans themselves; the small previews made from them are left out, because they hold nothing else.
 
+What stays of a consent after an erasure is the proof itself: that the terms were accepted, which version and when, and in the consent list also the kind of consent and whether it was given or withdrawn. The internet address and the browser it was given from are removed from the account (patients and doctors) and from the consent list (patients). The audit log is kept separately for its own retention period; its entries, also the one about the registration, still hold the internet address of the request.
+
 ## Cookies and browser requests
 
 Inventory scripts, requests, storage and cookies for each public and authenticated route. Permit only approved essential behavior by default; obtain and honor other choices where required. Test initial navigation, reload, withdrawal and region/device variants. Content security policy is a control, not proof that no injection or attempted tracking occurs.

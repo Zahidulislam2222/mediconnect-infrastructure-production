@@ -18,6 +18,11 @@ resource "aws_cognito_user_pool" "pool" {
     temporary_password_validity_days = var.password_policy.temporary_password_validity_days
   }
 
+  # Without this block an apply would open public registration again.
+  admin_create_user_config {
+    allow_admin_create_user_only = var.invitation_only
+  }
+
   software_token_mfa_configuration {
     enabled = true
   }

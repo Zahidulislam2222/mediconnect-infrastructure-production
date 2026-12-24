@@ -10,6 +10,16 @@ export const ERASED_MARKER = 'ANONYMIZED_GDPR';
 /** Value the doctor-service erasure workflow writes over a doctor's name (doctor.controller.ts still writes the literal). */
 export const ERASED_DOCTOR_MARKER = 'ANONYMIZED_DOCTOR';
 
+/**
+ * What stays of the consent record after an erasure: that the terms were accepted, which version and when. The address the
+ * person used, and anything else a client once sent along, is not needed as proof and goes with the other personal data.
+ */
+export function keptConsent(consent: unknown): Record<string, unknown> | null {
+    if (!consent || typeof consent !== 'object') return null;
+    const record = consent as Record<string, unknown>;
+    return Object.fromEntries(['agreedToTerms', 'policyVersion', 'recordedAt'].filter(name => record[name] !== undefined).map(name => [name, record[name]]));
+}
+
 /** Status patient-service gives a patient row at the end of an approved erasure (patient.controller "profile" stage). */
 export const PATIENT_ERASED_STATUS = 'ERASED_WITH_RETENTION';
 /** Status doctor-service gives an erased doctor row (doctor.controller deleteDoctor). */

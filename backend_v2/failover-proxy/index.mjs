@@ -1,76 +1,29 @@
-// backend_v2/failover-proxy/index.mjs
-// Failover Proxy — Routes to primary backend, falls back to backup on failure
-// Deployed per-region: US (us-east-1) and EU (eu-central-1)
+// Chat connections (API Gateway WebSocket API mediconnect-ws-chat, one function per region).
+// The deployed function keeps its first name, mediconnect-failover-proxy; until 2026-12-24 it forwarded every event to a
+// backend address. It now records who is connected, so the communication service can push a stored message to that person.
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
+import { connectionSettings } from './settings.mjs';
+import { removeConnection, storeConnection } from './connections.mjs';
 
-import https from "https";
-import http from "http";
+let client;
 
-const requireEnv = (name) => {
-    const value = process.env[name]?.trim();
-    if (!value) throw new Error(`Missing required configuration: ${name}`);
-    return value;
-};
-
-const REGION = requireEnv("AWS_REGION");
-const TIMEOUT_MS = Number.parseInt(requireEnv("PROXY_TIMEOUT_MS"), 10);
-if (!Number.isSafeInteger(TIMEOUT_MS) || TIMEOUT_MS <= 0) {
-    throw new Error("Invalid positive integer configuration: PROXY_TIMEOUT_MS");
-}
-
-function makeRequest(url, method, body, originalHeaders) {
-    return new Promise((resolve, reject) => {
-        if (!url) return reject(new Error("URL is undefined"));
-
-        const lib = url.startsWith("https") ? https : http;
-        const payloadBuffer = Buffer.from(body || "");
-
-        const headers = {
-            ...originalHeaders,
-            "Content-Length": payloadBuffer.length,
-        };
-
-        const req = lib.request(url, { method, headers, timeout: TIMEOUT_MS }, (res) => {
-            let data = "";
-            res.on("data", (chunk) => (data += chunk));
-            res.on("end", () => {
-                if (res.statusCode >= 500) reject(new Error(`Server Error ${res.statusCode}`));
-                else resolve({ statusCode: res.statusCode, body: data });
-            });
-        });
-
-        req.on("timeout", () => { req.destroy(); reject(new Error("Timeout")); });
-        req.on("error", (e) => reject(e));
-
-        req.write(payloadBuffer);
-        req.end();
-    });
-}
-
-export const handler = async (event) => {
-    const PRIMARY_URL = process.env.PRIMARY_BACKEND_URL;
-    const BACKUP_URL = process.env.BACKUP_BACKEND_URL;
-
-    if (!PRIMARY_URL || !BACKUP_URL) {
-        console.error(`[failover-proxy][${REGION}] FATAL: PRIMARY_BACKEND_URL or BACKUP_BACKEND_URL missing`);
-        return { statusCode: 500, body: JSON.stringify({ error: "Proxy configuration error" }) };
-    }
-
-    const payload = JSON.stringify(event);
-    const headers = { "Content-Type": "application/json" };
-
+export function createHandler(getClient, environment = process.env) {
+  return async event => {
+    const route = event?.requestContext?.routeKey;
     try {
-        console.log(`[failover-proxy][${REGION}] Attempting primary: ${PRIMARY_URL}`);
-        const response = await makeRequest(PRIMARY_URL, "POST", payload, headers);
-        return { statusCode: 200, body: response.body };
-    } catch (err) {
-        console.warn(`[failover-proxy][${REGION}] Primary failed: ${err.message} — switching to backup`);
-
-        try {
-            const response = await makeRequest(BACKUP_URL, "POST", payload, headers);
-            return { statusCode: 200, body: response.body };
-        } catch (backupErr) {
-            console.error(`[failover-proxy][${REGION}] CRITICAL: All backends unavailable`);
-            return { statusCode: 503, body: JSON.stringify({ error: "Service temporarily unavailable" }) };
-        }
+      const config = connectionSettings(environment);
+      if (route === '$connect') await storeConnection(event, getClient(config), config);
+      else if (route === '$disconnect') await removeConnection(event, getClient(config), config);
+      // Messages are sent through the communication service, which checks the care relationship and stores them.
+      else return { statusCode: 400, body: JSON.stringify({ error: 'Send messages through the chat service' }) };
+      return { statusCode: 200, body: '' };
+    } catch (error) {
+      // A connection that is not recorded would never receive anything: any answer but 200 makes the gateway refuse it.
+      console.error(JSON.stringify({ message: 'Chat connection event failed', route, reason: error?.name === 'Error' ? error.message : error?.name }));
+      return { statusCode: 500, body: '' };
     }
-};
+  };
+}
+
+export const handler = createHandler(config => client ??= DynamoDBDocumentClient.from(new DynamoDBClient({ region: config.region })));
