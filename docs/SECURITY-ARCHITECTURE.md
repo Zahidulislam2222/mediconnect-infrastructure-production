@@ -36,7 +36,7 @@ Read from the source on 2026-12-25. The last column names the limit, so that nob
 | Audit | Actor, person concerned, action, time and result as a FHIR-style event, 7 years | The administration service writes a simpler record; write-once storage is open |
 | Unusual access | A listed action, or more than about 50 record actions of one person in 5 minutes, raises an event | Delivery to a person is not proven |
 | Emergency access | Reason, time limit (60 minutes, at most 120), end by hand, audit | Opens the list of scans only |
-| Payments | Signed messages of the payment provider, each used once; the same request never charges twice; live keys are refused | Test mode only |
+| Payments | Signed messages of the payment provider, each used once; a repeated request is recognised as the same payment; live keys are refused | Test mode only |
 | Files | Type and size rules, links that end after minutes, private storage | No malware scan yet; do not open uploads from strangers |
 | Scans | Data fields are removed except a checked list; new numbers | Text inside the picture stays |
 | Chat | A ticket that works once and for a short time; tickets of the other region are refused | |

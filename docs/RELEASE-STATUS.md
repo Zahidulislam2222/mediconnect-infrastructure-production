@@ -68,4 +68,4 @@ Built, started, compared, staged and switched as below. Afterwards signed-in adm
 
 ## Release evidence contract
 
-Each release identifies its source and configuration, records what is live before the change, exercises the changed flow, passes the affected checks and an independent review, verifies the exact commit on GitHub, and proves that the running artifact matches it. Partial acceptance covers only the tested component and configuration.
+Each release identifies its source and configuration, records what is live before the change, exercises the changed flow, passes the affected checks and a separate review of the finished change, verifies the exact commit on GitHub, and proves that the running artifact matches it. Partial acceptance covers only the tested component and configuration.
