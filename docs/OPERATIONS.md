@@ -1,6 +1,6 @@
 # Release, monitoring and recovery operations
 
-Reviewed 2026-12-23. These procedures define required operation. Staffing, alert delivery, off-host recovery and sustained SLO performance require their own evidence; they are not established by this document.
+Reviewed 2026-12-25. These procedures define required operation. Staffing, alert delivery, off-host recovery and sustained SLO performance require their own evidence; they are not established by this document.
 
 ## Release procedure
 
@@ -20,7 +20,7 @@ A successful branch push, build or health endpoint alone does not complete deplo
 
 The live services run on Cloud Run as `<service>-us-backup` in `us-central1` and `<service>-eu-backup` in `europe-west3` (the ending is historical, they are not backups). The commands below are the procedure of the December releases. They change the live system and can cost money, so only the operator runs them. The `deploy_*.sh` scripts in the root are retired.
 
-1. Set the permissions and settings listed in [release status](RELEASE-STATUS.md) under "Before the next release".
+1. Set the permissions and settings that the change needs; new names are found in step 4.
 2. Build and push the image to the registry of that region.
 3. Give the version that serves now a tag, so that it can be used again: `gcloud run services update-traffic <service>-us-backup --region us-central1 --update-tags prev=<revision>`.
 4. Compare its settings with the running service first; a missing one stops the start or one of its functions: `gcloud run services describe <service>-us-backup --region us-central1 --format=json | node scripts/release_settings.mjs <service>` in `backend_v2`, after a build. Some names are optional or come from the parameter store: compare with [the release status](RELEASE-STATUS.md). Then start the new version without visitors: `gcloud run deploy <service>-us-backup --region us-central1 --image <image> --no-traffic --tag next`.
@@ -89,7 +89,7 @@ The version that was live on 2026-12-23 (`5fd7117`) does not know this switch; t
 
 ### Bring a table back to an earlier moment
 
-43 tables per region have point-in-time recovery. `aws dynamodb restore-table-to-point-in-time --source-table-name <table> --target-table-name <table>-restored --use-latest-restorable-time --region us-east-1` makes a new table and costs money. Expiry settings, alarms and permissions are not copied. Compare the counts, apply erasures that were made after that moment again, and only then copy rows back or point the table setting at the new table. This has not been exercised on the live system.
+Which tables have point-in-time recovery is in [disaster recovery](../compliance/disaster-recovery.md). `aws dynamodb restore-table-to-point-in-time --source-table-name <table> --target-table-name <table>-restored --use-latest-restorable-time --region us-east-1` makes a new table and costs money. Expiry settings, alarms and permissions are not copied. Compare the counts, apply erasures that were made after that moment again, and only then copy rows back or point the table setting at the new table. This has not been exercised on the live system.
 
 ### Invite a person
 

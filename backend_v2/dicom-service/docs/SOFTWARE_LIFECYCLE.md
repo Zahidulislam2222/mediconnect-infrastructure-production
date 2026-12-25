@@ -1,16 +1,13 @@
-# Software Lifecycle & Regulatory Compliance (IEC 62304)
+# Imaging service: lifecycle and risks
 
-> ⚠️ *Status note 2026-09-24: the safety class below is the developer's own assessment. It has not been reviewed by a regulator or notified body.*
+Reviewed 2026-12-25. The developers' own view, with IEC 62304 and ISO 14971 as a guide. No regulator or notified body has reviewed it, and the safety class is a decision of the operator's qualified reviewer: the preview of a scan must not be used for a diagnosis.
 
+| Risk | Measure | Still open |
+|---|---|---|
+| A broken or huge file stops the service | Size limit, memory limit of the container, errors without details | Load test |
+| Personal data in a scan leaves the service | Fields outside the checked list are dropped before storage | Text inside the picture |
+| A person opens another person's scan | Search and read are limited to the own studies, tests for refusals | Outside test |
+| A scan is assigned to the wrong person | Upload goes to the signed-in patient only | Rules for uploads by staff |
+| Wrong use for diagnosis | Notice with every description | Intended-use assessment |
 
-## 1. Safety Classification
-Per **IEC 62304**, the MediConnect DICOM processing pipeline is classified as **Software Safety Class A** (No injury or damage to health is possible). The software acts as a viewing and routing mechanism, not a primary diagnostic tool.
-
-## 2. Risk Management (ISO 14971)
-* **Risk:** Memory Exhaustion (OOM) via malformed 100MB+ DICOM files.
-* **Mitigation:** Python API utilizes `UploadFile` streams; K8s Pods enforce strict 1Gi memory limits and utilize `boto3` multipart chunking to S3.
-* **Risk:** Patient Data Leakage (HIPAA/GDPR violation).
-* **Mitigation:** DICOM metadata is stripped in memory via `deidentify.py` *before* the pixel matrix is written to disk or transmitted to the long-term PACS system.
-
-## 3. FHIR Interoperability
-All metadata mapped from DICOM objects is strictly validated against the **HL7 FHIR R4 standard** (ImagingStudy Resource), ensuring future interoperability with Epic, Cerner, and national health exchanges.
+Change process: written criteria, tests, scans, review by someone who did not write the change, release with a way back. See [operations](../../../docs/OPERATIONS.md).

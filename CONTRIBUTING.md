@@ -34,6 +34,6 @@ The security workflow (Gitleaks, Semgrep, Bandit) runs on every pull request. Ne
 
 - Keep each pull request to one change, with a clear description of what and why.
 - Mention the issue it closes and how you tested it.
-- Update documentation when behaviour changes. Use the status labels CURRENT, RETAINED, PLANNED and TARGET honestly.
+- Update documentation when behaviour changes. Say plainly what is live, what is switched off and what is a goal.
 
 By contributing, you agree that your contribution is licensed under the [MIT Licence](LICENSE).

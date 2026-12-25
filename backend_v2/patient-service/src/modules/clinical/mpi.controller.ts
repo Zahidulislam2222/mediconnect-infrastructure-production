@@ -23,7 +23,7 @@ const extractRegion = (req: Request): string => requestJurisdiction(req);
 // ─── Gap #6 FIX: GSI-ready phonetic search ──────────────────────────────────
 // When SOUNDEX_GSI is configured, narrows candidates to same phonetic block
 // before doing pairwise scoring. Reduces O(n²) to O(k²) where k << n.
-// Without GSI, falls back to full Scan (demo mode).
+// Without GSI, falls back to full Scan (small data sets only).
 
 async function getCandidatePatients(
     db: any,
@@ -367,7 +367,7 @@ export const scanDuplicates = async (req: Request, res: Response) => {
         const seen = new Set<string>();
 
         // ─── Gap #2 FIX: Production Scaling Note ──────────────────────
-        // DEMO MODE: O(n²) pairwise comparison via DynamoDB Scan.
+        // Small data sets only: O(n²) pairwise comparison via DynamoDB Scan.
         // PRODUCTION: Replace with:
         //   1. GSI on Soundex(lastName) — narrows candidates to same phonetic block
         //   2. ElasticSearch / OpenSearch fuzzy matching for real-time queries

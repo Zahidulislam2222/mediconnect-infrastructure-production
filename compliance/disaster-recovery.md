@@ -1,134 +1,45 @@
-# Disaster Recovery Runbook
+# Disaster recovery
 
-> ⚠️ *Status note 2026-12-04 (replaces the 2026-09-24 note): this runbook describes the retained multi-cloud design.
-> It is not a record of operated recovery. Verified by read-only inventory on 2026-12-04: GCP holds 14 Cloud Run
-> services; AWS holds about 50 DynamoDB tables in each of the US and EU regions; an AWS Backup vault and plan exist in
-> the US region only, and no EU backup plan appeared in the inventory. Not verified: whether any of these services
-> carries production traffic, DynamoDB point-in-time recovery settings per table, and any restore or failover drill
-> (none is recorded). The public website is served from a self-managed server, not the retired Firebase CDN shown
-> below. The procedures that follow are unexercised; treat their commands as a starting point to verify, not as a
-> tested runbook.*
+Reviewed 2026-12-25. What protects the data today, what to do when something is lost, and what has not been exercised yet. The targets for data loss and time are owned by [reliability](../docs/RELIABILITY.md#disaster-recovery-objectives).
 
-## Recovery Objectives
+## What protects the data
 
-Recovery targets have one owner: the tiered table in
-[docs/RELIABILITY.md — Disaster-recovery objectives](../docs/RELIABILITY.md#disaster-recovery-objectives)
-(Tier 1 at most 5 minutes of data loss and 1 hour to recover at launch). The single RPO < 1 hour / RTO < 30 minutes
-pair previously listed here is superseded and must not be quoted. No recovery point or recovery time has been measured;
-a target counts only after a restore drill records the achieved values.
+| Data | Protection, read from the live system on 2026-12-25 | Gap |
+|---|---|---|
+| Records, US and EU | Point-in-time recovery on 50 of 51 US tables and all 50 EU tables: any moment of the last 35 days | A restore has not been exercised. The one table without it holds locks of the infrastructure tool, no personal data |
+| Files, scans, recordings | Older versions are kept in both regions | A restore has not been exercised |
+| Sign-in accounts | Kept by the identity service | No export of accounts; people would set a new password after a total loss |
+| Service versions | The version before has a tag and can take over; the source of every version is on GitHub | Container images are rebuilt from the source |
+| Settings and permissions | Terraform definitions and a private copy | Live state and definitions are compared by hand |
+| Articles and media | Backup, restore and upgrade rehearsed on a copy | Not run on the server |
+| Website | Every release is kept with its file list | None |
+| US backup plan | One plan with its own vault | No such plan in the EU |
 
-## Architecture: Multi-Region Active-Active
+## What to do
 
-```
-Primary: AWS us-east-1 (US) + eu-central-1 (EU)
-├── Compute: GCP Cloud Run (primary) → AWS EKS / Azure AKS (backup)
-├── Database: DynamoDB (regional tables)
-├── Storage: S3 (regional buckets)
-├── Auth: Cognito (regional user pools)
-├── Analytics: BigQuery (regional datasets)
-└── CDN: Firebase Hosting (global)
-```
+| Case | First action | Then |
+|---|---|---|
+| A new version is faulty | Send visitors to the version before by its tag, first the region that is affected | Check sign-in, booking and chat; write the case down |
+| One service does not start | Read its log, compare its settings with the version before, return | Repeat the release after the fix |
+| Wrong or lost records | Stop the function that writes, restore the table to a new name at the last good minute | Compare, apply erasures made since then again, copy back only what is missing |
+| Lost or changed file | Bring back the earlier version of the object | Check the record that points to it |
+| A cloud region is down | Say so on the status channel; people of that region wait. Their data does not move to the other region | Check records, payments and messages when it returns |
+| Chat announcements fail | Nothing is lost: messages are stored and pages read them | [The chat connection](../docs/OPERATIONS.md#the-chat-connection) |
+| A key or password leaks | Replace it at its issuer, test that the old one is refused | [Incident procedure](incident-and-breach-response.md) |
+| The whole platform is lost | Rebuild from source and definitions in an empty account, then restore records and files | Region by region, sign-in first |
 
-## Failover Scenarios
+The commands are in [operations](../docs/OPERATIONS.md). Restores create new tables and cost money, so the operator starts them.
 
-### Scenario 1: Single Service Failure
-**Detection**: Health check failure on `/health` or `/ready` endpoint
-**Automatic Response**:
-- Cloud Run restarts container (min-instances: 0, max: 1)
-- Frontend API layer retries with 5s timeout, then fails over to backup URL
-- K8s liveness/readiness probes restart pod (if K8s deployed)
+Health records of EU accounts are never sent to the US as a replacement, and the other way round. A second location inside the same legal area is part of the [capacity plan](../docs/SCALABILITY.md).
 
-**Manual Steps**: None required — fully automated ⚠️ *Design intent; not verified by a drill.*
+## Exercises
 
-### Scenario 2: Cloud Run Region Outage
-**Detection**: All services in region return 5xx or timeout
-**Automatic Response**:
-- Frontend `api.ts` failover: primary (5s timeout) → backup (15s timeout)
-- Backup URLs point to separate Cloud Run deployment or K8s cluster
-- Chat: no automatic change. Messages are stored and read through the services; only the instant announcement stops
+| Exercise | How often | Result so far |
+|---|---|---|
+| Return to the version before | Every quarter | Used in releases; the way back is prepared each time |
+| Restore of one records table to a new name | Every quarter | Not yet |
+| Restore of files and of the content system on the server | Every quarter | Not yet; content system on a local copy only |
+| Loss of a region | Every year | Not yet |
+| Complete rebuild | Every year | Not yet |
 
-**Manual Steps**:
-1. Verify backup is receiving traffic (check Cloud Run metrics)
-2. Update DNS if needed (Firebase hosting rewrite)
-3. Monitor backup for capacity issues
-
-### Scenario 3: DynamoDB Region Failure
-**Detection**: AWS Service Health Dashboard + application 503 errors
-**Response**:
-- DynamoDB Global Tables provide cross-region replication (if configured)
-- If not global tables: read-only mode until region recovers
-- BigQuery analytics continue independently
-
-**Manual Steps**:
-1. Enable Global Table failover (if not automatic)
-2. Notify affected users of potential data lag
-3. Validate data consistency after recovery
-
-### Scenario 4: Complete AWS Outage
-**Detection**: All AWS services unavailable
-**Response**:
-- Azure AKS cluster activated (K8s deployment)
-- GCP remains operational for compute
-- Cognito unavailable → auth fails → graceful degradation
-
-**Manual Steps**:
-1. Activate Azure AKS deployments
-2. Update frontend service URLs to Azure endpoints
-3. Deploy temporary auth solution or wait for AWS recovery
-
-### Scenario 5: Data Breach
-**Detection**: breach-detection.ts / breach_detection.py automated alerts
-**Response**:
-1. Automated SNS alert sent to security team
-2. Rotate affected KMS keys
-3. Revoke compromised Cognito tokens (AdminGlobalSignOut)
-4. Assess breach scope via audit logs
-5. GDPR Art 33: notify supervisory authority within 72 hours (EU users)
-6. HIPAA: notify affected individuals within 60 days
-
-## Recovery Procedures
-
-### Database Recovery
-```bash
-# Restore DynamoDB table from point-in-time backup
-aws dynamodb restore-table-to-point-in-time \
-  --source-table-name mediconnect-patients \
-  --target-table-name mediconnect-patients-restored \
-  --restore-date-time "2024-01-15T00:00:00Z"
-```
-
-### S3 Recovery
-```bash
-# List and restore S3 object versions
-aws s3api list-object-versions --bucket mediconnect-patient-data-us
-# Restore specific version
-aws s3api get-object --bucket mediconnect-patient-data-us \
-  --key "patient/123/scan.dcm" --version-id "abc123" restored-scan.dcm
-```
-
-### Service Recovery
-```bash
-# Redeploy all services to Cloud Run
-./deploy_cloudrun_all.sh
-
-# Or deploy to K8s
-kubectl apply -f backend_v2/k8s/
-```
-
-## Communication Plan
-
-| Stakeholder | Channel | Timeline |
-|-------------|---------|----------|
-| Engineering | Slack #incident | Immediate |
-| Management | Email | Within 1 hour |
-| Affected Users | In-app notification | Within 4 hours |
-| Supervisory Authority | Official notice | Within 72 hours (GDPR) |
-| All Users | Status page | Continuous updates |
-
-## Testing Schedule
-
-Planned cadence; none of these drills has run yet (status 2026-12-04).
-
-- **Monthly**: Automated failover test script (validates primary→backup for all services)
-- **Quarterly**: Full DR drill (simulate region outage, measure RTO/RPO)
-- **Annually**: Complete DR plan review and update
+Write down the start, the end, the last record that came back, who did it and what will change. A target counts only after a measured exercise.

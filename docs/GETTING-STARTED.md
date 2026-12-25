@@ -1,21 +1,31 @@
 # Development and configuration
 
-Reviewed 2026-12-23. Start with [release status](RELEASE-STATUS.md) and the instructions in the repository you are changing.
+Reviewed 2026-12-25. Start with [release status](RELEASE-STATUS.md) and the instructions in the repository you are changing.
 
 ## Repository map
 
 | Repository | Role |
 |---|---|
-| [mediconnect-hub](https://github.com/Zahidulislam2222/mediconnect-hub) | React/TypeScript website, Capacitor archive and native client source |
+| [mediconnect-hub](https://github.com/Zahidulislam2222/mediconnect-hub) | Website, Windows, Android and iPhone apps |
 | [mediconnect-infrastructure-production](https://github.com/Zahidulislam2222/mediconnect-infrastructure-production) | Current backend, infrastructure definitions and shared platform documentation |
 | [mediconnect-cms](https://github.com/Zahidulislam2222/mediconnect-cms) | Strapi editorial service and migrations |
 | [mediconnect-rag](https://github.com/Zahidulislam2222/mediconnect-rag) | Knowledge processing, isolated local-model runtime and operations tooling |
 
 The repositories have independent lockfiles, branches and release evidence. The older development implementation is a historical source reference; it does not replace current production authority.
 
-## Tooling
+## Versions
 
-The Node backend uses the version in `backend_v2/.node-version`, the Python services Python 3.12; each Dockerfile and lockfile states the rest. the CMS package declares its supported Node range. Python dependency files and immutable container references own Python/SDK versions. Native build tooling follows `native/README.md`; a web build does not establish a native device result.
+| Part | Main versions |
+|---|---|
+| Backend | Node.js 22, TypeScript 5.9, Express 4; Python 3.12, FastAPI |
+| Website | React 18, TypeScript 5.8, Vite 5 |
+| Windows app | Tauri 2, Rust |
+| Android | Kotlin 2.3, Jetpack Compose, Android 8 and newer |
+| iPhone | Swift, SwiftUI, iOS 16 and newer |
+| Articles | Strapi 5, Node.js 22 |
+| Infrastructure | Terraform 1.7 or newer |
+
+The exact numbers are in the lock files, `backend_v2/.node-version` and the Dockerfiles. Python dependency files and immutable container references own Python/SDK versions. Native build tooling follows `native/README.md`; a web build does not establish a native device result.
 
 Install from lockfiles. Do not run dependency upgrades as part of setup or assume a globally installed compiler checks every TypeScript project.
 
@@ -53,6 +63,8 @@ npm run verify:config
 npm run test:e2e
 npm run build
 ```
+
+The unit tests read public settings from the environment. Without them the sign-in tests end with "Missing or invalid public configuration": `node native/windows/tests/test-settings.mjs <new file>` writes a complete set of made-up values; export its `VITE_` names before `npm test`.
 
 `typecheck` explicitly checks application, build, browser-test and connected-release projects. The root solution configuration alone does not establish application type safety. A public-only release uses `npm run build:public` and the release configuration described in the frontend deployment README.
 
@@ -105,7 +117,7 @@ python -m pytest -q
 
 ## Infrastructure checks
 
-`verify_app_vs_iac.sh` needs `pip install -r scripts/requirements-resource-audit.txt`. `verify_migration.sh` reads the live cloud accounts, so only the operator runs it.
+`verify_app_vs_iac.sh` needs `pip install -r scripts/requirements-resource-audit.txt`. `verify_migration.sh` checks the source without an account; only with `--live` it reads the cloud accounts, which the operator does.
 
 From the infrastructure root, read the migration status and resource registry, run `bash verify_app_vs_iac.sh`, and preserve its full result. Infrastructure/state changes also require `bash verify_migration.sh`, native cloud inventory and a reviewed plan. Terraform apply/destroy/import and cloud resource changes are operator actions.
 

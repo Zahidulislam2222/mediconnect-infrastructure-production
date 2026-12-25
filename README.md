@@ -1,74 +1,86 @@
-# MediConnect — healthcare services and platform engineering
+# MediConnect: healthcare platform for the US and EU
 
-MediConnect connects patient, practitioner, clinic staff and administrator workflows across a React website, regional APIs, editorial content and an AI knowledge service. This repository owns the backend and the platform documentation.
+MediConnect brings patients, doctors, clinic staff and administrators together: visits, records, prescriptions, chat, video, payments and a careful health assistant, in separate US and EU regions. It comes as a website and as apps for Windows, Android and iPhone.
 
-**Public website:** https://mediconnect.zahidul-islam.com · **Maintainer:** [Zahidul Islam](https://github.com/Zahidulislam2222) · **Documentation reviewed:** 2026-12-23
+**[Website](https://mediconnect.zahidul-islam.com)** · **[Download the apps](https://github.com/Zahidulislam2222/mediconnect-hub/releases/latest)** · **[All documents](docs/README.md)** · **[What is live](docs/RELEASE-STATUS.md)**
 
-## Current delivery
+Built and maintained by [Zahidul Islam](https://github.com/Zahidulislam2222). This repository holds the backend, the infrastructure definitions and the documents of the whole platform.
 
-MediConnect is a demonstration with synthetic data; it does not serve patients. The public website, its CMS-backed articles and the regional services run in a US and an EU region. Payments use the provider's test mode. Newer versions of the services, the website and the content system are built and wait for release.
+## At a glance
 
-The separate knowledge service runs locally only. [Release status](docs/RELEASE-STATUS.md) lists the version of every live component, what is still open in each phase and the limits of the evidence.
-
-## Repository responsibilities
-
-| Area | Responsibility |
+| | |
 |---|---|
-| `backend_v2/` | Five Node.js/TypeScript workspaces: patient, doctor, booking, communication and staff services; shared configuration, authentication, regional, encryption and audit utilities |
-| Python services | Administration and DICOM processing; framework and entry points belong to each service's configuration |
-| Infrastructure definitions | Terraform, deployment definitions, regional resources and migration verification |
-| `docs/` | Architecture, API/configuration contracts, law/privacy, security, reliability, operations and roadmap |
-| `architecture/` | Capacity planning and engineering decisions |
+| Services | Seven, live in the US and the EU: patient, doctor, booking, communication, staff, administration, imaging |
+| Apps | Website, Windows, Android, iPhone |
+| Security | Sign-in with a second factor, roles and care relationship on the server, encrypted personal fields, audit records |
+| Privacy | Records of EU accounts are stored in the EU; outside companies that receive data are [listed](compliance/baa-readiness.md); export and reviewed erasure; no trackers on the public pages |
+| Health data standards | FHIR R4, HL7 v2, C-CDA, CDS Hooks, DICOMweb ([how far](docs/INTEROPERABILITY.md)) |
+| Assistant | Approved sources, fixed emergency texts, no actions in the account, spending limit |
+| Tests | 1,011 backend, 1,544 website, 166 browser, 458 Android tests ([details](docs/QUALITY-AND-TESTING.md)) |
+| Targets | 1,000,000+ simultaneous users and 99.9% to 99.95% availability, with a plan and staged proof |
 
-## Read the platform documentation
+Accounts are by invitation and hold synthetic test data. MediConnect treats no patients, and payments run in test mode. Do not enter real health data. The steps to real care are in [law and service activation](docs/COMPLIANCE-AND-LAW.md).
 
-| Topic | Document |
+## How it fits together
+
+```mermaid
+flowchart LR
+    Web[Website] --> API
+    Win[Windows app] --> API
+    And[Android app] --> API
+    Ios[iPhone app] --> API
+    subgraph Region[US region and EU region, separate]
+        API[Seven services on Cloud Run] --> ID[Sign-in, AWS Cognito]
+        API --> DB[Records, DynamoDB]
+        API --> Files[Files and scans, S3]
+        API --> Live[Live chat gateway]
+    end
+    API --> Pay[Stripe, test mode]
+    API --> AI[Assistant models]
+    Web --> CMS[Articles, Strapi]
+```
+
+| Folder | Content |
 |---|---|
-| Start here and release status | [Documentation index](docs/README.md), [current releases and acceptance](docs/RELEASE-STATUS.md) |
-| Development and configuration | [Getting started](docs/GETTING-STARTED.md), [API and regional contracts](docs/API-CONTRACTS.md) |
-| System design | [Architecture](docs/ARCHITECTURE.md) |
-| Future 1M+ simultaneous users | [Scalability](docs/SCALABILITY.md), [capacity contract](architecture/CAPACITY-AND-RELIABILITY.md) |
-| Availability and recovery | [Reliability and SLOs](docs/RELIABILITY.md), [operations](docs/OPERATIONS.md) |
-| Security and supply chain | [Security architecture](docs/SECURITY-ARCHITECTURE.md), [security reporting](SECURITY.md) |
-| US/EU requirements and patient rights | [Law and compliance](docs/COMPLIANCE-AND-LAW.md), [privacy and data](docs/PRIVACY-AND-DATA.md) |
-| Knowledge and clinical AI | [AI governance](docs/AI-GOVERNANCE.md) |
-| Inclusive access | [Accessibility](docs/ACCESSIBILITY.md) |
-| Delivery and growth | [Roadmap](docs/ROADMAP.md), [engineering review](REVIEWER-GUIDE.md) |
+| `backend_v2/` | Five Node.js and TypeScript services, two Python services, shared security code |
+| `environments/`, `modules/` | Terraform for AWS, Google Cloud and Azure |
+| `backend_v2/k8s/`, `legacy_lambdas/` | Kubernetes and Lambda definitions, kept as reference and switched off ([status](INFRASTRUCTURE-STATUS.md)) |
+| `docs/`, `compliance/`, `architecture/` | Documents |
 
-## Local development
+## Documents
 
-Use the supported Node version, lockfiles and environment templates documented in [getting started](docs/GETTING-STARTED.md). Configure local dependencies and test credentials before running service commands.
+| For | Read |
+|---|---|
+| Clients and decision makers | [What is live](docs/RELEASE-STATUS.md), [changes](CHANGELOG.md), [the apps](docs/APPS.md), [roadmap](docs/ROADMAP.md) |
+| Law and privacy | [Law US and EU](docs/COMPLIANCE-AND-LAW.md), [privacy](docs/PRIVACY-AND-DATA.md), [vendors](compliance/baa-readiness.md), [data retention](compliance/data-retention-policy.md), [impact assessment](compliance/dpia.md) |
+| Security | [Security architecture](docs/SECURITY-ARCHITECTURE.md), [incident and breach response](compliance/incident-and-breach-response.md), [report a weakness](SECURITY.md) |
+| Growth and uptime | [Plan for 1,000,000+ users](docs/SCALABILITY.md), [cost model](docs/COST-AND-CAPACITY.md), [availability](docs/RELIABILITY.md), [disaster recovery](compliance/disaster-recovery.md) |
+| Developers | [Getting started](docs/GETTING-STARTED.md), [architecture](docs/ARCHITECTURE.md), [API](docs/API-CONTRACTS.md), [standards](docs/INTEROPERABILITY.md), [quality](docs/QUALITY-AND-TESTING.md), [operations](docs/OPERATIONS.md) |
+| Assistant and access for all | [AI rules](docs/AI-GOVERNANCE.md), [accessibility](docs/ACCESSIBILITY.md) |
+
+## Start as a developer
 
 ```bash
 cd backend_v2
 npm ci
 npm test
 npm run lint
-npm run typecheck:cognito
 npm run typecheck --workspaces --if-present
 npm run build --workspaces --if-present
 ```
 
-From the infrastructure root, run `bash verify_app_vs_iac.sh`. Infrastructure/state work also requires `bash verify_migration.sh` (it reads the live accounts; operator only) and a reviewed native cloud inventory. Configuration comes from typed settings and documented environment variables; a client-supplied role or region never replaces server authorization.
+Tests never reach a cloud account. [Getting started](docs/GETTING-STARTED.md) explains how to start a single service safely. From the main folder, `bash verify_app_vs_iac.sh` compares the code with the infrastructure definitions. A push to GitHub deploys nothing: releases are started by hand, compared with the reviewed version and can be taken back.
 
-## Release and operation
+## Repositories
 
-Changes are developed locally, checked against live drift, independently reviewed and released as immutable application artifacts. The operator verifies every deployed file/image and the actual user flow, retains rollback material and records open gates. Cloud deployment workflows require a deliberate manual dispatch and cost acknowledgement; a Git push does not authorize cloud provisioning.
+| Repository | Content |
+|---|---|
+| [mediconnect-hub](https://github.com/Zahidulislam2222/mediconnect-hub) | Website, Windows, Android and iPhone apps, downloads |
+| mediconnect-infrastructure-production | This one |
+| [mediconnect-cms](https://github.com/Zahidulislam2222/mediconnect-cms) | Articles and health texts |
+| [mediconnect-rag](https://github.com/Zahidulislam2222/mediconnect-rag) | Knowledge search, runs locally |
+| [Mediconnect-infrastructure-develop](https://github.com/Zahidulislam2222/Mediconnect-infrastructure-develop) | First version, kept for its history |
 
-The future scale objective is **1,000,000+ concurrent users**. Critical-journey availability objectives are **99.9% at launch** and **99.95% at scale**, with defined measurement windows, error budgets and recovery drills. The roadmap specifies the measurements and operating changes required to reach these objectives.
+## Contact and licence
 
-## Related repositories
-
-- [Website and clients](https://github.com/Zahidulislam2222/mediconnect-hub)
-- [Editorial CMS](https://github.com/Zahidulislam2222/mediconnect-cms)
-- [AI knowledge service](https://github.com/Zahidulislam2222/mediconnect-rag)
-
-The earlier development checkout is retained separately as historical reference. This backend repository owns current production source.
-
-## Support, contribution and licensing
-
-General support: **muhammadzahidulislam2222@gmail.com**. Do not include health records, passwords, payment details or other sensitive information. Security reports follow [SECURITY.md](SECURITY.md).
-
-[Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [MIT license](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES.md)
-
-Software documentation does not establish an operating entity's legal approval or clinical authorization. Service activation requires the applicable organizational, contractual, security and clinical acceptance described in the platform documents.
+Support: **muhammadzahidulislam2222@gmail.com**, please without health records, passwords or payment data. Weaknesses: [SECURITY.md](SECURITY.md). [Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [MIT licence](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES.md)

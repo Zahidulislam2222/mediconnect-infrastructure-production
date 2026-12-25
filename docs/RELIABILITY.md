@@ -1,6 +1,16 @@
 # Availability, service levels and recovery
 
-Reviewed 2026-10-13. The percentages below are operating objectives. A measured result requires the specified observation window and user-journey data; point-in-time deployment checks are recorded in [release status](RELEASE-STATUS.md).
+Reviewed 2026-12-25. This page sets the uptime targets, shows what has been measured, and names the work between the two. A target is not a promise; achieved figures appear only with their time window and number of requests.
+
+## In short
+
+| Question | Answer |
+|---|---|
+| Lowest acceptable level for any function | 99% a month: at most 7 hours 12 minutes of failure |
+| Target at launch for sign-in, records, booking and video | 99.9%: at most 43 minutes |
+| Target at scale for the same journeys | 99.95%: at most 21 minutes 36 seconds |
+| Measured in the last 28 days | 99.35% of 4,751 requests answered without a server error; too few requests for a judgement |
+| Biggest gaps | No outside probe, no proven alert to a person, one running copy per version |
 
 ## Service-level objectives
 
@@ -32,8 +42,6 @@ The knowledge latency objective requires measured serving capacity; it is not a 
 
 These conversions apply to time-based availability. Request-based budgets count failed eligible operations; traffic-weighted failures cannot automatically be reported as wall-clock downtime.
 
-The earlier 99% baseline is superseded by 99.9% launch/99.95% scale for critical journeys. It remains a useful comparison and the initial optional-knowledge objective, not a second conflicting critical-service target.
-
 ## Measurement and release decisions
 
 - Combine outside-in journey probes, service counters and provider outcome records. Keep missing telemetry visible.
@@ -43,14 +51,39 @@ The earlier 99% baseline is superseded by 99.9% launch/99.95% scale for critical
 - At 50% of the monthly budget consumed, prioritize reliability and review risky releases; when exhausted, permit only recovery/security changes until the policy's recovery conditions are met.
 - Count maintenance impact according to the published measurement policy. Announcing downtime does not make failed user operations successful.
 
-The operating owner approves these policies before activation and publishes observed SLO results only with the actual window, exclusions and data coverage. Method: [Google SRE guidance](https://sre.google/workbook/implementing-slos/).
+The operating owner approves these policies before activation and publishes observed SLO results only with the actual window, exclusions and data coverage. Vendor commitments: [Cloud Run](https://cloud.google.com/run/sla), [DynamoDB](https://aws.amazon.com/dynamodb/sla/), [Cognito](https://aws.amazon.com/cognito/sla/). Method: [Google SRE guidance](https://sre.google/workbook/implementing-slos/).
 
-### Observed result, 2026-11-27 to 2026-12-04 (first measurement)
+## Measured so far
 
-- **Indicator:** server-side request availability, 1 − 5xx ÷ all requests, and p95 request latency per Cloud Run service. Source: Cloud Monitoring `request_count` and `request_latencies`, read with a script that the maintainer keeps outside this repository.
-- **Coverage:** demonstration traffic only. Each service handled 2–22 requests in the window, almost all from release checks. There are no journey probes, no synthetic users and no client-side data, so this is not a journey SLO and has no statistical weight.
-- **Result:** 12 of 14 services had 0 server errors. Patient-service had 4 errors in each region (availability 13/17 US, 15/19 EU); all 8 were `OPTIONS /public/knowledge` preflights from an unlisted origin, answered 500 by the revisions in service before release 20261204-free-01. The current revision answers 403, and the site's own origin gets 204 (checked 2026-12-04). Server-side p95 latency was 61–257 ms, inside every proposed latency target.
-- **Error-budget response:** by request count, patient-service used its whole 99.9% budget. Per the policy above, the next patient-service change was limited to recovery and security work: the release that removed the cause. Count rejected-origin preflights as invalid traffic (4xx), not as server errors. Close the gap with an outside-in probe per journey before any availability figure is published.
+| Window | Requests | Server errors | Without error |
+|---|---|---|---|
+| 2026-11-27 to 2026-12-04 | 2 to 22 per service | 8 | 12 of 14 services without any |
+| 2026-11-26 to 2026-12-24, 28 days | 4,751 in all 14 regional services | 31 | 99.35% |
+
+Source: request count and speed of Cloud Run, read from Cloud Monitoring on 2026-12-25. Almost all requests came from release checks and synthetic accounts, including checks of new versions before they had visitors. This is a server figure and not the experience of a person.
+
+| Errors | Date | Cause | State |
+|---|---|---|---|
+| 8 | 4 December | A refused website address was answered as a server error | Fixed the same day |
+| 5 | 5 December | Three calls of switched-off functions (501) and two short unavailable answers (503) | Switched-off functions answer 501 on purpose |
+| 17 | 11 December | A missing permission and names encrypted twice, found in a signed-in test | Fixed the same day |
+| 1 | 24 December | An older staff version, replaced that day | Replaced |
+
+None of the 31 came from a version released on 24 December. The 95% speed was 91 to 536 ms, except for the administration service (1.7 seconds in the EU, 2.7 in the US), whose health page waits for services that have to start first. By the rule above, the error allowance of 99.9% is used up for that window: work on reliability comes before new functions in booking, patient and doctor.
+
+## From today to 99.9%
+
+The services depend on each other's vendors. With the published commitments of 99.95% for the compute service and 99.99% for the database, both together allow about 99.94%. With a sign-in service at 99.9% in the same chain it is about 99.84%, below the target. That is why a signed-in person must be able to work on without a new sign-in, and why the target needs more than a good vendor.
+
+| Step | What it changes | Proof |
+|---|---|---|
+| 1. Outside probe for each journey and region, every minute | Failures are seen from outside | A month of data without gaps |
+| 2. Alerts that reach a named person | Answer within 15 minutes | A test alert at night, with the time |
+| 3. At least two copies in different zones, always warm | One zone or copy can fail; no waiting for a start | Switch one off under load |
+| 4. Time limits and a reduced mode for the assistant, email and calendar | A helper can fail without stopping care | Switch each vendor off in a test |
+| 5. Releases with a small first share of visitors and automatic return | A bad version reaches few people | One rehearsed return per quarter |
+| 6. Restore and region exercises | Known recovery time | Measured times below the targets |
+| 7. Several cells per region, a sign-in service with a higher commitment | 99.95% becomes possible | Three months above the target |
 
 ## Resilience architecture
 
@@ -75,6 +108,8 @@ Source definitions alone do not establish these operating properties. Verify pro
 
 These targets need consistent backups, complete persistent-root inventories, key access and a measured restore. A knowledge index may be rebuildable, but its source documents, metadata, model/version identity and access policy still require recovery coverage.
 
+No restore of the live records has been exercised yet; the content system was restored from a copy on a local machine.
+
 Test isolated restores with denied access to unrelated production data, record achieved RPO/RTO and verify application behavior after recovery. Local historical restore evidence does not establish a current off-device recovery result. Quarterly drills and material storage/model/architecture changes trigger revalidation.
 
 ## Incident response
@@ -87,4 +122,4 @@ Test isolated restores with denied access to unrelated production data, record a
 
 Stabilize through the approved rollback/admission controls, preserve privacy-safe evidence, involve the designated legal/security contacts immediately when data may be affected, and follow the applicable notification rules in [law and compliance](COMPLIANCE-AND-LAW.md). Do not treat a maximum legal deadline as permission to delay incident escalation.
 
-Record cause, user impact, recovery evidence, escaped gate and corrective action. Validate alert delivery, on-call ownership and public status communication before claiming operated coverage. Detailed procedures: [operations](OPERATIONS.md).
+Record cause, user impact, recovery evidence, escaped gate and corrective action. Validate alert delivery, on-call ownership and public status communication before claiming operated coverage. Detailed procedures: [operations](OPERATIONS.md) and [incident and breach response](../compliance/incident-and-breach-response.md).

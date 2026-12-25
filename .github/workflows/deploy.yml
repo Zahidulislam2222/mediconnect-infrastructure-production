@@ -1,8 +1,8 @@
 name: "Enterprise Multi-Cloud Deploy (Mediconnect)"
 
 # ─────────────────────────────────────────────────────────────────
-# SHOWCASE SAFETY: the owner intentionally removed costly cloud resources.
-# This implementation is retained as portfolio evidence, but the workflow is
+# COST SAFETY: the owner switched the costly Kubernetes and Lambda resources off.
+# This implementation is kept as a reviewed reference, but the workflow is
 # disabled in GitHub and no longer triggers on push. Re-enabling it requires a
 # deliberate manual dispatch plus the exact acknowledgement input below.
 #
@@ -174,7 +174,7 @@ jobs:
       - if: vars.DEPLOY_EKS == 'true'
         run: aws ecr get-login-password --region eu-central-1 | docker login --username AWS --password-stdin ${{ env.AWS_ECR }}
 
-      # --- GCP GAR (showcase is off unless DEPLOY_GCP=true) ---
+      # --- GCP GAR (off unless DEPLOY_GCP=true) ---
       - if: vars.DEPLOY_GCP == 'true'
         uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:

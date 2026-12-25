@@ -166,7 +166,7 @@ export const startBulkExport = async (req: Request, res: Response) => {
         }));
 
         // ─── Gap #1 FIX: Production Architecture Note ─────────────────────
-        // DEMO MODE: Synchronous DynamoDB Scan → inline NDJSON.
+        // Small data sets only: synchronous DynamoDB Scan → inline NDJSON.
         // PRODUCTION: Replace with:
         //   1. SQS message triggers Lambda/Step Function worker
         //   2. Worker paginates DynamoDB (ExclusiveStartKey) in batches of 1000

@@ -1,6 +1,6 @@
 # API, authorization and regional contracts
 
-Reviewed 2026-12-23. This is a contract guide to the retained service source, not an assertion that every route is enabled live. Service route/schema files are authoritative; [release status](RELEASE-STATUS.md) identifies accepted scopes.
+Reviewed 2026-12-25. This is a contract guide to the retained service source, not an assertion that every route is enabled live. Service route/schema files are authoritative; [release status](RELEASE-STATUS.md) identifies accepted scopes.
 
 ## Service routing
 
